@@ -32,8 +32,7 @@ The interpreter still handles guest branches and memory operations.
 arithmetic blocks in `blocks.hex`. The arm64 Mac job verifies the handoff
 receipt, reproduces the trace, then runs `make test-linked-replay`. This links
 the translated blocks into the test runner **before** execution. Omitting a
-required block must fail even if the interpreter could produce the right answer.
-This is not live JIT.
+required block must fail even if the interpreter could produce the right answer. CI runs this against both the classic and chained linked fixtures. This is not live JIT.
 
 **Live JIT (optional physical Mac test).** Use a native arm64 macOS process on
 Apple silicon, not Rosetta, arm64e, a simulator or an iPad. The

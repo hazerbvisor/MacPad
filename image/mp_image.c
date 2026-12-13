@@ -49,7 +49,9 @@ static int section(mp_image *image, parse_state *st, const mp_image_segment *seg
     *previous_end = addr + len;
 
     if (type == 1) /* S_ZEROFILL: must be wholly in the zero-extended tail. */
-        return !off && addr - raw >= seg->filesize && (seg->initprot & MP_IMAGE_W);
+        return !off && addr - raw >= seg->filesize && (seg->initprot & MP_IMAGE_W) &&
+               !named(p, "__text") && !named(p, "__data") && !named(p, "__got") &&
+               !named(p, "__mod_init_func") && !named(p, "__init_offsets");
     if (off < st->header_end || !contains(seg->fileoff, seg->filesize, off, len) ||
         off - seg->fileoff != addr - raw) return 0;
     if (named(p, "__text")) {
@@ -58,6 +60,26 @@ static int section(mp_image *image, parse_state *st, const mp_image_segment *seg
         st->text_off = off;
         st->text_size = len;
     }
+    if (named(p, "__data")) {
+        if (type || !(seg->initprot & MP_IMAGE_W) || !len || image->data_size) return 0;
+        image->data_addr = addr + image->slide;
+        image->data_size = len;
+    }
+    if (named(p, "__got")) {
+        if (type != 6 || !(seg->initprot & MP_IMAGE_W) || !len || image->got_size ||
+            (addr & 7) || (len & 7)) return 0;
+        image->got_addr = addr + image->slide;
+        image->got_size = len;
+    }
+    if (type == 0x16 || named(p, "__init_offsets")) {
+        /* S_INIT_FUNC_OFFSETS: u32 offsets from this image's header. */
+        if (type != 0x16 || !named(p, "__init_offsets") || strcmp(seg->name, "__TEXT") ||
+            image->init_count || (addr & 3) || (len & 3) || !len || len > 4 * 64) return 0;
+        image->init_addr = addr + image->slide;
+        image->init_count = (size_t)(len / 4);
+        image->init_is_offset = 1;
+        return 1;
+    }
     if (type == 9 || named(p, "__mod_init_func")) {
         if (type != 9 || !named(p, "__mod_init_func") || image->init_count ||
             !(seg->initprot & MP_IMAGE_W) || (addr & 7) || (len & 7) ||
@@ -65,7 +87,7 @@ static int section(mp_image *image, parse_state *st, const mp_image_segment *seg
         image->init_addr = addr + image->slide;
         image->init_count = (size_t)(len / 8);
     }
-    /* No chained, lazy, TLS or offset-based initializer sections. */
+    /* No lazy or TLS sections. */
     return type == 0 || type == 2 || type == 6 || type == 9;
 }
 
@@ -141,7 +163,8 @@ static int command(mp_image *image, parse_state *st, const uint8_t *p, uint32_t 
         return 1;
     case 0x80000022u: /* LC_DYLD_INFO_ONLY */
     case 0x22: {
-        if (n != 48 || st->dyld_info) return 0;
+        if (n != 48 || st->dyld_info || image->chained.size || image->exports.size)
+            return 0;
         st->dyld_info = 1;
         mp_image_span *spans[] = { &image->rebase, &image->bind, &image->weak_bind,
                                    &image->lazy_bind, &image->exports };
@@ -150,6 +173,16 @@ static int command(mp_image *image, parse_state *st, const uint8_t *p, uint32_t 
             spans[i]->size = u32(p + 12 + i * 8);
         }
         return 1;
+    }
+    case 0x80000033u: /* LC_DYLD_EXPORTS_TRIE */
+    case 0x80000034u: { /* LC_DYLD_CHAINED_FIXUPS */
+        /* linkedit_data_command; validate provenance once all segments are
+         * known. The fixture pair always has a trie and a fixups header. */
+        const int chains = u32(p) == 0x80000034u;
+        mp_image_span *slot = chains ? &image->chained : &image->exports;
+        if (n != 16 || st->dyld_info || slot->size) return 0;
+        *slot = (mp_image_span){u32(p + 8), u32(p + 12)};
+        return slot->size >= (chains ? 28u : 2u);
     }
     case 0x0c: /* LC_LOAD_DYLIB */
         if (image->dependency_count == MP_IMAGE_DEPENDENCIES) return 0;
@@ -182,8 +215,8 @@ static int command(mp_image *image, parse_state *st, const uint8_t *p, uint32_t 
 
 static int valid_spans(const mp_image *image, const mp_image_segment *link) {
     const mp_image_span spans[] = { image->rebase, image->bind, image->weak_bind,
-                                    image->lazy_bind, image->exports };
-    for (size_t i = 0; i < 5; ++i) {
+                                    image->lazy_bind, image->exports, image->chained };
+    for (size_t i = 0; i < sizeof spans / sizeof *spans; ++i) {
         const mp_image_span s = spans[i];
         if (!s.size && !s.offset) continue;
         if (!contains(link->fileoff, link->filesize, s.offset, s.size)) return 0;
@@ -213,10 +246,21 @@ static int parse(mp_image *image) {
         off += n;
     }
     if (off != st.header_end || !st.text_size || !st.linkedit || !st.build ||
-        !st.dyld_info || !valid_spans(image, st.linkedit)) return 0;
+        (!st.dyld_info && (!image->chained.size || !image->exports.size)) ||
+        !valid_spans(image, st.linkedit)) return 0;
     /* __TEXT has file offset zero and validated bounds, so this cannot wrap. */
     image->text_addr = image->base + st.text_off;
     image->text_size = st.text_size;
+    if (image->init_is_offset) {
+        if (!image->chained.size) return 0;
+        /* section() proved this entire table is file-backed in __TEXT.
+         * Reject header, padding, and partial or unaligned instruction targets. */
+        const uint8_t *table = file + (size_t)(image->init_addr - image->base);
+        for (size_t i = 0; i < image->init_count; ++i) {
+            const uint32_t target = u32(table + i * 4);
+            if ((target & 3) || !contains(st.text_off, st.text_size, target, 4)) return 0;
+        }
+    }
     if (image->filetype == MP_IMAGE_DYLIB)
         return image->install_name[0] && !st.main && !st.interpreter;
     if (!st.main || !st.interpreter || image->install_name[0] || (st.entry_off & 3) ||

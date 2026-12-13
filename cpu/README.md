@@ -20,7 +20,10 @@ not elapsed time; if it expires on a branch, the new PC is checked at the next
 fetch.
 
 - Implements W/X MOVZ, MOVN, MOVK, MOV register, ADD/SUB immediate (including SP),
-  unshifted register ADD/SUB, B, CBZ/CBNZ, RET X30, NOP and SVC #0x80.
+  unshifted register ADD/SUB, AND/ORR/EOR, B, CBZ/CBNZ, RET X30, NOP and SVC #0x80.
+  The logical operations accept only the register form with LSL #0. Both
+  source operands and the destination use ZR, never SP. Inverted operands,
+  other shifts, logical immediates and flag-setting forms are unsupported.
 - This API excludes guest memory operations and flag updates. Arithmetic wraps,
   W writes clear upper bits, and XZR/WZR are separate from SP.
 - `mp_cpu_run_with_backend` groups straight-line arithmetic into chunks of at most

@@ -96,6 +96,90 @@ static void cache_lifetime(uint8_t *f, uint64_t base) {
     puts("image: sealed code, data-store cache reuse and same-address replacement passed");
 }
 
+/* Build metadata only: no chain or trie is decoded here. Give the tiny
+ * fixture a second __TEXT section, two u32 initializers and two adjacent
+ * nonoverlapping link-edit spans. Leave room for a mixed-command negative. */
+static void modern_metadata(const uint8_t *classic, uint64_t base) {
+    enum { SEC = TEXT + 72, INIT = SEC + 80, FIX = DYLD + 80, EXP = FIX + 16,
+           AUX = EXP + 16, HDR = END + 80, CODE = 1024, TABLE = CODE + 8,
+           META = 12288, TOTAL = META + 64 };
+    uint8_t f[TOTAL] = {0};
+    memcpy(f, classic, INIT);
+    memcpy(f + INIT + 80, classic + INIT, END - INIT);
+    put32(f + 16, 9);
+    put32(f + 20, HDR - 32);
+    put32(f + TEXT + 4, 232);
+    put32(f + TEXT + 64, 2);
+    put32(f + SEC + 32, CODE);
+    put32(f + SEC + 48, CODE);
+    memcpy(f + CODE, classic + END, 8);
+    memcpy(f + INIT, "__init_offsets", 14);
+    memcpy(f + INIT + 16, "__TEXT", 6);
+    put32(f + INIT + 32, TABLE);
+    put32(f + INIT + 40, 8);
+    put32(f + INIT + 48, TABLE);
+    put32(f + INIT + 52, 2);
+    put32(f + INIT + 64, 0x16);
+    put32(f + TABLE, CODE);
+    put32(f + TABLE + 4, CODE + 4);
+    put32(f + LINK + 80 + 48, 64);
+    cmd(f + FIX, 0x80000034u, 16);
+    put32(f + FIX + 8, META);
+    put32(f + FIX + 12, 32);
+    cmd(f + EXP, 0x80000033u, 16);
+    put32(f + EXP + 8, META + 32);
+    put32(f + EXP + 12, 8);
+    cmd(f + AUX, 0x26, 16);
+    put32(f + AUX + 8, META + 40);
+    put32(f + AUX + 12, 8);
+
+    mp_image im;
+    uint8_t buf[8];
+    CHECK(mp_image_open(&im, f, TOTAL, base));
+    CHECK(!im.linked && !im.sealed && !im.rebase.size && !im.bind.size &&
+          im.chained.offset == META && im.chained.size == 32 &&
+          im.exports.offset == META + 32 && im.exports.size == 8);
+    CHECK(im.init_is_offset && im.init_count == 2 && im.init_addr == base + TABLE);
+    CHECK(mp_image_read(&im, im.init_addr, buf, 8) && !memcmp(buf, f + TABLE, 8));
+    CHECK(!mp_image_write(&im, im.init_addr, buf, 4));
+    mp_image_seal(&im);
+    CHECK(!mp_image_fetch(&im, im.init_addr, buf, 4));
+    CHECK(mp_image_fetch(&im, base + CODE, buf, 8) && !memcmp(buf, f + CODE, 8));
+    mp_image_close(&im);
+
+    const struct { size_t off; uint32_t value; } invalid[] = {
+        {FIX, 0x26}, {EXP, 0x26}, {AUX, 0x80000033u}, {AUX, 0x80000034u},
+        {FIX + 4, 8}, {EXP + 4, 24}, {FIX + 8, 4096}, {EXP + 8, 8192},
+        {FIX + 12, 27}, {EXP + 12, 1}, {EXP + 8, META + 31},
+        {FIX + 12, UINT32_MAX}, {EXP + 8, UINT32_MAX}, {EXP + 8, TOTAL - 7},
+        {INIT, 0}, {INIT + 64, 0}, {INIT + 40, 0}, {INIT + 40, 5}, {INIT + 40, 260},
+        {TABLE, 0}, {TABLE, CODE + 1}, {TABLE + 4, TABLE}, {TABLE + 4, UINT32_MAX}
+    };
+    for (size_t i = 0; i < sizeof invalid / sizeof *invalid; ++i) {
+        uint8_t *p = f + invalid[i].off, old[4];
+        memcpy(old, p, 4);
+        put32(p, invalid[i].value);
+        CHECK(!mp_image_open(&im, f, TOTAL, base));
+        CHECK(!im.file && !im.segment_count && !im.chained.size && !im.init_count);
+        memcpy(p, old, 4);
+    }
+    /* Classic bind metadata cannot coexist with the modern pair in either
+     * order. Use a distinct, in-range payload to isolate the format gate. */
+    put32(f + 16, 10);
+    put32(f + 20, HDR + 48 - 32);
+    cmd(f + HDR, 0x80000022u, 48);
+    put32(f + HDR + 16, META + 48);
+    put32(f + HDR + 20, 8);
+    CHECK(!mp_image_open(&im, f, TOTAL, base));
+    memcpy(f + HDR, f + FIX, 48);
+    memset(f + FIX, 0, 48);
+    cmd(f + FIX, 0x22, 48);
+    put32(f + FIX + 16, META + 48);
+    put32(f + FIX + 20, 8);
+    CHECK(!mp_image_open(&im, f, TOTAL, base));
+    puts("image: chained span provenance, offset initializer bounds and format conflicts passed");
+}
+
 /* The tiny metadata image deliberately leaves a large zero-fill tail. */
 static void unit(void) {
     uint8_t raw[SIZE + 1] = {0}, *f = raw + 1;
@@ -207,6 +291,7 @@ static void unit(void) {
         memcpy(p, old, 8);
     }
     puts("image: permissions, slide, zero fill, truncations and malformed commands passed");
+    modern_metadata(f, base);
     cache_lifetime(f, base);
 }
 
@@ -227,7 +312,9 @@ static void linked(const char *main_path, const char *lib_path) {
     uint8_t *exe = load(main_path, &size);
     CHECK(mp_image_open(&app, exe, size, 0));
     CHECK(app.filetype == MP_IMAGE_EXECUTE && app.entry && app.dependency_count == 1 &&
-          app.bind.size && !app.segments[0].bytes);
+          app.got_size == 8 && !app.linked && !app.segments[0].bytes);
+    const int chained = app.chained.size != 0;
+    CHECK(chained ? (!app.bind.size && app.exports.size) : (app.bind.size != 0));
     uint8_t buf[8];
     CHECK(!mp_image_fetch(&app, app.entry, buf, 4));
     mp_image_seal(&app);
@@ -237,19 +324,30 @@ static void linked(const char *main_path, const char *lib_path) {
     uint8_t *dylib = load(lib_path, &size);
     CHECK(mp_image_open(&lib, dylib, size, UINT64_C(0x200000000)));
     CHECK(lib.filetype == MP_IMAGE_DYLIB && !lib.entry && lib.init_count == 1 &&
-          !strcmp(lib.install_name, app.dependencies[0]) && lib.rebase.size && lib.exports.size);
-    CHECK(mp_image_read(&lib, lib.init_addr, buf, sizeof buf));
+          !strcmp(lib.install_name, app.dependencies[0]) && !lib.linked && lib.exports.size);
+    CHECK(chained == (lib.chained.size != 0) && lib.data_size >= 8);
+    CHECK(chained ? !lib.rebase.size : (lib.rebase.size != 0));
+    const size_t width = lib.init_is_offset ? 4 : 8;
+    CHECK(mp_image_read(&lib, lib.init_addr, buf, width));
     mp_image_seal(&lib);
     check_permissions(&lib);
     CHECK(!mp_image_fetch(&lib, lib.init_addr, buf, 4));
     CHECK(mp_image_fetch(&lib, lib.text_addr, buf, 4));
     CHECK(!memcmp(buf, dylib + (lib.text_addr - lib.base), 4));
-    CHECK(!mp_image_write(&lib, lib.init_addr, buf, sizeof buf));
+    CHECK(!mp_image_write(&lib, lib.init_addr, buf, width));
+    if (lib.init_is_offset) {
+        /* Probe an invalid target in the real linked table, after close. */
+        const size_t off = (size_t)(lib.init_addr - lib.base);
+        mp_image_close(&lib);
+        put32(dylib + off, UINT32_MAX);
+        CHECK(!mp_image_open(&lib, dylib, size, UINT64_C(0x200000000)));
+    }
     mp_image_close(&lib);
     mp_image_close(&app);
     free(dylib);
     free(exe);
-    puts("image: linked macOS ARM64 executable, dependency and initializer metadata passed");
+    printf("image: linked ARM64 %s executable, dependency and initializer metadata passed\n",
+           chained ? "chained" : "classic");
 }
 
 int main(int argc, char **argv) {

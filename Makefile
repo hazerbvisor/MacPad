@@ -1,7 +1,7 @@
 CC ?= cc
 CFLAGS ?= -O2
 WARNINGS = -std=c11 -Wall -Wextra -Werror -pedantic
-COMPONENTS = cpu loader ipc scheduler mailbox guestdata instrumentation startup surfaces image linking jitcache jitverify jitreplay guestfs services cachemeta guestinput jitnative
+COMPONENTS = cpu loader ipc scheduler mailbox guestdata instrumentation startup surfaces image linking jitcache jitverify jitreplay guestfs services cachemeta guestinput jitnative guestcall guestfault
 INCLUDES = $(addprefix -I,$(COMPONENTS) demo)
 SOURCES = smoke/main.c demo/mp_demo.c cpu/mp_cpu.c loader/mp_macho.c loader/mp_fixture.c ipc/mp_ipc.c scheduler/mp_scheduler.c mailbox/mp_mailbox.c guestdata/mp_guestdata.c instrumentation/mp_trace.c
 HEADERS = $(foreach dir,$(COMPONENTS) demo,$(wildcard $(dir)/*.h))
@@ -31,7 +31,15 @@ test-linked: build/test-linked
 	./build/test-linked build/dynamic/mp-probe build/dynamic/libMacPadProbe.dylib
 	sh image/test.sh build/dynamic/mp-probe build/dynamic/libMacPadProbe.dylib
 
+.PHONY: test-linked-chained
+test-linked-chained: build/test-linked
+	sh fixtures/dynamic/build.sh build/dynamic-chained --chained
+	./build/test-linked --expect-chained build/dynamic-chained/mp-probe build/dynamic-chained/libMacPadProbe.dylib
+	sh image/test.sh build/dynamic-chained/mp-probe build/dynamic-chained/libMacPadProbe.dylib
+	sh linking/test.sh build/dynamic-chained/mp-probe build/dynamic-chained/libMacPadProbe.dylib
+
 JIT_REPLAY_PAYLOAD ?= build/jit-replay-payload
+LINKED_EXPECT ?=
 .PHONY: test-linked-replay
 test-linked-replay:
 	@set -eu; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
@@ -39,7 +47,7 @@ test-linked-replay:
 	  "$$tmp/generate-replay" "$(JIT_REPLAY_PAYLOAD)/blocks.hex" "$$tmp/replay-blocks.S" "$$tmp/replay-table.c"; \
 	  $(CC) $(CFLAGS) $(WARNINGS) -DMP_LINKED_REPLAY $(LINKED_INCLUDES) -Ijitreplay \
 	    $(LINKED_SOURCES) jitreplay/mp_replay.c "$$tmp/replay-blocks.S" "$$tmp/replay-table.c" -o "$$tmp/test-linked-replay"; \
-	  "$$tmp/test-linked-replay" "$(JIT_REPLAY_PAYLOAD)/mp-probe" "$(JIT_REPLAY_PAYLOAD)/libMacPadProbe.dylib"
+	  "$$tmp/test-linked-replay" $(LINKED_EXPECT) "$(JIT_REPLAY_PAYLOAD)/mp-probe" "$(JIT_REPLAY_PAYLOAD)/libMacPadProbe.dylib"
 
 NATIVE_LINKED_SOURCES = $(LINKED_SOURCES) jitnative/mp_native.c jitcache/mp_jitcache.c
 NATIVE_LINKED_HEADERS = $(LINKED_HEADERS) $(wildcard jitnative/*.h jitcache/*.h)
@@ -51,11 +59,11 @@ test-linked-native: build/test-linked-native
 	./build/test-linked-native "$(JIT_REPLAY_PAYLOAD)/mp-probe" "$(JIT_REPLAY_PAYLOAD)/libMacPadProbe.dylib"
 
 
-GUEST_LAUNCH_SOURCES = tests/guestlaunch/main.c cpu/mp_cpu.c guestdata/mp_guestdata.c guestfs/mp_guestfs.c ipc/mp_ipc.c scheduler/mp_scheduler.c services/mp_services.c
-GUEST_LAUNCH_HEADERS = $(wildcard cpu/*.h guestdata/*.h guestfs/*.h ipc/*.h scheduler/*.h services/*.h)
+GUEST_LAUNCH_SOURCES = tests/guestlaunch/main.c cpu/mp_cpu.c guestdata/mp_guestdata.c guestfs/mp_guestfs.c guestcall/mp_guestcall.c guestfault/mp_guestfault.c ipc/mp_ipc.c scheduler/mp_scheduler.c services/mp_services.c surfaces/mp_surface.c
+GUEST_LAUNCH_HEADERS = $(wildcard cpu/*.h guestdata/*.h guestfs/*.h guestcall/*.h guestfault/*.h ipc/*.h scheduler/*.h services/*.h surfaces/*.h)
 .PHONY: test-guest-launch
 build/test-guest-launch: $(GUEST_LAUNCH_SOURCES) $(GUEST_LAUNCH_HEADERS) Makefile
 	mkdir -p build
-	$(CC) $(CFLAGS) $(WARNINGS) -Icpu -Iguestdata -Iguestfs -Iipc -Ischeduler -Iservices $(GUEST_LAUNCH_SOURCES) -o $@
+	$(CC) $(CFLAGS) $(WARNINGS) -Icpu -Iguestdata -Iguestfs -Iguestcall -Iguestfault -Iipc -Ischeduler -Iservices -Isurfaces $(GUEST_LAUNCH_SOURCES) -o $@
 test-guest-launch: build/test-guest-launch
 	./build/test-guest-launch

@@ -19,8 +19,8 @@ do not launch them as host processes.
   Pass `{"mp-probe", "7", NULL}`. An incorrect argc, missing second
   argument, incorrect second string or missing null sentinel returns 64
   when the containing guest memory is readable.
-- `libMacPadProbe.dylib` has a rebased `__mod_init_func` pointer. Run
-  its initializer once before the entry. The exported `_mp_accumulate`
+- Run the initializer of `libMacPadProbe.dylib` once before the entry.
+  The exported `_mp_accumulate`
   checks that the counter is exactly one; otherwise it returns 65.
 - The executable calls the export indirectly via a non-lazy GOT binding.
   Its input is the parsed digit, not an address. The result is **42**
@@ -34,8 +34,31 @@ llvm-objdump --macho --dylibs-used --bind --rebase --exports-trie \
     build/dynamic/mp-probe build/dynamic/libMacPadProbe.dylib
 ```
 
-This tests one small classic dyld-info binding contract. It does not run
-Apple's dyld, use a shared cache or prove system application compatibility.
+## Classic and chained modes
+
+The default build targets macOS 11 and uses `-no_fixup_chains` for the
+classic dyld-info streams and rebased `__mod_init_func` pointer. To build a
+second pair in a separate directory, use this from the repository root:
+
+```sh
+sh fixtures/dynamic/build.sh build/dynamic-chained --chained
+llvm-objdump --macho --chained-fixups --exports-trie --private-headers \
+    build/dynamic-chained/mp-probe build/dynamic-chained/libMacPadProbe.dylib
+```
+
+`make test-linked-chained` builds and checks this variant with the guest
+interpreter. It targets macOS 12 with LLVM LLD's `-fixup_chains`. Both
+images must use `LC_DYLD_CHAINED_FIXUPS` and `LC_DYLD_EXPORTS_TRIE`.
+With LLVM 21 the executable imports `_mp_accumulate` via the first library
+ordinal (import format 1, non-weak, no addend). Its GOT uses a 64-bit bind.
+LLD stores the constructor as a 32-bit offset in `__TEXT,__init_offsets`.
+The constructor follows two adjacent 64-bit pointers in `__DATA,__data`
+to the counter. They share one chain (pointer format 2, next stride 2 in
+four-byte units). The exported function uses the verified counter in an
+EOR to compute 35. A missing rebase or a wrong result fails the probe.
+
+These original fixtures test narrow linker contracts. Neither runs Apple's
+dyld, uses a shared cache or proves system application compatibility.
 
 ## Offline ARM64 replay handoff
 
@@ -63,6 +86,18 @@ python3 fixtures/dynamic/handoff.py verify "$dir" "$REPLAY_DIGEST"
 make build/test-linked
 build/test-linked --capture build/recheck.hex "$dir/mp-probe" "$dir/libMacPadProbe.dylib"
 cmp "$dir/blocks.hex" build/recheck.hex
+```
+
+For chained replay use a **separate** receipt and new directory. Capture
+with `build/test-linked --expect-chained --capture build/chained-blocks.hex`
+followed by the paths to the chained executable and dylib. Use that trace
+and image directory in `pack`. On the consumer, verify that receipt and
+re-capture with the same `--expect-chained` flag before comparing traces.
+For example, on an arm64 Mac after verifying the two payloads:
+
+```sh
+make test-linked-replay
+make test-linked-replay JIT_REPLAY_PAYLOAD=build/jit-replay-payload-chained LINKED_EXPECT=--expect-chained
 ```
 
 The receipt hashes three SHA-256 checksum lines in this order: `mp-probe`,

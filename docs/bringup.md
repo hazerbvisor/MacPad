@@ -28,7 +28,7 @@ Run `make test` or the iPad **Run guest self-test** to exercise both paths. The 
 
 ### 2. Real executable startup and dynamic linking
 
-The original [fixture reader](../loader/README.md) stays separate. `make test-linked` compiles and links an original SDK-free ARM64 Mach-O executable and its private dylib. The host harness maps both images, applies classic pointer rebases and eager binds, seals read-only data, builds the guest argument frame, and checks that an external call returns 42 only with correct arguments and exactly one initializer run. It also checks a missing dependency by install name. [Fixture source and build requirements](../fixtures/dynamic/README.md).
+The original [fixture reader](../loader/README.md) stays separate. `make test-linked` compiles and links an original SDK-free ARM64 Mach-O executable and its private dylib. The host harness maps both images, applies classic pointer rebases and eager binds, seals read-only data, builds the guest argument frame, and checks that an external call returns 42 only with correct arguments and exactly one initializer run. It also checks a missing dependency by install name. A second LLVM-linked pair passes through checked chained binds and rebases, with a read-only initializer offset table. These are both self-authored probes; neither runs Apple’s loader. [Fixture source and build requirements](../fixtures/dynamic/README.md).
 
 The [linked translation checks](jit-verification.md#linked-guest-two-different-tests) use this same pair. Hosted replay links translated arithmetic ahead of time. A separate local test requires live JIT on an already authorized Apple silicon Mac. Neither result advances the guest loader beyond this probe.
 
@@ -36,7 +36,7 @@ This harness deliberately calls the initializer and LC_MAIN entry itself. It doe
 
 ### 3. Darwin services and real init
 
-`make test-guest-launch` runs the original two-task startup fixture that reads a private in-memory configuration, discovers a named service, delivers one byte and wakes the receiving task. An unknown name faults the requesting fixture, and the port is revoked when either task exits or faults. This fixture uses custom service numbers and cannot start `launchd`; it tests the boundaries that a future Darwin compatibility layer will need.
+`make test-guest-launch` runs the original two-task startup fixture that reads a private in-memory configuration, discovers a named service, delivers one byte and wakes the receiving task. The receiver turns that byte into a checked RGBA pixel through its guest surface. An unknown name faults the requesting fixture without presenting a frame, and the port is revoked when either task exits or faults. The read-only guest configuration call is reusable and validates borrowed path bytes and the entire destination before copying. This fixture uses custom service numbers and cannot start `launchd`; it tests the boundaries that a future Darwin compatibility layer will need.
 
 Replace the synthetic register protocol at the guest ABI boundary. Model [Mach messages](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/mach/message.h), task-local port names, transferable rights, descriptor lifetimes, replies and timeouts. Implement the virtual files, descriptors, clocks, waits, threads and process lifecycle needed by the selected guest. A guest process must remain a virtual task, not a request to spawn an iPadOS process.
 

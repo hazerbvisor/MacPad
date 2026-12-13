@@ -516,6 +516,51 @@ static block_stats compare_backend(memory m, mp_cpu initial, size_t budget, int 
     return stats;
 }
 
+static void check_logical_backend(void)
+{
+    const uint32_t code[] = {
+        0x8a010002, 0x0a010003, /* and x2,x0,x1; and w3,w0,w1 */
+        0xaa010004, 0x2a010005, /* orr x4,x0,x1; orr w5,w0,w1 */
+        0xca010006, 0x4a010007, /* eor x6,x0,x1; eor w7,w0,w1 */
+        0xca010000,             /* eor x0,x0,x1 */
+        0x54000041, 0, RET      /* b.ne +8 (preserved flags); skipped; ret */
+    };
+    const mp_cpu start = {.pc = TEXT, .sp = DATA, .tpidr_el0 = 7, .nzcv = 0xb0000000,
+                          .x = {UINT64_C(0xff00ff00f0f0f0f0), UINT64_C(0x0f0f0f0f33333333)}};
+    mp_cpu ref = start;
+    memory m = fixture(code, WORDS(code));
+    assert(run(&ref, &m, 9) == MP_CPU_EXIT && ref.pc == TEXT + 36);
+    assert(ref.x[2] == UINT64_C(0x0f000f0030303030) && ref.x[3] == 0x30303030);
+    assert(ref.x[4] == UINT64_C(0xff0fff0ff3f3f3f3) && ref.x[5] == 0xf3f3f3f3);
+    assert(ref.x[6] == UINT64_C(0xf00ff00fc3c3c3c3) && ref.x[7] == 0xc3c3c3c3);
+    assert(ref.x[0] == ref.x[6] && ref.sp == DATA && ref.nzcv == start.nzcv);
+    assert(m.fetches == 9 && !m.reads && !m.writes);
+    for (int mode = -1; mode <= 1; ++mode) {
+        for (size_t budget = 0; budget <= 9; ++budget) {
+            block_stats s = compare_backend(fixture(code, WORDS(code)), start, budget, mode);
+            assert(s.calls == (budget != 0) && s.words == (budget < 7 ? budget : 7));
+        }
+    }
+
+    const uint32_t rejected[] = {
+        0x8a010400, 0x2a410000, 0xca810000, 0xaac103e0, /* LSL #1, LSR, ASR, ROR */
+        0x0a018000, 0x6a010000, 0xea01001f, /* reserved W shift, ANDS, TST */
+        0xaa2103e0, 0x8a210000, 0x4a210000, /* MVN, BIC, EON */
+        0x12000000, 0xb2400000, 0xd2400000  /* logical immediates */
+    };
+    for (size_t i = 0; i < WORDS(rejected); ++i) {
+        const uint32_t prefix[] = {0xca010000, rejected[i], RET};
+        m = fixture(prefix, WORDS(prefix));
+        ref = start;
+        assert(run(&ref, &m, 3) == MP_CPU_UNSUPPORTED && ref.pc == TEXT + 4);
+        assert(ref.x[0] == (start.x[0] ^ start.x[1]) && ref.nzcv == start.nzcv);
+        for (int mode = -1; mode <= 1; ++mode) {
+            block_stats s = compare_backend(fixture(prefix, WORDS(prefix)), start, 3, mode);
+            assert(s.calls == 1 && s.words == 1);
+        }
+    }
+}
+
 static void check_mapped_backend(void)
 {
     const uint32_t tail[] = {
@@ -648,6 +693,7 @@ int main(void)
     check_pair_faults();
     check_faults();
     check_legacy();
+    check_logical_backend();
     check_mapped_backend();
     check_lookahead();
     puts("CPU mapped: calls, stacks, widths, flags, addressing, thread pointers, W/X pairs, faults, legacy, backend parity passed");

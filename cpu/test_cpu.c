@@ -21,12 +21,26 @@ static const uint8_t math[] = {
     LE(0xd280001fu), /* movz xzr, #0 */
     LE(0x8b1f03e7u), /* add x7, xzr, xzr */
     LE(0x2a1f03e8u), /* mov w8, wzr */
-    LE(0xd503201fu)  /* nop */
+    LE(0xd503201fu), /* nop */
+    /* Clang AArch64 encodings, also exercised by the linked QEMU leaf. */
+    LE(0x8a040009u), /* and x9, x0, x4 */
+    LE(0x0a01000au), /* and w10, w0, w1 */
+    LE(0xaa04000bu), /* orr x11, x0, x4 */
+    LE(0x2a04000cu), /* orr w12, w0, w4 */
+    LE(0xca01000du), /* eor x13, x0, x1 */
+    LE(0x4a01000eu), /* eor w14, w0, w1 */
+    LE(0x8a0103efu), /* and x15, xzr, x1 */
+    LE(0x0a1f0030u), /* and w16, w1, wzr */
+    LE(0xaa1f0011u), /* orr x17, x0, xzr */
+    LE(0x4a0103f2u), /* eor w18, wzr, w1 */
+    LE(0xca04001fu), /* eor xzr, x0, x4 */
+    LE(0x0a01003fu)  /* and wzr, w1, w1 */
 };
 
 static void check_arithmetic(void)
 {
-    mp_cpu c = {.sp = 16, .pc = VA};
+    mp_cpu c = {.sp = 16, .pc = VA, .nzcv = 0xb0000000};
+    for (size_t i = 9; i <= 18; ++i) c.x[i] = UINT64_MAX;
     c.x[7] = c.x[8] = UINT64_MAX;
     assert(mp_cpu_run(&c, math, sizeof math, VA, sizeof math / 4) == MP_CPU_LIMIT);
     assert(c.pc == VA + sizeof math);
@@ -35,6 +49,11 @@ static void check_arithmetic(void)
     assert(c.x[3] == UINT32_MAX && c.x[4] == 0x1ffff);
     assert(c.x[5] == UINT32_MAX && c.x[6] == 4111 && c.sp == 4112);
     assert(c.x[7] == 0 && c.x[8] == 0);
+    assert(c.x[9] == 1 && c.x[10] == 1);
+    assert(c.x[11] == UINT64_C(0x123400000001ffff) && c.x[12] == 0x1ffff);
+    assert(c.x[13] == ~c.x[0] && c.x[14] == 0xfffffffe);
+    assert(!c.x[15] && !c.x[16] && c.x[17] == c.x[0] && c.x[18] == UINT32_MAX);
+    assert(c.nzcv == 0xb0000000);
 }
 
 static int backend(void *ctx, mp_cpu *state, const uint8_t *text, size_t size)
@@ -136,6 +155,42 @@ static void check_emitter(void)
     assert(mp_cpu_emit_arm64(math, sizeof math, out, need) == need);
 }
 
+static void check_logical_encodings(void)
+{
+    /* All sf/opc, shift-type, N and imm6 combinations, including reserved
+       32-bit shifts and the ORR-from-ZR alias. Only six forms per Rn pass. */
+    for (unsigned n = 0; n <= 31; n += 31) {
+        for (uint32_t op = 0; op < 8; ++op) {
+            for (uint32_t modifier = 0; modifier < 512; ++modifier) {
+                const uint32_t w = 0x0a010000u | (op << 29) | ((modifier >> 6) << 21)
+                                 | ((modifier & 63) << 10) | (n << 5);
+                const uint8_t code[] = {LE(0xd503201fu), LE(w)};
+                const int valid = !modifier && (op & 3) != 3;
+                mp_cpu c = {.pc = VA, .x = {1, 2}, .sp = 16, .nzcv = 0x60000000};
+                assert(mp_cpu_run(&c, code, sizeof code, VA, 2) ==
+                       (valid ? MP_CPU_LIMIT : MP_CPU_UNSUPPORTED));
+                assert(c.pc == VA + (valid ? 8 : 4) && c.sp == 16 && c.nzcv == 0x60000000);
+                uint8_t out[24] = {0};
+                assert((mp_cpu_emit_arm64(code, sizeof code, out, sizeof out) != 0) == valid);
+                if (!valid) {
+                    assert(c.x[0] == 1 && c.x[1] == 2);
+                    for (size_t k = 0; k < sizeof out; ++k) assert(!out[k]);
+                }
+            }
+        }
+    }
+
+    /* Guest x30/x18/x1 must be bank offsets, not host registers. */
+    const uint8_t code[] = {LE(0xca1203c1u)}; /* eor x1, x30, x18 */
+    const uint8_t expected[] = {
+        LE(0xd503245fu), LE(0xf9407809u), LE(0xf940480au), /* bti c; ldr x9; ldr x10 */
+        LE(0xca0a0129u), LE(0xf9000409u), LE(0xd65f03c0u)  /* eor x9,x9,x10; str x9; ret */
+    };
+    uint8_t out[sizeof expected];
+    assert(mp_cpu_emit_arm64(code, sizeof code, out, sizeof out) == sizeof expected);
+    assert(!memcmp(out, expected, sizeof expected));
+}
+
 /* Optional differential test. Emit a regular assembly file; the linker,
    not the process under test, constructs the executable text section. */
 static void assembly_oracle(void)
@@ -167,6 +222,7 @@ int main(int argc, char **argv)
     check_execution();
     check_bounds();
     check_emitter();
-    puts("CPU: arithmetic, service/resume, budget, bounds, backend, ARM64 emission passed");
+    check_logical_encodings();
+    puts("CPU: arithmetic, 8192 logical encodings, service/resume, budget, bounds, backend, ARM64 emission passed");
     return 0;
 }

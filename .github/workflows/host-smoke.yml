@@ -31,6 +31,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       replay_digest: ${{ steps.replay_payload.outputs.replay_digest }}
+      chained_digest: ${{ steps.replay_payload.outputs.chained_digest }}
     steps:
       - name: Clone and verify workflow commit
         shell: bash
@@ -54,7 +55,7 @@ jobs:
               if test -x "$d/ld64.lld"; then export PATH="$d:$PATH"; break; fi
             done
           fi
-          make test-linked CC=clang CFLAGS='-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer'
+          make test-linked test-linked-chained CC=clang CFLAGS='-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer'
       - name: Verify the full native test refuses a non-native host
         shell: bash
         run: |
@@ -70,10 +71,19 @@ jobs:
           ./build/test-linked --capture build/blocks.hex build/dynamic/mp-probe build/dynamic/libMacPadProbe.dylib
           digest=$(python3 fixtures/dynamic/handoff.py pack build/dynamic build/blocks.hex build/jit-replay-payload)
           echo "replay_digest=$digest" >> "$GITHUB_OUTPUT"
+          ./build/test-linked --expect-chained --capture build/chained-blocks.hex build/dynamic-chained/mp-probe build/dynamic-chained/libMacPadProbe.dylib
+          chained_digest=$(python3 fixtures/dynamic/handoff.py pack build/dynamic-chained build/chained-blocks.hex build/jit-replay-payload-chained)
+          echo "chained_digest=$chained_digest" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
           name: original-jit-replay-inputs
           path: build/jit-replay-payload/
+          if-no-files-found: error
+          retention-days: 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: original-chained-jit-replay-inputs
+          path: build/jit-replay-payload-chained/
           if-no-files-found: error
           retention-days: 1
   translated-linked-app:
@@ -91,9 +101,14 @@ jobs:
         with:
           name: original-jit-replay-inputs
           path: build/jit-replay-payload
+      - uses: actions/download-artifact@v4
+        with:
+          name: original-chained-jit-replay-inputs
+          path: build/jit-replay-payload-chained
       - name: Verify handoff and compare statically translated linked app
         env:
           REPLAY_DIGEST: ${{ needs.linked-arm64-app.outputs.replay_digest }}
+          CHAINED_DIGEST: ${{ needs.linked-arm64-app.outputs.chained_digest }}
         run: |
           test "$(uname -m)" = arm64
           python3 fixtures/dynamic/handoff.py verify build/jit-replay-payload "$REPLAY_DIGEST"
@@ -110,6 +125,19 @@ jobs:
             exit 1
           fi
           grep -F "translated replay incomplete" "$tmp/result.log"
+          python3 fixtures/dynamic/handoff.py verify build/jit-replay-payload-chained "$CHAINED_DIGEST"
+          ./build/test-linked --expect-chained --capture build/chained-recheck.hex build/jit-replay-payload-chained/mp-probe build/jit-replay-payload-chained/libMacPadProbe.dylib
+          cmp build/chained-recheck.hex build/jit-replay-payload-chained/blocks.hex
+          make test-linked-replay JIT_REPLAY_PAYLOAD=build/jit-replay-payload-chained LINKED_EXPECT=--expect-chained
+          mkdir "$tmp/chained"
+          cp build/jit-replay-payload-chained/mp-probe build/jit-replay-payload-chained/libMacPadProbe.dylib "$tmp/chained"
+          grep -F '6b010a4a' build/jit-replay-payload-chained/blocks.hex
+          grep -vF '6b010a4a' build/jit-replay-payload-chained/blocks.hex > "$tmp/chained/blocks.hex"
+          if make test-linked-replay JIT_REPLAY_PAYLOAD="$tmp/chained" LINKED_EXPECT=--expect-chained > "$tmp/chained/result.log" 2>&1; then
+            echo "Replay unexpectedly passed with the translated EOR block missing" >&2
+            exit 1
+          fi
+          grep -F "translated replay incomplete" "$tmp/chained/result.log"
   ipad-build:
     runs-on: macos-latest
     steps:

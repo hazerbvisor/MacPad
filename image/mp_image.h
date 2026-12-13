@@ -33,11 +33,16 @@ typedef struct {
     size_t segment_count, dependency_count;
     mp_image_segment segments[MP_IMAGE_SEGMENTS];
     char install_name[MP_IMAGE_NAME], dependencies[MP_IMAGE_DEPENDENCIES][MP_IMAGE_NAME];
-    mp_image_span rebase, bind, weak_bind, lazy_bind, exports;
-    uint64_t init_addr; /* First 64-bit initializer pointer slot, not its value. */
+    /* Classic streams OR the modern chained+exports pair, never both.
+     * Opening validates span boundaries only; the linker checks contents. */
+    mp_image_span rebase, bind, weak_bind, lazy_bind, exports, chained;
+    uint64_t init_addr; /* Guest table address, not its first value. */
     size_t init_count;
+    int init_is_offset; /* u32 offsets from base, otherwise u64 guest pointers. */
+    uint64_t data_addr, data_size, got_addr, got_size; /* Guest section bounds. */
     uint64_t text_addr, text_size; /* File-backed __TEXT,__text guest span. */
     int sealed;
+    int linked; /* Set by the fixture linker only after applying all fixups. */
 } mp_image;
 
 /* Takes a fresh output object and borrows the immutable file until close.

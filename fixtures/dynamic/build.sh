@@ -1,9 +1,17 @@
 #!/bin/sh
 # Assemble and link our own guest inputs. Never launch them on the host.
 set -eu
-if [ "$#" != 1 ] || [ -z "$1" ]; then
-    printf 'usage: %s OUTPUT_DIRECTORY\n' "$0" >&2
+if [ "$#" -lt 1 ] || [ -z "$1" ] || [ "$1" = --chained ] || [ "$#" -gt 2 ] ||
+   { [ "$#" -eq 2 ] && [ "$2" != --chained ]; }; then
+    printf 'usage: %s OUTPUT_DIRECTORY [--chained]\n' "$0" >&2
     exit 2
+fi
+
+platform=11.0
+fixups=-no_fixup_chains
+if [ "$#" -eq 2 ]; then
+    platform=12.0
+    fixups=-fixup_chains
 fi
 
 cc=${CLANG:-clang}
@@ -21,13 +29,16 @@ mkdir -p "$1"
 out=$(CDPATH='' cd "$1" && pwd)
 tmp=$(mktemp -d "$out/.build.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
-for name in main probe; do
-    "$cc" -target arm64-apple-macos11.0 -c "$src/$name.s" -o "$tmp/$name.o"
-done
+set -- -target "arm64-apple-macos$platform"
+"$cc" "$@" -c "$src/main.s" -o "$tmp/main.o"
+if [ "$fixups" = -fixup_chains ]; then
+    set -- "$@" -Wa,-defsym,MP_CHAINED=1
+fi
+"$cc" "$@" -c "$src/probe.s" -o "$tmp/probe.o"
 
-# Only non-lazy imports, no SDK, C runtime, or host symbols. Keep the
-# classic opcode streams so constructor rebases and GOT binds are testable.
-set -- -arch arm64 -platform_version macos 11.0 11.0 -no_fixup_chains
+# Same non-lazy import and initializer, two encodings. The classic mode
+# keeps its macOS 11 deployment target and original linker arguments.
+set -- -arch arm64 -platform_version macos "$platform" "$platform" "$fixups"
 case "${ld##*/}" in
     lld|lld-[0-9]*) set -- -flavor darwin "$@" ;;
 esac

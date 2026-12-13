@@ -50,13 +50,23 @@ static uint32_t arithmetic(void) {
     }
 }
 
+static uint32_t logical(void) {
+    const uint32_t width = next() & 0x80000000u;
+    const uint32_t registers = next() & 0x001f03ffu;
+    return width | 0x0a000000u | ((next() % 3u) << 29) | registers;
+}
+
 static void reject_unsupported(void) {
     /* Each invalid test replaces a word in a previously cached valid block. */
     const uint32_t excluded[] = {
         0xd4001001u, 0xd65f03c0u, 0xd61f0000u, 0xd63f0000u, 0x14000001u,
         0x94000001u, 0x54000000u, 0xb4000000u, 0xf9400000u, 0x39000000u,
         0xa9400400u, 0xa9000400u, 0x90000000u, 0xd53bd040u, 0xf100001fu,
-        0x52c00000u, 0xffffffffu, 0u
+        0x52c00000u, 0xffffffffu, 0u,
+        0xea0700c6u, 0x6a0700dfu, /* ANDS, TST */
+        0x0a2700c6u, 0xea2700c6u, 0xaa2700c6u, 0x4a2700c6u, /* BIC/S, ORN, EON */
+        0x0a0704c6u, 0xaa4700c6u, 0xca8700c6u, 0x0ac700c6u, /* LSL #1, LSR/ASR/ROR #0 */
+        0xd2401cc6u, 0x0a0780c6u /* EOR immediate, reserved W shift by 32 */
     };
     mp_jitcache_t cache;
     mp_jitcache_init(&cache);
@@ -66,17 +76,21 @@ static void reject_unsupported(void) {
     const size_t length = mp_jitcache_get(&cache, 0, code, sizeof code, &block);
     CHECK(length && length <= sizeof witness && block);
     memcpy(witness, block, length);
+    uint8_t rejected[MP_JITCACHE_MAX_OUTPUT];
+    memset(rejected, 0x5a, sizeof rejected);
     for (size_t i = 0; i < sizeof excluded / sizeof *excluded; ++i) {
         for (size_t off = 0; off < sizeof code; off += 4) {
             word(code + off, excluded[i]);
             CHECK(!mp_cpu_emit_arm64(code, sizeof code, NULL, 0));
+            CHECK(!mp_cpu_emit_arm64(code, sizeof code, rejected, sizeof rejected));
+            for (size_t j = 0; j < sizeof rejected; ++j) CHECK(rejected[j] == 0x5a);
             CHECK(!mp_jitcache_get(&cache, 0, code, sizeof code, &block) && !block);
             word(code + off, 0x91000400u);
             CHECK(mp_jitcache_get(&cache, 0, code, sizeof code, &block) == length);
             CHECK(block && !memcmp(block, witness, length));
         }
     }
-    CHECK(cache.rejected == 54 && cache.hits == 54 && cache.misses == 1);
+    CHECK(cache.rejected == 90 && cache.hits == 90 && cache.misses == 1);
 }
 
 /* Emit object bytes as words on little-endian hosts. The comparison includes
@@ -142,10 +156,37 @@ static const struct edge edges[] = {
     {0xd2fffffd, UINT64_C(0xffff000000000000)}, /* movz x29,#0xffff,lsl #48 */
     {0x12b579b3, 0x5432ffff},                  /* movn w19,#0xabcd,lsl #16 */
     {0x52bfdb94, 0xfedc0000},                  /* movz w20,#0xfedc,lsl #16 */
+
+    /* x6=0xcccc... and x7=0xaaaa... exercise 00, 01, 10, 11 in every
+       nibble. Alias the destination with each source and check all ZR roles. */
+    {0x8a0700c6, UINT64_C(0x8888888888888888)}, /* and x6,x6,x7 */
+    {0x8a0703e8, 0},                           /* and x8,xzr,x7 */
+    {0x8a1f00c9, 0},                           /* and x9,x6,xzr */
+    {0x8a0700df, INITIAL_SP},                  /* and xzr,x6,x7 */
+    {0x0a0700c7, 0x88888888},                  /* and w7,w6,w7 */
+    {0x0a0703e8, 0},                           /* and w8,wzr,w7 */
+    {0x0a1f00c9, 0},                           /* and w9,w6,wzr */
+    {0x0a0700df, INITIAL_SP},                  /* and wzr,w6,w7 */
+    {0xaa0700c6, UINT64_C(0xeeeeeeeeeeeeeeee)}, /* orr x6,x6,x7 */
+    {0xaa0703e8, UINT64_C(0xaaaaaaaaaaaaaaaa)}, /* orr x8,xzr,x7 (mov) */
+    {0xaa1f00c9, UINT64_C(0xcccccccccccccccc)}, /* orr x9,x6,xzr */
+    {0xaa0700df, INITIAL_SP},                  /* orr xzr,x6,x7 */
+    {0x2a0700c7, 0xeeeeeeee},                  /* orr w7,w6,w7 */
+    {0x2a0703e8, 0xaaaaaaaa},                  /* orr w8,wzr,w7 (mov) */
+    {0x2a1f00c9, 0xcccccccc},                  /* orr w9,w6,wzr */
+    {0x2a0700df, INITIAL_SP},                  /* orr wzr,w6,w7 */
+    {0xca0700c6, UINT64_C(0x6666666666666666)}, /* eor x6,x6,x7 */
+    {0xca0703e8, UINT64_C(0xaaaaaaaaaaaaaaaa)}, /* eor x8,xzr,x7 */
+    {0xca1f00c9, UINT64_C(0xcccccccccccccccc)}, /* eor x9,x6,xzr */
+    {0xca0700df, INITIAL_SP},                  /* eor xzr,x6,x7 */
+    {0x4a0700c7, 0x66666666},                  /* eor w7,w6,w7 */
+    {0x4a0703e8, 0xaaaaaaaa},                  /* eor w8,wzr,w7 */
+    {0x4a1f00c9, 0xcccccccc},                  /* eor w9,w6,wzr */
+    {0x4a0700df, INITIAL_SP},                  /* eor wzr,w6,w7 */
 };
 
 static void generate_case(mp_jitcache_t *cache, unsigned id, size_t count,
-                          const struct edge *edge) {
+                          const struct edge *edge, size_t logical_stride) {
     uint8_t code[MP_JITCACHE_MAX_INPUT], output[MP_JITCACHE_MAX_OUTPUT];
     struct bank input, expected;
     memset(&input, 0xa5, sizeof input);
@@ -163,10 +204,15 @@ static void generate_case(mp_jitcache_t *cache, unsigned id, size_t count,
         input.cpu.x[3] = INT64_MAX;
         input.cpu.x[4] = UINT64_C(0x0123456789abcdef);
         input.cpu.x[5] = UINT64_C(0x8000000080000000);
+        input.cpu.x[6] = UINT64_C(0xcccccccccccccccc);
+        input.cpu.x[7] = UINT64_C(0xaaaaaaaaaaaaaaaa);
+        input.cpu.nzcv = 0xf0000000u;
         input.cpu.sp = INITIAL_SP;
         word(code, edge->op);
     } else {
-        for (size_t i = 0; i < count; ++i) word(code + 4 * i, arithmetic());
+        if (logical_stride) input.cpu.nzcv = (id & 15u) << 28;
+        for (size_t i = 0; i < count; ++i)
+            word(code + 4 * i, logical_stride && !(i % logical_stride) ? logical() : arithmetic());
     }
     memcpy(&expected, &input, sizeof input);
     const size_t n = mp_cpu_emit_arm64(code, count * 4, output, sizeof output);
@@ -178,6 +224,7 @@ static void generate_case(mp_jitcache_t *cache, unsigned id, size_t count,
     }
     CHECK(mp_cpu_run(&expected.cpu, code, count * 4, input.cpu.pc, count) == MP_CPU_LIMIT);
     CHECK(expected.cpu.pc == input.cpu.pc + count * 4);
+    CHECK(expected.cpu.nzcv == input.cpu.nzcv && expected.cpu.tpidr_el0 == input.cpu.tpidr_el0);
     expected.cpu.pc = input.cpu.pc; /* Dispatch advances PC, not the leaf. */
     if (edge) {
         struct bank oracle;
@@ -256,9 +303,15 @@ int main(void) {
     mp_jitcache_t cache;
     mp_jitcache_init(&cache);
     start_harness();
-    for (unsigned i = 0; i < 128; ++i) generate_case(&cache, i + 1, i % 64 + 1, NULL);
+    unsigned id = 0;
+    for (unsigned i = 0; i < 128; ++i) generate_case(&cache, ++id, i % 64 + 1, NULL, 0);
     for (unsigned i = 0; i < sizeof edges / sizeof *edges; ++i)
-        generate_case(&cache, 129 + i, 1, &edges[i]);
+        generate_case(&cache, ++id, 1, &edges[i], 0);
+    /* Preserve the old seeded corpus. Also test full-length blocks over
+       every initial NZCV value, one pure logical and 15 interleaved. */
+    for (unsigned i = 0; i < 16; ++i)
+        generate_case(&cache, ++id, 64, NULL, i ? 2 : 1);
+    CHECK(id == 200); /* 201..220 are reserved for host ABI failures. */
     finish_harness();
     CHECK(!ferror(stdout));
     return 0;

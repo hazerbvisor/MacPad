@@ -1,9 +1,17 @@
 #!/bin/sh
 set -eu
-cd "$(dirname "$0")"
+src=$(dirname "$0")
 build=$(mktemp -d)
 trap 'rm -rf "$build"' EXIT
-# shellcheck disable=SC2086
-"${CC:-cc}" ${CFLAGS:--O2} -std=c11 -Wall -Wextra -Werror -pedantic \
-    mp_link.c test_link.c -o "$build/test-link"
+compile() {
+    "${CC:-cc}" ${CFLAGS:--O2} -std=c11 -Wall -Wextra -Werror -pedantic \
+        "$src/mp_link.c" "$@" -o "$build/test-link"
+}
+compile "$src/test_link.c"
 "$build/test-link"
+compile "$src/test_chained.c"
+"$build/test-link"
+if [ "$#" -ne 0 ]; then
+    compile "$src/test_chained_files.c" "$src/../image/mp_image.c"
+    "$build/test-link" "$@"
+fi

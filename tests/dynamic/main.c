@@ -215,6 +215,10 @@ static int test_pair(run_context *ctx) {
         fprintf(stderr, "probe link: %s\n", error);
         return 0;
     }
+    if (mp_link_pair(&ctx->app, &ctx->dylib, error, sizeof error)) {
+        fputs("probe pair unexpectedly accepted a second link\n", stderr);
+        return 0;
+    }
     mp_image_seal(&ctx->app);
     mp_image_seal(&ctx->dylib);
     const char *const argv[] = {"mp-probe", "7", NULL};
@@ -225,19 +229,25 @@ static int test_pair(run_context *ctx) {
         return 0;
     }
 
-    uint8_t ptr[8];
+    uint8_t ptr[8] = {0};
+    const size_t init_width = ctx->dylib.init_is_offset ? 4 : 8;
     if (ctx->dylib.init_count != 1 || !ctx->dylib.init_addr ||
-        !mp_image_read(&ctx->dylib, ctx->dylib.init_addr, ptr, sizeof ptr)) {
+        !mp_image_read(&ctx->dylib, ctx->dylib.init_addr, ptr, init_width)) {
         fputs("expected exactly one mapped dylib initializer\n", stderr);
         return 0;
     }
-    const mp_cpu initial_ctor = {.pc = load_le64(ptr), .sp = startup.sp};
+    uint64_t ctor_addr = load_le64(ptr);
+    if (ctx->dylib.init_is_offset) {
+        if (ctor_addr > UINT64_MAX - ctx->dylib.base) return 0;
+        ctor_addr += ctx->dylib.base;
+    }
+    const mp_cpu initial_ctor = {.pc = ctor_addr, .sp = startup.sp};
     const mp_cpu initial_main = {
         .x = {startup.argc, startup.argv, startup.envp, startup.apple},
         .pc = ctx->app.entry, .sp = startup.sp
     };
     if (!initial_ctor.pc || image_at(ctx, initial_ctor.pc) != &ctx->dylib) return 0;
-    if (mp_image_write(&ctx->dylib, ctx->dylib.init_addr, ptr, sizeof ptr) ||
+    if (mp_image_write(&ctx->dylib, ctx->dylib.init_addr, ptr, init_width) ||
         fetch_guest(ctx, startup.sp, ptr, 4)) {
         fputs("read-only initializer or non-executable stack protection missing\n", stderr);
         return 0;
@@ -263,25 +273,27 @@ static int test_pair(run_context *ctx) {
 }
 
 int main(int argc, char **argv) {
-#if defined(MP_LINKED_REPLAY) || defined(MP_LINKED_NATIVE)
-    const int capture = 0;
-    if (argc != 3) {
-        fputs("usage: linked backend probe MP_PROBE LIBMACPADPROBE (no capture mode)\n", stderr);
-        return 2;
-    }
-#else
-    const int capture = argc == 5 && strcmp(argv[1], "--capture") == 0;
-    if (argc != 3 && !capture) {
-        fputs("usage: test-linked [--capture BLOCKS_HEX] MP_PROBE LIBMACPADPROBE\n", stderr);
-        return 2;
+    int app_arg = 1;
+    const int expect_chained = argc > app_arg && strcmp(argv[app_arg], "--expect-chained") == 0;
+    if (expect_chained) ++app_arg;
+    const char *capture_path = NULL;
+#if !defined(MP_LINKED_REPLAY) && !defined(MP_LINKED_NATIVE)
+    if (argc - app_arg == 4 && strcmp(argv[app_arg], "--capture") == 0) {
+        capture_path = argv[app_arg + 1];
+        app_arg += 2;
     }
 #endif
+    if (argc - app_arg != 2) {
+        fputs("usage: linked probe [--expect-chained] [--capture BLOCKS_HEX] MP_PROBE LIBMACPADPROBE\n",
+              stderr);
+        return 2;
+    }
+    const int capture = capture_path != NULL;
     run_context *ctx = calloc(1, sizeof *ctx);
     uint8_t *a = NULL, *b = NULL;
     size_t an = 0, bn = 0;
     int result = 1;
-    if (ctx && capture) ctx->trace = fopen(argv[2], "wb");
-    const int app_arg = capture ? 3 : 1;
+    if (ctx && capture) ctx->trace = fopen(capture_path, "wb");
 #ifdef MP_LINKED_NATIVE
     if (ctx && !capture) {
         ctx->native = mp_native_create();
@@ -302,7 +314,12 @@ int main(int argc, char **argv) {
     } else if (!mp_image_open(&ctx->app, a, an, 0) ||
                !mp_image_open(&ctx->dylib, b, bn, DYLIB_SLIDE)) {
         fputs("failed to parse the locally linked probe pair\n", stderr);
+    } else if (!!ctx->app.chained.size != !!ctx->dylib.chained.size ||
+               (expect_chained && !ctx->app.chained.size)) {
+        fputs("probe pair did not use the requested matching chained fixup format\n", stderr);
     } else if (test_pair(ctx)) {
+        if (ctx->app.chained.size)
+            puts("PASS: linked ARM64 probe used modern chained fixups");
         puts("PASS: linked ARM64 probe read argv, resolved an import, and returned 42 only with one initializer run");
         puts("PASS: missing dylib reported by install name");
         result = 0;
