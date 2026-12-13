@@ -1,6 +1,7 @@
 /* Test only the original self-rebasing fixture, not arbitrary images. */
 #include "mp_cpu.h"
 #include "mp_image.h"
+#include "mp_chain_inventory.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -47,6 +48,13 @@ static int run(const uint8_t *file, size_t n, uint64_t slide, int lock_first, ui
     size_t slot_off = n;
     int ok = 0;
     if (!mp_image_open_bootstrap(im, file, n, slide)) goto end;
+    mp_chain_inventory report;
+    if (!mp_chain_inventory_read(im, &report) || report.count != 1 ||
+        report.pointer_format != 2 || im->const_addr < im->base ||
+        im->data_addr < im->base ||
+        report.slots[0].slot_offset != im->const_addr - im->base ||
+        report.slots[0].target_offset != im->data_addr - im->base)
+        goto end;
     for (size_t i = 0; i < im->segment_count; ++i) {
         const mp_image_segment *s = &im->segments[i];
         if (strcmp(s->name, "__DATA_CONST") != 0 || im->const_addr < s->vmaddr) continue;

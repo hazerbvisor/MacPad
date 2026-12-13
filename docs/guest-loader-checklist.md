@@ -43,7 +43,10 @@ test or treat inspection as authorization to execute it.
   unsupported instruction or service with image-relative PC and stop. A
   separate test must observe the guest's protection request and verify that
   later writes to the locked data fail. The original fixture's host lock
-  does not satisfy this requirement.
+  does not satisfy this requirement. Published standalone dyld obtains a timestamp and
+  records an early trace before rebase; a selected guest may stop even before its
+  first write. Do not classify a successful fixture clock or an available host
+  clock as a verified Darwin startup path.
 - [ ] Mirror [XNU's loader handoff](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/mach_loader.c) to the guest dynamic linker's entry, not the app's `LC_MAIN`. Validate executable mappings and distinguish bootstrap dyld from a later in-cache handoff.
 - [ ] At initial SP, pack guest words in [Darwin order](https://github.com/apple-oss-distributions/dyld/blob/main/dyld/dyldStartup.s#L23-L85): main header address, argc, argv, NULL, envp, NULL, apple, NULL. Strings are guest-owned and NUL-terminated. Use the build's [apple parameters](https://github.com/apple-oss-distributions/dyld/blob/main/dyld/DyldProcessConfig.cpp#L603-L638), including `executable_path`, not Linux auxv. ARM64 dyld saves SP into X0 then aligns SP to 16 bytes. [Calling main](https://github.com/apple-oss-distributions/dyld/blob/main/dyld/dyldMain.cpp#L1338-L1353) with argc/argv/envp/apple is later.
 - [ ] Trace guest dyld resolving a system dependency from the pinned cache into a self-authored program that actually imports it. Record the retired guest call target and return, the matched image/offset, result and exit. Withhold one cache member and require explicit failure, no import call, and no host fallback. No host symbol substitutions. Bound instructions and time; report the first unsupported operation and guest-relative PC.

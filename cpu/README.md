@@ -64,10 +64,11 @@ and retain the state and context on yields. The mapped interpreter adds:
   forming a value does not dereference it.
 - BR, BL/BLR with X30 link, RET Xn (only RET to zero exits), SUBS/CMP
   immediate and B.cond. Flags use `nzcv` bits 31:28.
-- Non-flag-setting W/X AND immediate, including rotated, replicated masks.
+- Non-flag-setting W/X AND and ORR immediate, including rotated, replicated masks.
   Source register 31 is ZR; destination 31 writes WSP or SP. This covers the
   initial arm64 stack realignment in [Apple’s published entry sequence](https://github.com/apple-oss-distributions/dyld/blob/main/dyld/dyldStartup.s#L81-L86).
-  Reserved masks are rejected. This does not implement the loader itself.
+  ORR with a zero source also covers MOV bitmask constants. Reserved
+  masks, EOR immediate and flag-setting forms are rejected.
 - TBZ/TBNZ test a single register bit (0–63) without touching flags or LR.
   The signed PC-relative range is −32,768 to +32,764 bytes. Only a taken
   branch checks displacement overflow; a zero displacement can loop until
@@ -118,7 +119,7 @@ qemu-aarch64. It statically links the translated arithmetic fixture into an
 ARM64 test executable and compares the entire register bank to the interpreter.
 
 `sh cpu/test.sh --compiled` uses Clang and llvm-objcopy (override with
-`CLANG` and `LLVM_OBJCOPY`) to compile five freestanding C fixtures
+`CLANG` and `LLVM_OBJCOPY`) to compile six freestanding C fixtures
 as arm64 macOS objects and read their isolated `__TEXT,__text` sections.
 The vector copy must compile to post-indexed LDR/STR; the dependency-slot
 lookup must emit test-bit branches, and the aligned frame must mask SP.
@@ -130,6 +131,15 @@ and steps in four-byte units, exercising the [record layout](https://github.com/
 and [stride](https://github.com/apple-oss-distributions/dyld/blob/main/common/MachOFile.cpp#L1457-L1463)
 used in [standalone loader rebasing](https://github.com/apple-oss-distributions/dyld/blob/main/dyld/dyldMain.cpp#L1166-L1175).
 It is a CPU workload, not a general file parser or authenticated-pointer implementation.
+The sixth is a **guest-only** read of the [arm64 clock capability byte](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/arm/cpu_capabilities.h#L311-L318).
+With a zero launch timestamp, [standalone startup](https://github.com/apple-oss-distributions/dyld/blob/fd8d0c4d52320ebf64db34f3cb280310d905c5ae/dyld/dyldMain.cpp#L1257-L1269)
+requests continuous time before its first rebase.
+[XNU's wrapper](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/libsyscall/wrappers/mach_continuous_time.c#L58-L81)
+checks this byte. The test builds the address with an ORR immediate alias,
+faults on the missing guest byte, and resumes with a synthetic read callback.
+It does not map a commpage, read a hardware clock or establish which exact
+instructions a particular dyld build uses.
+
 Tests check checksums, data, guest access counts, inactive-table
 short-circuiting, stack restoration, missing
 terminators and parity with accepting/declining test backends. They do not

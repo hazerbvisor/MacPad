@@ -10,7 +10,7 @@ enum opcode {
     MOVE_WIDE, MOVE_REG, ARITH_IMM, ARITH_REG, LOGICAL_REG, UBFM, NOP,
     BRANCH, COMPARE_BRANCH, RETURN, SERVICE, UNKNOWN,
     TRANSFER, CALL, SUB_FLAGS, COND_BRANCH, PC_RELATIVE, BRANCH_REG, CALL_REG,
-    READ_TPIDR, WRITE_TPIDR, TRANSFER_PAIR, TRANSFER_IMM9, TEST_BRANCH, AND_IMM
+    READ_TPIDR, WRITE_TPIDR, TRANSFER_PAIR, TRANSFER_IMM9, TEST_BRANCH, LOGICAL_IMM
 };
 enum { BLOCK_LIMIT = 64, ZERO = 31, TEMP = 9, RHS = 10 };
 
@@ -238,13 +238,14 @@ static enum opcode decode_mapped(uint32_t w)
     if ((w & 0x7f800000u) == 0x71000000u) return SUB_FLAGS;
     if ((w & 0xff000010u) == 0x54000000u) return COND_BRANCH;
     if ((w & 0x7e000000u) == 0x36000000u) return TEST_BRANCH;
-    if ((w & 0x7f800000u) == 0x12000000u) return AND_IMM;
+    /* opc=0,1 only: AND / ORR, not EOR or flag-setting ANDS. */
+    if ((w & 0x5f800000u) == 0x12000000u) return LOGICAL_IMM;
     return decode(w);
 }
 
 /* A64 logical immediates encode a rotated run of ones repeated across
    the word. Zero is never encodable, so it signals a reserved encoding. */
-static uint64_t and_mask(uint32_t w)
+static uint64_t logical_mask(uint32_t w)
 {
     const unsigned n = (w >> 22) & 1, s = (w >> 10) & 63;
     const unsigned selector = (n << 6) | (63 ^ s);
@@ -403,11 +404,12 @@ mp_cpu_stop mp_cpu_run_mapped_with_backend(mp_cpu *cpu, size_t budget,
             interpret(cpu, w, op);
         } else {
             switch (op) {
-            case AND_IMM: {
-                const uint64_t mask = and_mask(w);
+            case LOGICAL_IMM: {
+                const uint64_t mask = logical_mask(w);
                 if (!mask) return MP_CPU_UNSUPPORTED;
                 /* Rn=31 reads ZR; Rd=31 instead writes SP/WSP. */
-                const uint64_t value = narrowed(reg(cpu, (w >> 5) & 31) & mask, w);
+                const uint64_t src = reg(cpu, (w >> 5) & 31);
+                const uint64_t value = narrowed((w & (1u << 29)) ? src | mask : src & mask, w);
                 if ((w & 31) == ZERO) cpu->sp = value;
                 else cpu->x[w & 31] = value;
                 break;
