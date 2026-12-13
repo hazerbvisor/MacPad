@@ -30,10 +30,13 @@ static enum opcode decode(uint32_t w)
     if ((w & 0x7fe0ffe0u) == 0x2a0003e0u) return MOVE_REG;
     if ((w & 0x3f800000u) == 0x11000000u) return ARITH_IMM;
     if ((w & 0x3fe0fc00u) == 0x0b000000u) return ARITH_REG;
-    /* AND, ORR, EOR with LSL #0 and N=0 only; MOV alias handled above.
-       opc=3 sets flags and cannot be sent to an arithmetic leaf. */
-    if ((w & 0x1fe0fc00u) == 0x0a000000u && ((w >> 29) & 3) != 3)
+    /* AND, ORR, EOR with LSL and N=0 only; MOV alias handled above.
+       opc=3 sets flags; W instructions reserve imm6[5]. */
+    if ((w & 0x1fe00000u) == 0x0a000000u) {
+        if (((w >> 29) & 3) == 3 || (!(w >> 31) && (w & (1u << 15))))
+            return UNKNOWN;
         return LOGICAL_REG;
+    }
     if (w == 0xd503201fu) return NOP;
     if ((w & 0xfc000000u) == 0x14000000u) return BRANCH;
     if ((w & 0x7e000000u) == 0x34000000u) return COMPARE_BRANCH;
@@ -72,9 +75,13 @@ static void interpret(mp_cpu *c, uint32_t w, enum opcode op)
     } else if (op == MOVE_REG) {
         v = reg(c, m);
     } else if (op == LOGICAL_REG) {
-        const uint64_t lhs = reg(c, n), rhs = reg(c, m);
+        /* A left shift cannot move upper X bits into a W result. */
+        const unsigned shift = (w >> 10) & 63;
+        const uint64_t lhs = reg(c, n), rhs = reg(c, m) << shift;
         const unsigned opc = (w >> 29) & 3;
-        v = opc == 0 ? lhs & rhs : opc == 1 ? lhs | rhs : lhs ^ rhs;
+        if (opc == 0) v = lhs & rhs;
+        else if (opc == 1) v = lhs | rhs;
+        else v = lhs ^ rhs;
     } else {
         bool imm = op == ARITH_IMM;
         uint64_t lhs = imm && n == ZERO ? c->sp : reg(c, n);
@@ -443,7 +450,8 @@ static size_t translate(const uint8_t *text, size_t size, uint8_t *out)
             load_slot(&wr, TEMP, n, true, true);
             emit(&wr, (w & ~1023u) | (TEMP << 5) | TEMP);
         } else if (op == ARITH_REG || op == LOGICAL_REG) {
-            /* Both classes use ZR, never SP. Replace all three operands. */
+            /* Both classes use ZR, never SP. Replace all register fields;
+               preserve the validated logical LSL immediate in bits 15:10. */
             load_slot(&wr, TEMP, n, false, true);
             load_slot(&wr, RHS, m, false, true);
             emit(&wr, (w & ~0x001f03ffu) | (RHS << 16) | (TEMP << 5) | TEMP);

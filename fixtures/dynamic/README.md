@@ -55,7 +55,7 @@ LLD stores the constructor as a 32-bit offset in `__TEXT,__init_offsets`.
 The constructor follows two adjacent 64-bit pointers in `__DATA,__data`
 to the counter. They share one chain (pointer format 2, next stride 2 in
 four-byte units). The exported function uses the verified counter in an
-EOR to compute 35. A missing rebase or a wrong result fails the probe.
+shifted EOR to compute 35. A missing rebase or a wrong result fails the probe.
 
 These original fixtures test narrow linker contracts. Neither runs Apple's
 dyld, uses a shared cache or proves system application compatibility.

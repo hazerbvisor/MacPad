@@ -1,5 +1,6 @@
 /* End-to-end check for the original toolchain-linked probe, not a macOS launcher. */
 #include "mp_cpu.h"
+#include "mp_guestargs.h"
 #include "mp_image.h"
 #include "mp_link.h"
 #include "mp_startup.h"
@@ -25,10 +26,16 @@
 #define INSTALL_NAME "@executable_path/libMacPadProbe.dylib"
 #define INSN_BUDGET 1024u
 #define TRACE_LIMIT 1024u
+#define LOADER_CAP 512u
+#define LOADER_ROM_SIZE 4096u
+#define LOADER_ROM MP_GUESTARGS_DESCRIPTOR
+#define HANDOFF_BUDGET 160u
 
 typedef struct {
     mp_image app, dylib;
-    uint8_t stack[STACK_SIZE];
+    uint8_t stack[STACK_SIZE], loader[LOADER_CAP], descriptor[32];
+    size_t loader_size;
+    int handoff;
     FILE *trace;
     size_t traced;
     int trace_failed;
@@ -76,7 +83,14 @@ static mp_image *image_at(run_context *ctx, uint64_t address) {
 }
 
 static int fetch_guest(void *opaque, uint64_t address, uint8_t *buf, size_t n) {
-    mp_image *im = image_at(opaque, address);
+    run_context *ctx = opaque;
+    if (address >= MP_GUESTARGS_ENTRY && address - MP_GUESTARGS_ENTRY < ctx->loader_size) {
+        const size_t offset = (size_t)(address - MP_GUESTARGS_ENTRY);
+        if (!n || n > ctx->loader_size - offset) return 0;
+        memcpy(buf, ctx->loader + offset, n);
+        return 1;
+    }
+    mp_image *im = image_at(ctx, address);
     return im && mp_image_fetch(im, address, buf, n);
 }
 
@@ -84,6 +98,12 @@ static int read_guest(void *opaque, uint64_t address, uint8_t *buf, size_t n) {
     run_context *ctx = opaque;
     mp_image *im = image_at(ctx, address);
     if (im) return mp_image_read(im, address, buf, n);
+    if (ctx->handoff && address >= LOADER_ROM && address - LOADER_ROM < sizeof ctx->descriptor) {
+        const size_t offset = (size_t)(address - LOADER_ROM);
+        if (!n || n > sizeof ctx->descriptor - offset) return 0;
+        memcpy(buf, ctx->descriptor + offset, n);
+        return 1;
+    }
     if (!stack_bounds(address, n)) return 0;
     memcpy(buf, ctx->stack + (size_t)(address - STACK_BASE), n);
     return 1;
@@ -106,7 +126,9 @@ static int map_disjoint(const run_context *ctx) {
             if (!a->bytes || a->vmsize == 0) continue;
             if (a->vmaddr > UINT64_MAX - a->vmsize) return 0;
             const uint64_t end = a->vmaddr + a->vmsize;
-            if (a->vmaddr < STACK_BASE + STACK_SIZE && STACK_BASE < end) return 0;
+            if ((a->vmaddr < STACK_BASE + STACK_SIZE && STACK_BASE < end) ||
+                (a->vmaddr < LOADER_ROM + LOADER_ROM_SIZE && LOADER_ROM < end))
+                return 0;
             if (k != 0) continue;
             for (size_t j = 0; j < ctx->dylib.segment_count; ++j) {
                 const mp_image_segment *b = &ctx->dylib.segments[j];
@@ -117,6 +139,10 @@ static int map_disjoint(const run_context *ctx) {
         }
     }
     return 1;
+}
+
+static void store_le64(uint8_t v[8], uint64_t value) {
+    for (unsigned i = 0; i < 8; ++i) v[i] = (uint8_t)(value >> (8 * i));
 }
 
 static uint64_t load_le64(const uint8_t v[8]) {
@@ -178,8 +204,10 @@ static int execute(run_context *ctx, mp_cpu *state, const char *stage) {
 #if defined(MP_LINKED_REPLAY) || defined(MP_LINKED_NATIVE)
     if (!backend) backend = compare_backend;
 #endif
+    const size_t budget = state->pc == MP_GUESTARGS_ENTRY
+        ? (ctx->handoff ? HANDOFF_BUDGET : MP_GUESTARGS_BUDGET) : INSN_BUDGET;
     const mp_cpu_stop stop = mp_cpu_run_mapped_with_backend(
-        state, INSN_BUDGET, fetch_guest, read_guest, write_guest, ctx, backend, ctx);
+        state, budget, fetch_guest, read_guest, write_guest, ctx, backend, ctx);
     if (ctx->trace_failed) return 0;
 #if defined(MP_LINKED_REPLAY) || defined(MP_LINKED_NATIVE)
     if (ctx->compare_failed) return 0;
@@ -190,14 +218,22 @@ static int execute(run_context *ctx, mp_cpu *state, const char *stage) {
     return 0;
 }
 
-static int expect_exit(run_context *ctx, mp_cpu state, const char *stage, uint64_t expected) {
+static int expect_exit_at(run_context *ctx, mp_cpu state, const char *stage,
+                          uint64_t expected, mp_image *owner) {
     const uint64_t sp = state.sp;
     if (!execute(ctx, &state, stage)) return 0;
-    if (state.x[0] == expected && state.sp == sp && state.x[30] == 0) return 1;
-    fprintf(stderr, "%s: expected %llu, got %llu; stack/return restored: %s\n",
+    uint8_t word[4];
+    const int owner_ok = !owner ||
+        (image_at(ctx, state.pc) == owner && mp_image_fetch(owner, state.pc, word, sizeof word));
+    if (state.x[0] == expected && state.sp == sp && state.x[30] == 0 && owner_ok) return 1;
+    fprintf(stderr, "%s: expected %llu, got %llu; stack/return restored: %s; exit image correct: %s\n",
             stage, (unsigned long long)expected, (unsigned long long)state.x[0],
-            (state.sp == sp && state.x[30] == 0) ? "yes" : "no");
+            (state.sp == sp && state.x[30] == 0) ? "yes" : "no", owner_ok ? "yes" : "no");
     return 0;
+}
+
+static int expect_exit(run_context *ctx, mp_cpu state, const char *stage, uint64_t expected) {
+    return expect_exit_at(ctx, state, stage, expected, NULL);
 }
 
 static int test_pair(run_context *ctx) {
@@ -207,6 +243,28 @@ static int test_pair(run_context *ctx) {
         fputs("unexpected probe dependency or overlapping guest mappings\n", stderr);
         return 0;
     }
+    const char *const argv[] = {"mp-probe", "7", NULL};
+    mp_startup_t startup;
+    if (!mp_startup_build(ctx->stack, sizeof ctx->stack, STACK_BASE, ctx->app.base,
+                          argv, NULL, NULL, &startup)) {
+        fputs("failed to prepare the guest argument stack\n", stderr);
+        return 0;
+    }
+    /* Original synthetic first-entry probe, never Apple's dyld. It sees
+       the Mach header and argv vectors from SP alone, before fixups/init. */
+    ctx->loader_size = mp_guestargs_text(ctx->loader, sizeof ctx->loader);
+    if (!ctx->loader_size || ctx->app.base != MP_GUESTARGS_HEADER) return 0;
+    const mp_cpu first = {.x = {UINT64_MAX, 0x111, 0x222, 0x333},
+                          .pc = MP_GUESTARGS_ENTRY, .sp = startup.sp};
+    uint8_t wrong_argc_byte = 3;
+    uint8_t right_argc_byte = 2;
+    if (write_guest(ctx, first.pc, &wrong_argc_byte, 1) ||
+        !expect_exit(ctx, first, "synthetic loader entry from SP", MP_GUESTARGS_OK) ||
+        !write_guest(ctx, startup.sp + 8, &wrong_argc_byte, 1) ||
+        !expect_exit(ctx, first, "synthetic loader with invalid argc", MP_GUESTARGS_BAD) ||
+        !write_guest(ctx, startup.sp + 8, &right_argc_byte, 1))
+        return 0;
+
     if (mp_link_pair(&ctx->app, NULL, error, sizeof error) || !strstr(error, INSTALL_NAME)) {
         fputs("missing probe dylib was not reported by its install name\n", stderr);
         return 0;
@@ -221,13 +279,6 @@ static int test_pair(run_context *ctx) {
     }
     mp_image_seal(&ctx->app);
     mp_image_seal(&ctx->dylib);
-    const char *const argv[] = {"mp-probe", "7", NULL};
-    mp_startup_t startup;
-    if (!mp_startup_build(ctx->stack, sizeof ctx->stack, STACK_BASE, ctx->app.base,
-                          argv, NULL, NULL, &startup)) {
-        fputs("failed to prepare the guest argument stack\n", stderr);
-        return 0;
-    }
 
     uint8_t ptr[8] = {0};
     const size_t init_width = ctx->dylib.init_is_offset ? 4 : 8;
@@ -252,11 +303,42 @@ static int test_pair(run_context *ctx) {
         fputs("read-only initializer or non-executable stack protection missing\n", stderr);
         return 0;
     }
-    /* The original probe distinguishes zero, one and repeated
-       initialization, and checks the actual argument bytes. */
-    if (!expect_exit(ctx, initial_main, "probe without constructor", 65) ||
-        !expect_exit(ctx, initial_ctor, "probe constructor", 0) ||
-        !expect_exit(ctx, initial_main, "probe entry", 42)) return 0;
+    /* The positive path re-enters the original first-loader stub with the
+       same poisoned registers. Guest code reads its descriptor, calls its
+       constructor, derives arguments from SP, then tail-branches to LC_MAIN. */
+    uint8_t entry_word[4];
+    if (((initial_ctor.pc | initial_main.pc) & 3u) ||
+        !mp_image_fetch(&ctx->dylib, initial_ctor.pc, entry_word, sizeof entry_word) ||
+        !mp_image_fetch(&ctx->app, initial_main.pc, entry_word, sizeof entry_word) ||
+        !expect_exit(ctx, initial_main, "probe without constructor", 65))
+        return 0;
+    store_le64(ctx->descriptor, 1);
+    store_le64(ctx->descriptor + 8, ctx->app.base);
+    store_le64(ctx->descriptor + 16, initial_ctor.pc);
+    store_le64(ctx->descriptor + 24, initial_main.pc);
+    ctx->loader_size = mp_guestargs_handoff_text(ctx->loader, sizeof ctx->loader);
+    ctx->handoff = 1;
+    if (!ctx->loader_size || write_guest(ctx, LOADER_ROM, entry_word, sizeof entry_word) ||
+        fetch_guest(ctx, LOADER_ROM, entry_word, sizeof entry_word))
+        return 0;
+    store_le64(ctx->descriptor, 2);
+    if (!expect_exit(ctx, first, "synthetic loader refuses wrong descriptor version", MP_GUESTARGS_BAD))
+        return 0;
+    store_le64(ctx->descriptor, 1);
+    store_le64(ctx->descriptor + 8, ctx->app.base + 8);
+    if (!expect_exit(ctx, first, "synthetic loader refuses wrong descriptor header", MP_GUESTARGS_BAD))
+        return 0;
+    store_le64(ctx->descriptor + 8, ctx->app.base);
+    store_le64(ctx->descriptor + 16, 0);
+    if (!expect_exit(ctx, first, "synthetic loader refuses missing initializer", MP_GUESTARGS_BAD))
+        return 0;
+    store_le64(ctx->descriptor + 16, initial_ctor.pc);
+    store_le64(ctx->descriptor + 24, 0);
+    if (!expect_exit(ctx, first, "synthetic loader refuses missing app entry", MP_GUESTARGS_BAD))
+        return 0;
+    store_le64(ctx->descriptor + 24, initial_main.pc);
+    if (!expect_exit_at(ctx, first, "synthetic loader calls constructor and hands off", 42, &ctx->app))
+        return 0;
     mp_cpu wrong_argc = initial_main;
     wrong_argc.x[0] = 1;
     if (!expect_exit(ctx, wrong_argc, "probe wrong argc", 64) ||
@@ -321,6 +403,7 @@ int main(int argc, char **argv) {
         if (ctx->app.chained.size)
             puts("PASS: linked ARM64 probe used modern chained fixups");
         puts("PASS: linked ARM64 probe read argv, resolved an import, and returned 42 only with one initializer run");
+        puts("PASS: synthetic loader validated SP, called the initializer and entered the app under guest control");
         puts("PASS: missing dylib reported by install name");
         result = 0;
         if (capture && !ctx->traced) result = 1;

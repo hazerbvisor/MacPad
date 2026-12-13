@@ -34,13 +34,24 @@ static const uint8_t math[] = {
     LE(0xaa1f0011u), /* orr x17, x0, xzr */
     LE(0x4a0103f2u), /* eor w18, wzr, w1 */
     LE(0xca04001fu), /* eor xzr, x0, x4 */
-    LE(0x0a01003fu)  /* and wzr, w1, w1 */
+    LE(0x0a01003fu), /* and wzr, w1, w1 */
+    LE(0x8a00fc33u), /* and x19, x1, x0, lsl #63 */
+    LE(0x0a007c34u), /* and w20, w1, w0, lsl #31 */
+    LE(0xaa0083f5u), /* orr x21, xzr, x0, lsl #32 (not MOV) */
+    LE(0x2a0043f6u), /* orr w22, wzr, w0, lsl #16 (not MOV) */
+    LE(0xca01fc37u), /* eor x23, x1, x1, lsl #63 */
+    LE(0x4a017c38u), /* eor w24, w1, w1, lsl #31 */
+    LE(0x4a1f7c19u), /* eor w25, w0, wzr, lsl #31 */
+    LE(0xaa01fc1fu), /* orr xzr, x0, x1, lsl #63 */
+    LE(0x0a0007fau), /* and w26, wzr, w0, lsl #1 */
+    LE(0xaa1532b5u), /* orr x21, x21, x21, lsl #12 */
+    LE(0x2a1616d6u)  /* orr w22, w22, w22, lsl #5 */
 };
 
 static void check_arithmetic(void)
 {
     mp_cpu c = {.sp = 16, .pc = VA, .nzcv = 0xb0000000};
-    for (size_t i = 9; i <= 18; ++i) c.x[i] = UINT64_MAX;
+    for (size_t i = 9; i <= 26; ++i) c.x[i] = UINT64_MAX;
     c.x[7] = c.x[8] = UINT64_MAX;
     assert(mp_cpu_run(&c, math, sizeof math, VA, sizeof math / 4) == MP_CPU_LIMIT);
     assert(c.pc == VA + sizeof math);
@@ -53,6 +64,10 @@ static void check_arithmetic(void)
     assert(c.x[11] == UINT64_C(0x123400000001ffff) && c.x[12] == 0x1ffff);
     assert(c.x[13] == ~c.x[0] && c.x[14] == 0xfffffffe);
     assert(!c.x[15] && !c.x[16] && c.x[17] == c.x[0] && c.x[18] == UINT32_MAX);
+    assert(c.x[19] == UINT64_C(0x8000000000000000) && c.x[20] == 0x80000000);
+    assert(c.x[21] == UINT64_C(0x100100000000) && c.x[22] == 0x210000);
+    assert(c.x[23] == UINT64_C(0x7fffffffffffffff) && c.x[24] == 0x7fffffff);
+    assert(c.x[25] == 1 && !c.x[26]);
     assert(c.nzcv == 0xb0000000);
 }
 
@@ -158,14 +173,14 @@ static void check_emitter(void)
 static void check_logical_encodings(void)
 {
     /* All sf/opc, shift-type, N and imm6 combinations, including reserved
-       32-bit shifts and the ORR-from-ZR alias. Only six forms per Rn pass. */
+       32-bit shifts and the ORR-from-ZR alias. 288 forms per Rn pass. */
     for (unsigned n = 0; n <= 31; n += 31) {
         for (uint32_t op = 0; op < 8; ++op) {
             for (uint32_t modifier = 0; modifier < 512; ++modifier) {
                 const uint32_t w = 0x0a010000u | (op << 29) | ((modifier >> 6) << 21)
                                  | ((modifier & 63) << 10) | (n << 5);
                 const uint8_t code[] = {LE(0xd503201fu), LE(w)};
-                const int valid = !modifier && (op & 3) != 3;
+                const int valid = modifier < (op < 4 ? 32u : 64u) && (op & 3) != 3;
                 mp_cpu c = {.pc = VA, .x = {1, 2}, .sp = 16, .nzcv = 0x60000000};
                 assert(mp_cpu_run(&c, code, sizeof code, VA, 2) ==
                        (valid ? MP_CPU_LIMIT : MP_CPU_UNSUPPORTED));
@@ -181,10 +196,10 @@ static void check_logical_encodings(void)
     }
 
     /* Guest x30/x18/x1 must be bank offsets, not host registers. */
-    const uint8_t code[] = {LE(0xca1203c1u)}; /* eor x1, x30, x18 */
+    const uint8_t code[] = {LE(0xca12ffc1u)}; /* eor x1, x30, x18, lsl #63 */
     const uint8_t expected[] = {
         LE(0xd503245fu), LE(0xf9407809u), LE(0xf940480au), /* bti c; ldr x9; ldr x10 */
-        LE(0xca0a0129u), LE(0xf9000409u), LE(0xd65f03c0u)  /* eor x9,x9,x10; str x9; ret */
+        LE(0xca0afd29u), LE(0xf9000409u), LE(0xd65f03c0u)  /* eor x9,x9,x10,lsl #63; str x9; ret */
     };
     uint8_t out[sizeof expected];
     assert(mp_cpu_emit_arm64(code, sizeof code, out, sizeof out) == sizeof expected);

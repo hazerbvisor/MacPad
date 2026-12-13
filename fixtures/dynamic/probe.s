@@ -37,8 +37,8 @@ _mp_accumulate:
     cmp x10, #1
     b.ne Lbad_init
 .ifdef MP_CHAINED
-    mov w11, #34
-    eor w11, w11, w10           // 34 XOR the verified constructor count = 35
+    mov w11, #33
+    eor w11, w11, w10, lsl #1   // 33 XOR (verified count << 1) = 35
     add w0, w0, w11
 .else
     add w0, w0, #35

@@ -65,8 +65,9 @@ static void reject_unsupported(void) {
         0x52c00000u, 0xffffffffu, 0u,
         0xea0700c6u, 0x6a0700dfu, /* ANDS, TST */
         0x0a2700c6u, 0xea2700c6u, 0xaa2700c6u, 0x4a2700c6u, /* BIC/S, ORN, EON */
-        0x0a0704c6u, 0xaa4700c6u, 0xca8700c6u, 0x0ac700c6u, /* LSL #1, LSR/ASR/ROR #0 */
-        0xd2401cc6u, 0x0a0780c6u /* EOR immediate, reserved W shift by 32 */
+        0x0a4704c6u, 0xaa4700c6u, 0xca8700c6u, 0x0ac700c6u, /* LSR #1, LSR/ASR/ROR #0 */
+        0xd2401cc6u, /* EOR immediate */
+        0x0a0780c6u, 0x2a0483e4u, 0x4a01fca5u /* Reserved W shifts: AND/ORR #32, EOR #63 */
     };
     mp_jitcache_t cache;
     mp_jitcache_init(&cache);
@@ -90,7 +91,7 @@ static void reject_unsupported(void) {
             CHECK(block && !memcmp(block, witness, length));
         }
     }
-    CHECK(cache.rejected == 90 && cache.hits == 90 && cache.misses == 1);
+    CHECK(cache.rejected == 96 && cache.hits == 96 && cache.misses == 1);
 }
 
 /* Emit object bytes as words on little-endian hosts. The comparison includes
@@ -185,6 +186,23 @@ static const struct edge edges[] = {
     {0x4a0700df, INITIAL_SP},                  /* eor wzr,w6,w7 */
 };
 
+/* Maximum shift, source/destination overlap, 32-bit clearing of high bits,
+   discarded results and the boundary between halves of the X register. */
+static const struct edge lsl_edges[] = {
+    {0x8a01fc00, UINT64_C(0x8000000000000000)}, /* and x0,x0,x1,lsl #63 */
+    {0xaa01ffe1, UINT64_C(0x8000000000000000)}, /* orr x1,xzr,x1,lsl #63 */
+    {0xca01fca5, 0x80000000},                  /* eor x5,x5,x1,lsl #63 */
+    {0x0a017c00, 0x80000000},                  /* and w0,w0,w1,lsl #31 */
+    {0x2a047fe4, 0x80000000},                  /* orr w4,wzr,w4,lsl #31 */
+    {0x4a017ca5, 0},                           /* eor w5,w5,w1,lsl #31 */
+    {0xaa1ffc84, UINT64_C(0x0123456789abcdef)}, /* orr x4,x4,xzr,lsl #63 */
+    {0x4a1f7c84, 0x89abcdef},                  /* eor w4,w4,wzr,lsl #31 */
+    {0x8a01fc1f, INITIAL_SP},                  /* and xzr,x0,x1,lsl #63 */
+    {0x2a017fff, INITIAL_SP},                  /* orr wzr,wzr,w1,lsl #31 */
+    {0x0a0704c6, 0x44444444},                  /* and w6,w6,w7,lsl #1 */
+    {0xca048084, UINT64_C(0x8888888889abcdef)}, /* eor x4,x4,x4,lsl #32 */
+};
+
 static void generate_case(mp_jitcache_t *cache, unsigned id, size_t count,
                           const struct edge *edge, size_t logical_stride) {
     uint8_t code[MP_JITCACHE_MAX_INPUT], output[MP_JITCACHE_MAX_OUTPUT];
@@ -197,7 +215,7 @@ static void generate_case(mp_jitcache_t *cache, unsigned id, size_t count,
     input.cpu.nzcv = next() & 0xf0000000u;
     input.cpu.pc = UINT64_C(0x100000200);
     if (edge) {
-        CHECK(count == 1);
+        CHECK(count && count <= sizeof code / 4);
         input.cpu.x[0] = UINT64_MAX;
         input.cpu.x[1] = 1;
         input.cpu.x[2] = 0;
@@ -208,7 +226,7 @@ static void generate_case(mp_jitcache_t *cache, unsigned id, size_t count,
         input.cpu.x[7] = UINT64_C(0xaaaaaaaaaaaaaaaa);
         input.cpu.nzcv = 0xf0000000u;
         input.cpu.sp = INITIAL_SP;
-        word(code, edge->op);
+        for (size_t i = 0; i < count; ++i) word(code + 4 * i, edge[i].op);
     } else {
         if (logical_stride) input.cpu.nzcv = (id & 15u) << 28;
         for (size_t i = 0; i < count; ++i)
@@ -229,11 +247,13 @@ static void generate_case(mp_jitcache_t *cache, unsigned id, size_t count,
     if (edge) {
         struct bank oracle;
         memcpy(&oracle, &input, sizeof oracle);
-        const unsigned rd = edge->op & 31;
-        if (rd == 31) oracle.cpu.sp = edge->answer;
-        else oracle.cpu.x[rd] = edge->answer;
+        for (size_t i = 0; i < count; ++i) {
+            const unsigned rd = edge[i].op & 31;
+            if (rd == 31) oracle.cpu.sp = edge[i].answer;
+            else oracle.cpu.x[rd] = edge[i].answer;
+        }
         if (memcmp(&oracle, &expected, sizeof oracle)) {
-            fprintf(stderr, "interpreter disagrees with case %u (0x%08" PRIx32 ")\n",
+            fprintf(stderr, "interpreter disagrees with case %u (starts with 0x%08" PRIx32 ")\n",
                     id, edge->op);
             exit(1);
         }
@@ -252,6 +272,27 @@ static void generate_case(mp_jitcache_t *cache, unsigned id, size_t count,
     printf("Lexpect%u:\n", id);
     words(&expected, sizeof expected);
     printf(".text\nLnext%u:\n", id);
+}
+
+/* Generate 18 blocks of 16 independent answers. Sources x6 and x4 stay
+   fixed; x8..x23 retain all results until the linked harness compares them. */
+static void sweep_lsl(mp_jitcache_t *cache, unsigned first_id) {
+    for (unsigned op = 0; op < 3; ++op) {
+        for (unsigned x = 0; x <= 1; ++x) {
+            for (unsigned start = 0; start < (x ? 64u : 32u); start += 16) {
+                struct edge group[16];
+                for (unsigned i = 0; i < 16; ++i) {
+                    const unsigned shift = start + i;
+                    const uint64_t lhs = UINT64_C(0xcccccccccccccccc);
+                    const uint64_t rhs = UINT64_C(0x0123456789abcdef) << shift;
+                    const uint64_t answer = op == 0 ? lhs & rhs : op == 1 ? lhs | rhs : lhs ^ rhs;
+                    group[i].op = 0x0a0400c0u | (x << 31) | (op << 29) | (shift << 10) | (8 + i);
+                    group[i].answer = x ? answer : (uint32_t)answer;
+                }
+                generate_case(cache, first_id++, 16, group, 0);
+            }
+        }
+    }
 }
 
 /* 160-byte frame: frame record, x19..x28, low halves of v8..v15. */
@@ -312,6 +353,11 @@ int main(void) {
     for (unsigned i = 0; i < 16; ++i)
         generate_case(&cache, ++id, 64, NULL, i ? 2 : 1);
     CHECK(id == 200); /* 201..220 are reserved for host ABI failures. */
+    id = 220;
+    for (unsigned i = 0; i < sizeof lsl_edges / sizeof *lsl_edges; ++i)
+        generate_case(&cache, ++id, 1, &lsl_edges[i], 0);
+    CHECK(id == 232);
+    sweep_lsl(&cache, id + 1);
     finish_harness();
     CHECK(!ferror(stdout));
     return 0;

@@ -8,7 +8,7 @@ cache=${JITCACHE_DIR:-../jitcache}
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -pedantic ${CFLAGS:--O2} \
     -I"$cpu" -I"$cache" "$cpu/mp_cpu.c" "$cache/mp_jitcache.c" generate.c -o "$out/generate"
 "$out/generate" > "$out/check.S"
-echo "jitverify: 56 fixed answers, emitter/cache agreement and 90 excluded-op checks passed"
+echo "jitverify: 68 fixed answers, 288 LSL checks, emitter/cache agreement and 96 excluded-op checks passed"
 if [ "${1:-}" = --qemu ]; then
     "${CLANG:-clang}" --target=aarch64-linux-gnu -nostdlib -static -fuse-ld=lld \
         "$out/check.S" -o "$out/check"
@@ -20,4 +20,4 @@ else
     echo "jitverify: ARM64 execution skipped (use --qemu or an arm64 Mac)"
     exit 0
 fi
-echo "jitverify: 200 linked ARM64 leaves matched guest state and preserved host ABI sentinels (not live JIT)"
+echo "jitverify: 230 linked ARM64 leaves matched guest state and preserved host ABI sentinels (not live JIT)"

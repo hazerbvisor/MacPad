@@ -1,7 +1,7 @@
 CC ?= cc
 CFLAGS ?= -O2
 WARNINGS = -std=c11 -Wall -Wextra -Werror -pedantic
-COMPONENTS = cpu loader ipc scheduler mailbox guestdata instrumentation startup surfaces image linking jitcache jitverify jitreplay guestfs services cachemeta guestinput jitnative guestcall guestfault
+COMPONENTS = cpu loader ipc scheduler mailbox guestdata instrumentation startup surfaces image linking jitcache jitverify jitreplay guestfs services cachemeta guestinput jitnative guestcall guestfault guestargs
 INCLUDES = $(addprefix -I,$(COMPONENTS) demo)
 SOURCES = smoke/main.c demo/mp_demo.c cpu/mp_cpu.c loader/mp_macho.c loader/mp_fixture.c ipc/mp_ipc.c scheduler/mp_scheduler.c mailbox/mp_mailbox.c guestdata/mp_guestdata.c instrumentation/mp_trace.c
 HEADERS = $(foreach dir,$(COMPONENTS) demo,$(wildcard $(dir)/*.h))
@@ -19,9 +19,9 @@ test: demo test-guest-launch
 clean:
 	rm -f build/macpad-smoke build/test-linked build/test-linked-native build/test-guest-launch
 
-LINKED_INCLUDES = -Icpu -Iimage -Ilinking -Istartup
-LINKED_SOURCES = tests/dynamic/main.c cpu/mp_cpu.c image/mp_image.c linking/mp_link.c startup/mp_startup.c
-LINKED_HEADERS = $(wildcard cpu/*.h image/*.h linking/*.h startup/*.h)
+LINKED_INCLUDES = -Icpu -Iimage -Ilinking -Istartup -Iguestargs
+LINKED_SOURCES = tests/dynamic/main.c cpu/mp_cpu.c image/mp_image.c linking/mp_link.c startup/mp_startup.c guestargs/mp_guestargs.c
+LINKED_HEADERS = $(wildcard cpu/*.h image/*.h linking/*.h startup/*.h guestargs/*.h)
 .PHONY: test-linked
 build/test-linked: $(LINKED_SOURCES) $(LINKED_HEADERS) Makefile
 	mkdir -p build

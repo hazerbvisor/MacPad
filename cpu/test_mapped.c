@@ -542,8 +542,27 @@ static void check_logical_backend(void)
         }
     }
 
+    const uint32_t shifted[] = {
+        0x8a01fc02, 0x0a017c03, /* and x2,x0,x1,lsl #63; and w3,w0,w1,lsl #31 */
+        0xaa018004, 0x2a011c05, /* orr x4,x0,x1,lsl #32; orr w5,w0,w1,lsl #7 */
+        0xca010406, 0x4a010407, /* eor x6,x0,x1,lsl #1; eor w7,w0,w1,lsl #1 */
+        0xca011000, RET         /* eor x0,x0,x1,lsl #4 */
+    };
+    m = fixture(shifted, WORDS(shifted));
+    ref = start;
+    assert(run(&ref, &m, 8) == MP_CPU_EXIT && ref.pc == TEXT + 28);
+    assert(ref.x[2] == UINT64_C(0x8000000000000000) && ref.x[3] == 0x80000000);
+    assert(ref.x[4] == UINT64_C(0xff33ff33f0f0f0f0) && ref.x[5] == 0xf9f9f9f0);
+    assert(ref.x[6] == UINT64_C(0xe11ee11e96969696) && ref.x[7] == 0x96969696);
+    assert(ref.x[0] == UINT64_C(0x0ff00ff3c3c3c3c0) && ref.nzcv == start.nzcv);
+    for (int mode = -1; mode <= 1; ++mode) {
+        block_stats s = compare_backend(fixture(shifted, WORDS(shifted)), start, 8, mode);
+        assert(s.calls == 1 && s.words == 7);
+    }
+
     const uint32_t rejected[] = {
-        0x8a010400, 0x2a410000, 0xca810000, 0xaac103e0, /* LSL #1, LSR, ASR, ROR */
+        0x8a410400, 0x2a410000, 0xca810000, 0xaac103e0, /* LSR #1, LSR, ASR, ROR */
+        0x2a0183e0, 0x4a01fc00, /* reserved ORR WZR shift by 32, EOR W shift by 63 */
         0x0a018000, 0x6a010000, 0xea01001f, /* reserved W shift, ANDS, TST */
         0xaa2103e0, 0x8a210000, 0x4a210000, /* MVN, BIC, EON */
         0x12000000, 0xb2400000, 0xd2400000  /* logical immediates */

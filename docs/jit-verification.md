@@ -70,9 +70,7 @@ A pass requires all of the following:
   SP. The translated block preserves PC, NZCV and TPIDR_EL0; the dispatcher
   advances PC. Native executions must equal all calls and the sum of warm and cold slot counts, with zero declines and rejections.
 - Require exit zero **and** the final `PASS: N live JIT blocks matched` line.
-  The current LLVM 21 fixture trace has **15 calls** across all cases, **7**
-  distinct blocks. Compare N with the capture for the same build, not a fixed
-  linker-independent count. The capture alone proves no native execution.
+  Compare N with the capture for the same build, not a linker-independent fixed count. Current traces include blocks from the synthetic loader and the app. The capture alone proves no native execution.
 
 The differential check runs two paths for comparison. It neither measures
 a speedup nor establishes iPad JIT, Apple's dyld or a macOS desktop.

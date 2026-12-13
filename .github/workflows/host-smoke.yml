@@ -27,6 +27,7 @@ jobs:
         run: |
           sh jitverify/test.sh
           sh jitbench/test.sh --portable
+          sh tests/guestlaunch/replay.sh --require
   linked-arm64-app:
     runs-on: ubuntu-latest
     outputs:
@@ -131,8 +132,8 @@ jobs:
           make test-linked-replay JIT_REPLAY_PAYLOAD=build/jit-replay-payload-chained LINKED_EXPECT=--expect-chained
           mkdir "$tmp/chained"
           cp build/jit-replay-payload-chained/mp-probe build/jit-replay-payload-chained/libMacPadProbe.dylib "$tmp/chained"
-          grep -F '6b010a4a' build/jit-replay-payload-chained/blocks.hex
-          grep -vF '6b010a4a' build/jit-replay-payload-chained/blocks.hex > "$tmp/chained/blocks.hex"
+          grep -F '6b050a4a' build/jit-replay-payload-chained/blocks.hex
+          grep -vF '6b050a4a' build/jit-replay-payload-chained/blocks.hex > "$tmp/chained/blocks.hex"
           if make test-linked-replay JIT_REPLAY_PAYLOAD="$tmp/chained" LINKED_EXPECT=--expect-chained > "$tmp/chained/result.log" 2>&1; then
             echo "Replay unexpectedly passed with the translated EOR block missing" >&2
             exit 1
