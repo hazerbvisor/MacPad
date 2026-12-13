@@ -20,3 +20,20 @@ This exercises the startup boundary and loader input shape. It does not
 resolve system imports, exercise Apple's dyld, start launchd, validate an
 iPad install, or boot macOS. The checked fixture format is intentionally
 narrow; see [the actual boot criteria](../../docs/bringup.md).
+
+## Transfer into the original application
+
+`make test-loader-transfer` builds a second loader variant and an
+original SDK-free app. Guest loader code reads the application header,
+finds `LC_MAIN` and branches to that entry. The harness allows the app's
+text to execute only after that transition. The app independently checks
+its initial arguments, invokes `svc #0x80` for a Darwin-shaped write of
+one byte, checks the success flags and returned count, then asks the
+virtual runtime to exit with 42. The harness requires the two traps to
+come from app text in that order, with exactly the expected byte in a
+private buffer. The app never writes to the host terminal or calls a
+host exit routine. All instructions still run inside the fixed budget.
+
+This verifies a normal entry handoff and two implemented call behaviors.
+It does not establish real dynamic imports, Darwin services, or support
+for Apple's dyld.

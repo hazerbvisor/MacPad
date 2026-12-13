@@ -251,6 +251,62 @@ static void check_flags(void)
     }
 }
 
+static void check_bit_branches(void)
+{
+    /* Set only the target bit or its complement. Neither outcome should
+       depend on the other bits, NZCV, LR or SP. */
+    for (unsigned bit = 0; bit < 64; ++bit) {
+        for (unsigned sense = 0; sense < 2; ++sense) {
+            const uint32_t word = 0x36000043u | ((uint32_t)(bit >> 5) << 31)
+                                | (sense << 24) | ((bit & 31) << 19); /* Rt=3, +8 */
+            for (unsigned set = 0; set < 2; ++set) {
+                memory m = fixture(&word, 1);
+                const uint64_t mask = UINT64_C(1) << bit;
+                mp_cpu c = {.pc = TEXT, .sp = DATA, .nzcv = 0xf0000000};
+                c.x[3] = set ? mask : ~mask;
+                c.x[30] = 23;
+                assert(run(&c, &m, 1) == MP_CPU_LIMIT);
+                assert(c.pc == TEXT + (set == sense ? 8 : 4));
+                assert(c.x[3] == (set ? mask : ~mask) && c.x[30] == 23);
+                assert(c.sp == DATA && c.nzcv == 0xf0000000);
+                assert(m.fetches == 1 && !m.reads && !m.writes);
+            }
+        }
+    }
+
+    for (int delta = -32768; delta <= 32764; delta += 4) {
+        const uint32_t word = 0x3600001fu | (((uint32_t)(delta / 4) & 0x3fff) << 5);
+        memory m = fixture(&word, 1);
+        mp_cpu c = {.pc = TEXT};
+        assert(run(&c, &m, 1) == MP_CPU_LIMIT && c.pc == TEXT + delta && m.fetches == 1);
+    }
+
+    const uint32_t program[] = {
+        0xb6fbffff, /* tbz xzr,#63,+32764 */
+        0xb7fc0000, /* tbnz x0,#63,-32768 */
+        0x37f4001f, /* tbnz wzr,#30,-32768 */
+        0xb7000000  /* tbnz x0,#32,+0 */
+    };
+    memory m = fixture(program, WORDS(program));
+    mp_cpu c = {.pc = TEXT, .sp = UINT64_MAX};
+    c.x[0] = UINT64_MAX;
+    assert(run(&c, &m, 1) == MP_CPU_LIMIT && c.pc == TEXT + 32764 && m.fetches == 1);
+    assert(run(&c, &m, 1) == MP_CPU_FAULT && c.pc == TEXT + 32764 && m.fetches == 2);
+    c.pc = TEXT + 4;
+    assert(run(&c, &m, 1) == MP_CPU_LIMIT && c.pc == TEXT + 4 - 32768);
+    c.pc = TEXT + 8;
+    assert(run(&c, &m, 1) == MP_CPU_LIMIT && c.pc == TEXT + 12);
+    assert(run(&c, &m, 20) == MP_CPU_LIMIT && c.pc == TEXT + 12 && m.fetches == 24);
+    m.text = c.pc = UINT64_MAX - 7;
+    assert(run(&c, &m, 1) == MP_CPU_FAULT && c.pc == m.text);
+    m.text = 0;
+    c.pc = 4;
+    assert(run(&c, &m, 1) == MP_CPU_FAULT && c.pc == 4);
+    c.x[0] = 0; /* The untaken edge would wrap. Do not evaluate it. */
+    assert(run(&c, &m, 1) == MP_CPU_LIMIT && c.pc == 8);
+    assert(c.sp == UINT64_MAX && !m.reads && !m.writes);
+}
+
 /* LLVM AArch64 instruction words, including signed immediate endpoints. */
 static void check_addressing(void)
 {
@@ -562,7 +618,8 @@ static void check_legacy(void)
         0xf9000081, 0xf9400081, 0x94000001, 0xd65f0080, 0x7100041f, 0x54000040,
         0x10000070, 0xb0000010, 0xd61f0200, 0xd63f0200, 0xd53bd045, 0xd51bd040,
         0xa9bf7bfd, 0xa8c17bfd, 0x29be07e0, 0x28c20fe2,
-        0xf81f0ffe, 0xf84107fe, 0xf8000084, 0xf8400084
+        0xf81f0ffe, 0xf84107fe, 0xf8000084, 0xf8400084,
+        0x36000040, 0xb7fc0000
     };
     mp_cpu c = {.pc = TEXT};
     for (size_t i = 0; i < WORDS(extended); ++i) {
@@ -742,6 +799,7 @@ static void check_lookahead(void)
         0xd53bd045, 0xd51bd040, 0xf9000081, 0xf9400081, /* TPIDR, STR, LDR */
         0xa9bf07e0, 0xa8c10fe2, 0xa9400080, /* STP, LDP, duplicate destination */
         0xf81f0ffe, 0xf84107fe, 0xf8000084, 0xf8400084, /* STR!, LDR post, STUR, LDUR */
+        0x360fffe0, 0x37f80040, /* TBZ w0,#1,-4 and TBNZ w0,#31,+8 */
         0x94000003, 0x10000070, 0xb0000010, /* BL, ADR, ADRP */
         0xd61f0080, 0xd63f0080, 0xd65f0080, /* BR, BLR, RET X4 */
         0x7100041f, 0x54000040, 0xd4001001, RET, 0x52c00000 /* invalid MOVZ */
@@ -798,25 +856,34 @@ static void check_lookahead(void)
 }
 
 /* Only read the isolated __text bytes of the local, freestanding C fixture. */
-static void check_compiled_vector(const char *path)
+static size_t read_compiled(const char *path, uint32_t code[64])
 {
     FILE *file = fopen(path, "rb");
     uint8_t bytes[256];
-    uint32_t code[sizeof bytes / 4];
     assert(file);
     size_t n = fread(bytes, 1, sizeof bytes, file);
     assert(n && !(n & 3) && feof(file) && !ferror(file));
     fclose(file);
-    unsigned seen = 0;
     for (size_t i = 0; i < n; i += 4) {
         uint32_t w = 0;
         for (unsigned j = 0; j < 4; ++j) w |= (uint32_t)bytes[i + j] << (8 * j);
         code[i / 4] = w;
+    }
+    return n / 4;
+}
+
+static void check_compiled_vector(const char *path)
+{
+    uint32_t code[64];
+    const size_t words = read_compiled(path, code);
+    unsigned seen = 0;
+    for (size_t i = 0; i < words; ++i) {
+        const uint32_t w = code[i];
         if ((w & 0xffbffc00u) == 0xf8008400u) seen |= 1u << ((w >> 22) & 1);
     }
     assert(seen == 3); /* Found both post-index loads and stores with +8. */
     for (unsigned count = 0; count <= 4; ++count) {
-        memory m = fixture(code, n / 4);
+        memory m = fixture(code, words);
         memset(m.data, 0xcc, sizeof m.data);
         uint64_t expected = 0;
         for (unsigned i = 0; i < 32; ++i) {
@@ -835,10 +902,40 @@ static void check_compiled_vector(const char *path)
     puts("CPU: compiled ARM64 Mach-O vector loop passed with 0–4 entries and backend parity");
 }
 
+static void check_compiled_slot(const char *path)
+{
+    uint32_t code[64];
+    const size_t words = read_compiled(path, code);
+    unsigned tests = 0;
+    for (size_t i = 0; i < words; ++i)
+        if ((code[i] & 0x7e000000u) == 0x36000000u) ++tests;
+    assert(tests >= 2); /* Check compiler really emitted test-bit branches. */
+    for (unsigned active = 0; active < 2; ++active) {
+        for (unsigned ready = 0; ready < 2; ++ready) {
+            const uint64_t value = UINT64_C(0x920085ac10de09ff);
+            const uint64_t flags = active ? UINT64_C(1) << 63 : UINT64_MAX >> 1;
+            const mp_cpu start = {.pc = TEXT, .sp = DATA + 64, .nzcv = 0x60000000,
+                                  .x = {flags, active ? DATA : 0}};
+            memory m = fixture(code, words);
+            m.data[0] = ready ? 0x80 : 0x7f;
+            for (unsigned i = 0; i < 8; ++i) m.data[8 + i] = (uint8_t)(value >> (8 * i));
+            for (int accept = -1; accept <= 1; ++accept)
+                for (size_t budget = 0; budget <= words; ++budget)
+                    compare_backend(m, start, budget, accept);
+            mp_cpu c = start;
+            assert(run(&c, &m, 32) == MP_CPU_EXIT && c.sp == start.sp && c.nzcv == start.nzcv);
+            assert(c.x[0] == ((active && ready) ? value : 0));
+            assert(m.reads == active * (1 + ready) && !m.writes);
+        }
+    }
+    puts("CPU: compiled ARM64 Mach-O slot flags passed, including inactive null table");
+}
+
 int main(int argc, char **argv)
 {
-    if (argc == 2) {
+    if (argc == 2 || argc == 3) {
         check_compiled_vector(argv[1]);
+        if (argc == 3) check_compiled_slot(argv[2]);
         return 0;
     }
     check_nested();
@@ -846,6 +943,7 @@ int main(int argc, char **argv)
     check_imm9_faults();
     check_widths();
     check_flags();
+    check_bit_branches();
     check_addressing();
     check_indirect();
     check_thread_pointer();
@@ -857,6 +955,6 @@ int main(int argc, char **argv)
     check_logical_backend();
     check_mapped_backend();
     check_lookahead();
-    puts("CPU mapped: calls, stacks, widths, signed offsets and writeback, flags, addressing, thread pointers, W/X pairs, faults, legacy, backend parity passed");
+    puts("CPU mapped: calls, stacks, widths, signed offsets and writeback, flags, bit branches, addressing, thread pointers, W/X pairs, faults, legacy, backend parity passed");
     return 0;
 }

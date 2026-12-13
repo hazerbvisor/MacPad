@@ -67,8 +67,74 @@ _mp_start:
     sub w11, w11, #0x65
     cbnz w11, Lbad
 
+.ifdef MP_TRANSFER
+    b Lscan
+.else
     movz w0, #42
     ret
+.endif
 Lbad:
     movz w0, #64
     ret
+
+.ifdef MP_TRANSFER
+Lscan:
+    // Find the app's LC_MAIN, never an entry address supplied in a register.
+    // mp_image has independently checked the segments and __text extents.
+    ldr x9, [sp]              // main mach_header_64 guest address
+    ldr w14, [x9, #12]
+    cmp w14, #2               // MH_EXECUTE
+    b.ne Lbad
+    ldp w10, w11, [x9, #16]   // ncmds, sizeofcmds
+    cbz w10, Lbad
+    cmp w10, #32
+    b.hi Lbad
+    cmp w11, #4095
+    b.hi Lbad
+    add x5, x11, #32          // first permissible entry offset
+    add x12, x9, #32          // next command
+    movz w15, #0x28
+    movk w15, #0x8000, lsl #16
+    movz x17, #0
+Lnext:
+    cmp x11, #8
+    b.lo Lbad
+    ldp w13, w14, [x12]       // cmd, cmdsize
+    cmp w14, #8
+    b.lo Lbad
+    movz x6, #7
+    and x6, x14, x6
+    cbnz x6, Lbad
+    sub x11, x11, x14
+    cmp x11, #4095            // unsigned underflow if command exceeds span
+    b.hi Lbad
+    sub w13, w13, w15
+    cbnz w13, Ladvance
+    cbnz x17, Lbad            // duplicate LC_MAIN
+    cmp w14, #24
+    b.ne Lbad
+    ldp x17, x6, [x12, #8]    // entryoff, stacksize
+    cbnz x6, Lbad
+    cbz x17, Lbad
+Ladvance:
+    add x12, x12, x14
+    sub w10, w10, #1
+    cbnz w10, Lnext
+    cbnz x11, Lbad
+    cmp x17, #4095            // this app's entry is in the first 4 KiB
+    b.hi Lbad
+    sub x6, x17, x5
+    cmp x6, #4095             // missing or before end of load commands
+    b.hi Lbad
+    movz x6, #3
+    and x6, x17, x6
+    cbnz x6, Lbad
+
+    // __TEXT starts at file offset zero, including the mapped app header.
+    add x17, x9, x17
+    ldr x0, [sp, #8]
+    add x1, sp, #16
+    add x2, sp, #40
+    add x3, sp, #56
+    br x17
+.endif

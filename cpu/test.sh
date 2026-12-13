@@ -9,11 +9,13 @@ trap 'rm -rf "$build"' EXIT
 "$build/test-mapped"
 
 if [ "${1:-}" = "--compiled" ]; then
-    "${CLANG:-clang}" --target=arm64-apple-macos11 -Os -ffreestanding -fno-stack-protector \
-        -fno-unroll-loops -fno-vectorize -fno-slp-vectorize -c copy_vector.c -o "$build/vector.o"
-    "${LLVM_OBJCOPY:-llvm-objcopy}" --dump-section "__TEXT,__text=$build/vector.bin" \
-        "$build/vector.o" "$build/copy.o"
-    "$build/test-mapped" "$build/vector.bin"
+    for source in copy_vector resolve_slot; do
+        "${CLANG:-clang}" --target=arm64-apple-macos11 -Os -ffreestanding -fno-stack-protector \
+            -fno-unroll-loops -fno-vectorize -fno-slp-vectorize -c "$source.c" -o "$build/$source.o"
+        "${LLVM_OBJCOPY:-llvm-objcopy}" --dump-section "__TEXT,__text=$build/$source.bin" \
+            "$build/$source.o" "$build/copy.o"
+    done
+    "$build/test-mapped" "$build/copy_vector.bin" "$build/resolve_slot.bin"
 fi
 
 if [ "${1:-}" = "--arm64" ]; then

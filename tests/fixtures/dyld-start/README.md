@@ -38,3 +38,29 @@ Every string check includes the NUL. Success returns 42 with SP unchanged.
 Readable mismatches return 64. An unmapped header or string access faults
 in the interpreter. This entry test does not resolve symbols, call the
 app, access an Apple cache, run live JIT, or boot macOS.
+
+## Mapped transfer variant
+
+```sh
+sh tests/fixtures/dyld-start/build.sh build/dyld-transfer --transfer
+```
+
+Use a separate output directory. This builds another `mp-dyld` plus the
+same [import-free guest app](app.s) twice, as `mp-app` and `mp-app-padded`.
+The build requires byte-identical app instructions at **distinct**
+`LC_MAIN` offsets. No app entry pointer is supplied to the guest loader.
+
+After the same initial frame checks, the loader reads the main header and
+walks its commands (at most 32, at most 4095 command bytes). It requires
+one aligned `LC_MAIN` pointing beyond the commands and inside the first
+4 KiB. The host mapper separately enforces the sealed instruction bounds.
+With the original SP intact, the guest branches to the app header address
+plus `entryoff` with X0–X3 = `2, SP+16, SP+40, SP+56`.
+
+The app validates those registers, then traps with `svc #0x80` for
+`write(1, argv[1], 1)` (X16=4). The expected **virtual** stdout is exactly
+one byte, `7`, without the NUL. A successful virtual write clears the
+preset carry flag and returns X0=1. The second trap requests guest exit
+(X16=1, X0=42). A bad handoff or write result requests exit 65 instead.
+An invalid readable startup frame still returns 64 before transfer.
+Neither guest trap should ever be forwarded to the host OS.

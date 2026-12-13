@@ -10,7 +10,7 @@ enum opcode {
     MOVE_WIDE, MOVE_REG, ARITH_IMM, ARITH_REG, LOGICAL_REG, NOP,
     BRANCH, COMPARE_BRANCH, RETURN, SERVICE, UNKNOWN,
     TRANSFER, CALL, SUB_FLAGS, COND_BRANCH, PC_RELATIVE, BRANCH_REG, CALL_REG,
-    READ_TPIDR, WRITE_TPIDR, TRANSFER_PAIR, TRANSFER_IMM9
+    READ_TPIDR, WRITE_TPIDR, TRANSFER_PAIR, TRANSFER_IMM9, TEST_BRANCH
 };
 enum { BLOCK_LIMIT = 64, ZERO = 31, TEMP = 9, RHS = 10 };
 
@@ -217,6 +217,7 @@ static enum opcode decode_mapped(uint32_t w)
     if ((w & 0xfffffc1fu) == 0xd65f0000u) return RETURN;
     if ((w & 0x7f800000u) == 0x71000000u) return SUB_FLAGS;
     if ((w & 0xff000010u) == 0x54000000u) return COND_BRANCH;
+    if ((w & 0x7e000000u) == 0x36000000u) return TEST_BRANCH;
     return decode(w);
 }
 
@@ -401,13 +402,23 @@ mp_cpu_stop mp_cpu_run_mapped_with_backend(mp_cpu *cpu, size_t budget,
             case CALL:
             case BRANCH:
             case COMPARE_BRANCH:
+            case TEST_BRANCH:
             case COND_BRANCH: {
-                const bool direct = op == CALL || op == BRANCH;
-                if (!direct && !(op == COMPARE_BRANCH ? compare_branch_taken(cpu, w)
-                                                       : condition_holds(cpu->nzcv, w & 15)))
-                    break;
-                const uint64_t delta = direct ? displacement(w & 0x03ffffffu, 26)
-                                               : displacement((w >> 5) & 0x7ffffu, 19);
+                uint64_t delta;
+                if (op == TEST_BRANCH) {
+                    /* Bits 31 and 23:19 select one bit of Xt. Rt=31 is ZR. */
+                    const unsigned bit = ((w >> 31) << 5) | ((w >> 19) & 31);
+                    const bool set = (reg(cpu, w & 31) >> bit) & 1;
+                    if (set != ((w >> 24) & 1)) break;
+                    delta = displacement((w >> 5) & 0x3fffu, 14);
+                } else if (op == CALL || op == BRANCH) {
+                    delta = displacement(w & 0x03ffffffu, 26);
+                } else {
+                    const bool take = op == COMPARE_BRANCH ? compare_branch_taken(cpu, w)
+                                                            : condition_holds(cpu->nzcv, w & 15);
+                    if (!take) break;
+                    delta = displacement((w >> 5) & 0x7ffffu, 19);
+                }
                 next = pc + delta;
                 /* A negative displacement is represented modulo 2^64. */
                 if ((delta >> 63) ? next > pc : next < pc) return MP_CPU_FAULT;

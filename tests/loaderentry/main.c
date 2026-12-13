@@ -15,9 +15,16 @@
 #define FILE_LIMIT (4u * 1024u * 1024u)
 #define INSN_BUDGET 1024u
 
+#ifdef MP_TEST_LOADER_TRANSFER
+#include "mp_darwin.h"
+#endif
+
 typedef struct {
     mp_image app, linker;
     uint8_t stack[STACK_SIZE];
+#ifdef MP_TEST_LOADER_TRANSFER
+    unsigned entered_app;
+#endif
 } probe;
 
 static int load_file(const char *path, uint8_t **out, size_t *size) {
@@ -58,8 +65,15 @@ static int disjoint(const probe *p) {
 
 static int fetch(void *opaque, uint64_t addr, uint8_t *out, size_t n) {
     probe *p = opaque;
-    /* The fixture is expected to execute only mapped linker code. */
-    return mp_image_fetch(&p->linker, addr, out, n);
+    if (mp_image_fetch(&p->linker, addr, out, n)) return 1;
+#ifdef MP_TEST_LOADER_TRANSFER
+    if (!p->entered_app && addr != p->app.entry) return 0;
+    if (!mp_image_fetch(&p->app, addr, out, n)) return 0;
+    p->entered_app = 1;
+    return 1;
+#else
+    return 0;
+#endif
 }
 
 static int stack_contains(uint64_t addr, size_t n) {
@@ -83,6 +97,47 @@ static int write_guest(void *opaque, uint64_t addr, uint8_t *src, size_t n) {
     memcpy(p->stack + (size_t)(addr - STACK_BASE), src, n);
     return 1;
 }
+
+#ifdef MP_TEST_LOADER_TRANSFER
+static int run_transfer(probe *p, mp_cpu *cpu, uint64_t initial_sp) {
+    mp_darwin_guest guest;
+    if (!mp_darwin_init(&guest, 73)) return 0;
+    unsigned calls = 0;
+    for (unsigned i = 0; i < INSN_BUDGET; ++i) {
+        const uint64_t instruction_pc = cpu->pc;
+        const mp_cpu_stop stop = mp_cpu_run_mapped(cpu, 1, fetch, read_guest,
+                                                   write_guest, p);
+        if (stop == MP_CPU_LIMIT) continue;
+        if (stop == MP_CPU_SVC && p->entered_app &&
+            instruction_pc >= p->app.text_addr &&
+            instruction_pc - p->app.text_addr < p->app.text_size) {
+            mp_darwin_trap trap = {0};
+            const mp_darwin_result result =
+                mp_darwin_handle(&guest, cpu, stop, fetch, read_guest, p, &trap);
+            if (result == MP_DARWIN_INVALID || result == MP_DARWIN_UNSUPPORTED ||
+                trap.kind != MP_DARWIN_BSD || trap.pc != instruction_pc ||
+                trap.resume_pc != instruction_pc + 4) break;
+            if (calls == 0 && trap.number == 4 && result == MP_DARWIN_RESUME &&
+                cpu->x[0] == 1 && !(cpu->nzcv & 0x20000000u) &&
+                guest.out.size == 1 && guest.out.bytes[0] == '7' && !guest.err.size) {
+                ++calls;
+                continue;
+            }
+            if (calls == 1 && trap.number == 1 && result == MP_DARWIN_EXITED &&
+                guest.exited && guest.status == 42 && guest.out.size == 1 &&
+                guest.out.bytes[0] == '7' && !guest.err.size &&
+                cpu->sp == initial_sp)
+                return 1;
+        }
+        fprintf(stderr, "loader transfer: stop=%d at 0x%llx, checked calls=%u\n",
+                (int)stop, (unsigned long long)instruction_pc, calls);
+        return 0;
+    }
+    fprintf(stderr, "loader transfer: instruction budget exhausted or unexpected trap, calls=%u\n",
+            calls);
+    return 0;
+}
+#endif
 
 enum { VALID_FRAME, BAD_HEADER, BAD_ENV_TERMINATOR };
 
@@ -121,6 +176,10 @@ static int check_entry(probe *p, int mode) {
     }
     mp_cpu cpu = { .pc = p->linker.entry, .sp = startup.sp };
     for (size_t i = 0; i < 4; ++i) cpu.x[i] = UINT64_C(0xa5a5000000000000) + i;
+#ifdef MP_TEST_LOADER_TRANSFER
+    p->entered_app = 0;
+    if (mode == VALID_FRAME) return run_transfer(p, &cpu, startup.sp);
+#endif
     const mp_cpu_stop stop = mp_cpu_run_mapped(&cpu, INSN_BUDGET, fetch, read_guest,
                                                write_guest, p);
     const int rejected = stop == MP_CPU_EXIT && cpu.x[0] == 64;
@@ -163,6 +222,10 @@ int main(int argc, char **argv) {
     free(linker);
     free(app);
     if (!ok) return 1;
+#ifdef MP_TEST_LOADER_TRANSFER
+    puts("PASS: original mapped loader transferred into LC_MAIN and the guest produced one byte and exited");
+#else
     puts("PASS: mapped original MH_DYLINKER used its entry and read its own stack; invalid frames rejected");
+#endif
     return 0;
 }

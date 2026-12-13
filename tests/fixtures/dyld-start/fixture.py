@@ -56,16 +56,36 @@ def layout(data, cmds):
     return text + link + version + ID + THREAD
 
 
+def linked_commands(data, kind):
+    cmds = commands(data, kind)
+    allowed = {0x19, 0x80000022, 2, 0xB, 0x32, 0x26, 0x29}
+    allowed.update({0xD} if kind == 6 else {0xE, 0x80000028})
+    check(all(t in allowed for t, _ in cmds), "unexpected linked command")
+    infos = [b for t, b in cmds if t == 0x80000022]
+    check(len(infos) == 1 and len(infos[0]) == 48 and not any(infos[0][8:40]),
+          "image requires fixups")
+    return cmds
+
+
+def app_code(data):
+    cmds = linked_commands(data, 2)
+    entries = [b for t, b in cmds if t == 0x80000028]
+    texts = [b for t, b in cmds if t == 0x19 and b[8:24] == b"__TEXT".ljust(16, b"\0")]
+    check(len(entries) == len(texts) == 1 and len(texts[0]) == 152 and
+          texts[0][72:104] == struct.pack("<16s16s", b"__text", b"__TEXT"),
+          "expected one app entry and text section")
+    size, offset = struct.unpack_from("<QI", texts[0], 112)
+    check(0 < offset < 4096 and not offset % 4 and 0 < size <= len(data)-offset and
+          not size % 4 and entries[0][8:] == struct.pack("<QQ", offset, 0),
+          "LC_MAIN must point to the first app instruction")
+    return offset, data[offset:offset+size]
+
+
 def wrap(seed):
     # LLVM LLD 21 accepts -dylinker but emits MH_EXECUTE with a warning.
     # Retain the linked segments, build command and all bytes starting at __text;
     # replace only the header envelope of our single-symbol, import-free seed.
-    cmds = commands(seed, 6)
-    allowed = {0x19, 0x80000022, 2, 0xB, 0xD, 0x32, 0x26, 0x29}
-    check(all(t in allowed for t, _ in cmds), "unexpected seed command")
-    infos = [b for t, b in cmds if t == 0x80000022]
-    check(len(infos) == 1 and len(infos[0]) == 48 and not any(infos[0][8:40]),
-          "seed requires fixups")
+    cmds = linked_commands(seed, 6)
     syms = [b for t, b in cmds if t == 2]
     check(len(syms) == 1, "missing symbol table")
     off, n, strings, length = struct.unpack_from("<4I", syms[0], 8)
@@ -114,12 +134,17 @@ def check_rejections(data):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check-rejections", action="store_true")
+    parser.add_argument("--apps", nargs=2, type=Path, metavar=("APP", "PADDED_APP"))
     parser.add_argument("--wrap", type=Path, metavar="PRIVATE_LLD_SEED")
     parser.add_argument("fixture", type=Path)
     args = parser.parse_args()
     try:
         data = wrap(args.wrap.read_bytes()) if args.wrap else args.fixture.read_bytes()
         verify(data)
+        if args.apps:
+            (first, a), (second, b) = [app_code(path.read_bytes()) for path in args.apps]
+            check(first != second and a == b, "expected identical code at distinct LC_MAIN offsets")
+            print(f"PASS: identical guest app code at LC_MAIN offsets {first:#x} and {second:#x}")
         if args.check_rejections:
             check_rejections(data)
         if args.wrap:

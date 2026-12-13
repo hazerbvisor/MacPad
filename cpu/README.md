@@ -61,6 +61,10 @@ and retain the state and context on yields. The mapped interpreter adds:
   forming a value does not dereference it.
 - BR, BL/BLR with X30 link, RET Xn (only RET to zero exits), SUBS/CMP
   immediate and B.cond. Flags use `nzcv` bits 31:28.
+- TBZ/TBNZ test a single register bit (0–63) without touching flags or LR.
+  The signed PC-relative range is −32,768 to +32,764 bytes. Only a taken
+  branch checks displacement overflow; a zero displacement can loop until
+  the caller’s budget expires.
 - MRS/MSR TPIDR_EL0 reads and writes the opaque `tpidr_el0` field of a
   single guest thread's `mp_cpu`. The host thread pointer is never read or
   written. The value is not dereferenced by either instruction. A guest
@@ -107,9 +111,9 @@ qemu-aarch64. It statically links the translated arithmetic fixture into an
 ARM64 test executable and compares the entire register bank to the interpreter.
 
 `sh cpu/test.sh --compiled` uses Clang and llvm-objcopy (override with
-`CLANG` and `LLVM_OBJCOPY`) to compile the project's freestanding C vector
-copy to an arm64 macOS object and read its isolated `__TEXT,__text` section.
-The test requires the compiler to emit post-indexed LDR and STR. It checks
-the mapped interpreter and accepting/declining test backends against the
-expected checksum, data and access counts. It does not load macOS or
-execute the object on the host.
+`CLANG` and `LLVM_OBJCOPY`) to compile two freestanding C fixtures
+as arm64 macOS objects and read their isolated `__TEXT,__text` sections.
+The vector copy must compile to post-indexed LDR/STR; the dependency-slot
+lookup must emit test-bit branches. The tests check checksums, data, access
+counts, inactive-table short-circuiting and parity with accepting/declining
+test backends. They do not load macOS or execute the objects on the host.
