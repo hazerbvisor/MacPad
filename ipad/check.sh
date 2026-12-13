@@ -4,7 +4,7 @@ set -eu
 cd "$(dirname "$0")/.."
 temp=$(mktemp -d)
 trap 'rm -rf "$temp"' EXIT
-swiftc -frontend -parse ipad/MacPadApp.swift ipad/HostReport.swift ipad/GuestCheck.swift
+swiftc -frontend -parse ipad/MacPadApp.swift ipad/HostReport.swift ipad/GuestCheck.swift ipad/GuestDisplayCheck.swift
 swiftc -warnings-as-errors ipad/HostReport.swift ipad/Tests/CheckHostReport.swift -o "$temp/host"
 "$temp/host"
 
@@ -12,7 +12,8 @@ swiftc -warnings-as-errors ipad/HostReport.swift ipad/Tests/CheckHostReport.swif
 set -- -Idemo -Icpu -Iipc -Iloader -Ischeduler -Imailbox -Iguestdata -Iinstrumentation -Isurfaces
 for src in demo/mp_demo.c cpu/mp_cpu.c ipc/mp_ipc.c loader/mp_fixture.c loader/mp_macho.c \
            scheduler/mp_scheduler.c mailbox/mp_mailbox.c guestdata/mp_guestdata.c instrumentation/mp_trace.c \
-           surfaces/mp_surface.c surfaces/mp_surface_probe.c; do
+           surfaces/mp_surface.c surfaces/mp_surface_probe.c guestdisplay/mp_display.c \
+           guestinput/mp_input.c ipad/mp_ipad_display.c; do
     "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -pedantic "$@" -c "$src" -o "$temp/${src##*/}.o"
 done
 swiftc -warnings-as-errors "$@" -import-objc-header ipad/MacPad-Bridging-Header.h \

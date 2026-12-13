@@ -61,6 +61,10 @@ and retain the state and context on yields. The mapped interpreter adds:
   forming a value does not dereference it.
 - BR, BL/BLR with X30 link, RET Xn (only RET to zero exits), SUBS/CMP
   immediate and B.cond. Flags use `nzcv` bits 31:28.
+- Non-flag-setting W/X AND immediate, including rotated, replicated masks.
+  Source register 31 is ZR; destination 31 writes WSP or SP. This covers the
+  initial arm64 stack realignment in [Apple’s published entry sequence](https://github.com/apple-oss-distributions/dyld/blob/main/dyld/dyldStartup.s#L81-L86).
+  Reserved masks are rejected. This does not implement the loader itself.
 - TBZ/TBNZ test a single register bit (0–63) without touching flags or LR.
   The signed PC-relative range is −32,768 to +32,764 bytes. Only a taken
   branch checks displacement overflow; a zero displacement can loop until
@@ -111,9 +115,9 @@ qemu-aarch64. It statically links the translated arithmetic fixture into an
 ARM64 test executable and compares the entire register bank to the interpreter.
 
 `sh cpu/test.sh --compiled` uses Clang and llvm-objcopy (override with
-`CLANG` and `LLVM_OBJCOPY`) to compile two freestanding C fixtures
+`CLANG` and `LLVM_OBJCOPY`) to compile three freestanding C fixtures
 as arm64 macOS objects and read their isolated `__TEXT,__text` sections.
 The vector copy must compile to post-indexed LDR/STR; the dependency-slot
-lookup must emit test-bit branches. The tests check checksums, data, access
-counts, inactive-table short-circuiting and parity with accepting/declining
-test backends. They do not load macOS or execute the objects on the host.
+lookup must emit test-bit branches, and the aligned frame must mask SP.
+The tests check checksums, data, access counts, inactive-table short-circuiting,
+stack restoration and parity with accepting/declining test backends. They do not load macOS or execute the objects on the host.

@@ -27,6 +27,7 @@
                 0A0000000000000000000005 /* MacPadApp.swift */,
                 0A0000000000000000000006 /* HostReport.swift */,
                 0B0000000000000000000001 /* GuestCheck.swift */,
+                0D0000000000000000000001 /* GuestDisplayCheck.swift */,
                 0B000000000000000000000B /* MacPad-Bridging-Header.h */,
                 0B0000000000000000000000 /* Guest runtime */,
                 0A0000000000000000000003 /* Products */,
@@ -74,6 +75,10 @@
                 0B000000000000000000000C /* mp_demo.h */,
                 0B000000000000000000000D /* mp_surface.c */,
                 0B000000000000000000000E /* mp_surface_probe.c */,
+                0D0000000000000000000002 /* mp_display.c */,
+                0D0000000000000000000003 /* mp_input.c */,
+                0D0000000000000000000004 /* mp_ipad_display.c */,
+                0D0000000000000000000005 /* mp_ipad_display.h */,
             );
             name = "Guest runtime";
             sourceTree = "<group>";
@@ -94,6 +99,15 @@
         0B000000000000000000000E /* mp_surface_probe.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "../surfaces/mp_surface_probe.c"; sourceTree = "<group>"; };
         0C000000000000000000000D /* mp_surface.c in Sources */ = {isa = PBXBuildFile; fileRef = 0B000000000000000000000D; };
         0C000000000000000000000E /* mp_surface_probe.c in Sources */ = {isa = PBXBuildFile; fileRef = 0B000000000000000000000E; };
+        0D0000000000000000000001 /* GuestDisplayCheck.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GuestDisplayCheck.swift; sourceTree = "<group>"; };
+        0D0000000000000000000002 /* mp_display.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "../guestdisplay/mp_display.c"; sourceTree = "<group>"; };
+        0D0000000000000000000003 /* mp_input.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "../guestinput/mp_input.c"; sourceTree = "<group>"; };
+        0D0000000000000000000004 /* mp_ipad_display.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = mp_ipad_display.c; sourceTree = "<group>"; };
+        0D0000000000000000000005 /* mp_ipad_display.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = mp_ipad_display.h; sourceTree = "<group>"; };
+        0E0000000000000000000001 /* GuestDisplayCheck.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D0000000000000000000001; };
+        0E0000000000000000000002 /* mp_display.c in Sources */ = {isa = PBXBuildFile; fileRef = 0D0000000000000000000002; };
+        0E0000000000000000000003 /* mp_input.c in Sources */ = {isa = PBXBuildFile; fileRef = 0D0000000000000000000003; };
+        0E0000000000000000000004 /* mp_ipad_display.c in Sources */ = {isa = PBXBuildFile; fileRef = 0D0000000000000000000004; };
         0C0000000000000000000001 /* GuestCheck.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0B0000000000000000000001; };
         0C0000000000000000000002 /* mp_demo.c in Sources */ = {isa = PBXBuildFile; fileRef = 0B0000000000000000000002; };
         0C0000000000000000000003 /* mp_cpu.c in Sources */ = {isa = PBXBuildFile; fileRef = 0B0000000000000000000003; };
@@ -122,6 +136,10 @@
                 0C000000000000000000000A /* mp_trace.c in Sources */,
                 0C000000000000000000000D /* mp_surface.c in Sources */,
                 0C000000000000000000000E /* mp_surface_probe.c in Sources */,
+                0E0000000000000000000001 /* GuestDisplayCheck.swift in Sources */,
+                0E0000000000000000000002 /* mp_display.c in Sources */,
+                0E0000000000000000000003 /* mp_input.c in Sources */,
+                0E0000000000000000000004 /* mp_ipad_display.c in Sources */,
             );
             runOnlyForDeploymentPostprocessing = 0;
         };

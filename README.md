@@ -13,6 +13,6 @@ make test-linked-chained  # same probe, modern chained fixups
 make test-guest-launch  # original two-task startup fixture, not launchd
 ```
 
-The iPad diagnostics project displays a 2×2 pattern written by interpreted guest instructions, separately from the host Metal check. The linked test app is a host harness, not a launcher for arbitrary Mac apps. CI also [compares translated arithmetic inside the linked test app](docs/jit-verification.md). The optional native JIT tests target authorized Apple Silicon Macs only and fail rather than silently falling back; the iPad app still uses the interpreter. This is not a WindowServer session or a benchmark against Henge.
+The iPad diagnostics project has a 2×2 pattern written by interpreted guest instructions and a separate guest-to-Metal drawable check. The latter verifies a texture readback, not the physical screen. The linked test app is a host harness, not a launcher for arbitrary Mac apps. CI also [compares translated arithmetic inside the linked test app](docs/jit-verification.md). The optional native JIT tests target authorized Apple Silicon Macs only and fail rather than silently falling back; the iPad app still uses the interpreter. This is not a WindowServer session or a benchmark against Henge.
 
 See [the architecture notes](docs/architecture.md), [desktop bring-up gates](docs/bringup.md), and [the iPad project](ipad/). No Apple software is included. The prototype requires no jailbreak, entitlement changes, or platform protection changes.

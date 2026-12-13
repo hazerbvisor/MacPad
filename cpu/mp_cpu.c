@@ -10,7 +10,7 @@ enum opcode {
     MOVE_WIDE, MOVE_REG, ARITH_IMM, ARITH_REG, LOGICAL_REG, NOP,
     BRANCH, COMPARE_BRANCH, RETURN, SERVICE, UNKNOWN,
     TRANSFER, CALL, SUB_FLAGS, COND_BRANCH, PC_RELATIVE, BRANCH_REG, CALL_REG,
-    READ_TPIDR, WRITE_TPIDR, TRANSFER_PAIR, TRANSFER_IMM9, TEST_BRANCH
+    READ_TPIDR, WRITE_TPIDR, TRANSFER_PAIR, TRANSFER_IMM9, TEST_BRANCH, AND_IMM
 };
 enum { BLOCK_LIMIT = 64, ZERO = 31, TEMP = 9, RHS = 10 };
 
@@ -218,7 +218,27 @@ static enum opcode decode_mapped(uint32_t w)
     if ((w & 0x7f800000u) == 0x71000000u) return SUB_FLAGS;
     if ((w & 0xff000010u) == 0x54000000u) return COND_BRANCH;
     if ((w & 0x7e000000u) == 0x36000000u) return TEST_BRANCH;
+    if ((w & 0x7f800000u) == 0x12000000u) return AND_IMM;
     return decode(w);
+}
+
+/* A64 logical immediates encode a rotated run of ones repeated across
+   the word. Zero is never encodable, so it signals a reserved encoding. */
+static uint64_t and_mask(uint32_t w)
+{
+    const unsigned n = (w >> 22) & 1, s = (w >> 10) & 63;
+    const unsigned selector = (n << 6) | (63 ^ s);
+    if ((n && !(w >> 31)) || selector < 2) return 0;
+    unsigned width = 64;
+    while (width > selector) width >>= 1;
+    const unsigned ones = (s & (width - 1)) + 1;
+    if (ones == width) return 0;
+
+    /* Replicate before rotating. All shifts are strictly less than 64. */
+    uint64_t mask = (UINT64_C(1) << ones) - 1;
+    for (unsigned size = width; size < 64; size *= 2) mask |= mask << size;
+    const unsigned rotate = (w >> 16) & (width - 1);
+    return rotate ? (mask >> rotate) | (mask << (64 - rotate)) : mask;
 }
 
 static bool transfer(mp_cpu *cpu, uint32_t w, enum opcode op, mp_cpu_access read,
@@ -363,6 +383,15 @@ mp_cpu_stop mp_cpu_run_mapped_with_backend(mp_cpu *cpu, size_t budget,
             interpret(cpu, w, op);
         } else {
             switch (op) {
+            case AND_IMM: {
+                const uint64_t mask = and_mask(w);
+                if (!mask) return MP_CPU_UNSUPPORTED;
+                /* Rn=31 reads ZR; Rd=31 instead writes SP/WSP. */
+                const uint64_t value = narrowed(reg(cpu, (w >> 5) & 31) & mask, w);
+                if ((w & 31) == ZERO) cpu->sp = value;
+                else cpu->x[w & 31] = value;
+                break;
+            }
             case READ_TPIDR:
                 if ((w & 31) != ZERO) cpu->x[w & 31] = cpu->tpidr_el0;
                 break;

@@ -14,7 +14,7 @@ demo: build/macpad-smoke
 	./build/macpad-smoke
 trace: build/macpad-smoke
 	@./build/macpad-smoke --trace
-test: demo test-guest-launch
+test: demo test-guest-launch test-service-bootstrap
 	@set -e; for dir in $(COMPONENTS); do sh "$$dir/test.sh"; done
 clean:
 	rm -f build/macpad-smoke build/test-linked build/test-linked-native build/test-guest-launch build/test-loader-entry build/test-loader-transfer
@@ -90,3 +90,7 @@ test-loader-transfer: build/test-loader-transfer
 	./build/test-loader-transfer build/dyld-transfer/mp-app build/dyld-transfer/mp-dyld
 	./build/test-loader-transfer build/dyld-transfer/mp-app-padded build/dyld-transfer/mp-dyld
 	sh darwinabi/test.sh --linked
+
+.PHONY: test-service-bootstrap
+test-service-bootstrap:
+	sh tests/fixtures/service-bootstrap/test.sh

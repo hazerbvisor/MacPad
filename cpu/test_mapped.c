@@ -251,6 +251,66 @@ static void check_flags(void)
     }
 }
 
+static void check_and_masks(void)
+{
+    /* Build an independent oracle by enumerating runs, not decoding fields.
+       Include noncanonical rotations and all reserved N:immr:imms values. */
+    for (unsigned wide = 0; wide < 2; ++wide) {
+        uint64_t expected[8192] = {0};
+        const unsigned bits = wide ? 64 : 32;
+        for (unsigned size = 2; size <= bits; size *= 2) {
+            for (unsigned ones = 1; ones < size; ++ones) {
+                const unsigned imms = ((0u - 2 * size) & 63) | (ones - 1);
+                for (unsigned r = 0; r < 64; ++r) {
+                    const unsigned idx = (size == 64 ? 4096 : 0) | (r << 6) | imms;
+                    assert(!expected[idx]);
+                    for (unsigned bit = 0; bit < bits; ++bit)
+                        if ((bit + r) % size < ones) expected[idx] |= UINT64_C(1) << bit;
+                }
+            }
+        }
+        unsigned valid = 0;
+        for (unsigned i = 0; i < WORDS(expected); ++i) {
+            const uint32_t word = 0x12000001u | ((uint32_t)wide << 31) | (i << 10);
+            memory m = fixture(&word, 1);
+            mp_cpu c = {.pc = TEXT, .sp = DATA, .nzcv = 0x90000000, .x = {UINT64_MAX, 77}};
+            if (expected[i]) {
+                ++valid;
+                assert(run(&c, &m, 1) == MP_CPU_LIMIT && c.pc == TEXT + 4);
+                assert(c.x[1] == expected[i]);
+            } else {
+                assert(run(&c, &m, 1) == MP_CPU_UNSUPPORTED && c.pc == TEXT);
+                assert(c.x[1] == 77);
+            }
+            assert(c.sp == DATA && c.x[0] == UINT64_MAX && c.nzcv == 0x90000000);
+            assert(m.fetches == 1 && !m.reads && !m.writes);
+        }
+        assert(valid == (wide ? 7680 : 3648));
+    }
+    const uint32_t program[] = {
+        0x927cec1f, /* and sp,x0,#-16 */
+        0x121c6c1f, /* and wsp,w0,#-16 */
+        0x924107e2, /* and x2,xzr,#0x8000000000000001 */
+        0x9204cc00, /* and x0,x0,#0xf0f0f0f0f0f0f0f0 */
+        0x1240001f, /* W with N=1 */
+        0x927ffc1f, /* reserved all-one mask */
+        0xf240001f  /* tst x0,#1 (flag-setting) */
+    };
+    memory m = fixture(program, WORDS(program));
+    mp_cpu c = {.pc = TEXT, .sp = DATA, .nzcv = 0x50000000};
+    c.x[0] = UINT64_C(0xfedcba987654321f);
+    c.x[2] = UINT64_MAX;
+    assert(run(&c, &m, 1) == MP_CPU_LIMIT && c.sp == UINT64_C(0xfedcba9876543210));
+    assert(run(&c, &m, 1) == MP_CPU_LIMIT && c.sp == 0x76543210);
+    assert(run(&c, &m, 1) == MP_CPU_LIMIT && !c.x[2]);
+    assert(run(&c, &m, 1) == MP_CPU_LIMIT && c.x[0] == UINT64_C(0xf0d0b09070503010));
+    for (size_t i = 4; i < WORDS(program); ++i) {
+        c.pc = TEXT + i * 4;
+        assert(run(&c, &m, 1) == MP_CPU_UNSUPPORTED && c.pc == TEXT + i * 4);
+        assert(c.sp == 0x76543210 && c.nzcv == 0x50000000);
+    }
+}
+
 static void check_bit_branches(void)
 {
     /* Set only the target bit or its complement. Neither outcome should
@@ -619,7 +679,7 @@ static void check_legacy(void)
         0x10000070, 0xb0000010, 0xd61f0200, 0xd63f0200, 0xd53bd045, 0xd51bd040,
         0xa9bf7bfd, 0xa8c17bfd, 0x29be07e0, 0x28c20fe2,
         0xf81f0ffe, 0xf84107fe, 0xf8000084, 0xf8400084,
-        0x36000040, 0xb7fc0000
+        0x36000040, 0xb7fc0000, 0x12000000, 0x927cec1f
     };
     mp_cpu c = {.pc = TEXT};
     for (size_t i = 0; i < WORDS(extended); ++i) {
@@ -719,7 +779,7 @@ static void check_logical_backend(void)
         0x2a0183e0, 0x4a01fc00, /* reserved ORR WZR shift by 32, EOR W shift by 63 */
         0x0a018000, 0x6a010000, 0xea01001f, /* reserved W shift, ANDS, TST */
         0xaa2103e0, 0x8a210000, 0x4a210000, /* MVN, BIC, EON */
-        0x12000000, 0xb2400000, 0xd2400000  /* logical immediates */
+        0x12400000, 0xb2400000, 0xd2400000  /* reserved AND W, ORR/EOR immediate */
     };
     for (size_t i = 0; i < WORDS(rejected); ++i) {
         const uint32_t prefix[] = {0xca010000, rejected[i], RET};
@@ -799,6 +859,7 @@ static void check_lookahead(void)
         0xd53bd045, 0xd51bd040, 0xf9000081, 0xf9400081, /* TPIDR, STR, LDR */
         0xa9bf07e0, 0xa8c10fe2, 0xa9400080, /* STP, LDP, duplicate destination */
         0xf81f0ffe, 0xf84107fe, 0xf8000084, 0xf8400084, /* STR!, LDR post, STUR, LDUR */
+        0x927cec1f, 0x1240001f, /* AND SP, reserved AND WSP */
         0x360fffe0, 0x37f80040, /* TBZ w0,#1,-4 and TBNZ w0,#31,+8 */
         0x94000003, 0x10000070, 0xb0000010, /* BL, ADR, ADRP */
         0xd61f0080, 0xd63f0080, 0xd65f0080, /* BR, BLR, RET X4 */
@@ -931,11 +992,39 @@ static void check_compiled_slot(const char *path)
     puts("CPU: compiled ARM64 Mach-O slot flags passed, including inactive null table");
 }
 
+static void check_compiled_frame(const char *path)
+{
+    uint32_t code[64];
+    const size_t words = read_compiled(path, code);
+    unsigned aligns_sp = 0;
+    for (size_t i = 0; i < words; ++i)
+        if ((code[i] & 0xff80001fu) == 0x9200001fu) ++aligns_sp;
+    assert(aligns_sp); /* Compiler-generated alignment, not just AND into a GPR. */
+    for (unsigned misalignment = 0; misalignment < 16; ++misalignment) {
+        for (unsigned top = 48; top <= 64; top += 16) {
+            const uint64_t base = UINT64_C(0x138125670);
+            mp_cpu start = {.pc = TEXT, .sp = DATA + top, .nzcv = 0x90000000,
+                            .x = {base + misalignment, 5}};
+            start.x[29] = UINT64_C(0x123456789af);
+            memory m = fixture(code, words);
+            for (int accept = -1; accept <= 1; ++accept)
+                for (size_t budget = 0; budget <= words; ++budget)
+                    compare_backend(m, start, budget, accept);
+            mp_cpu c = start;
+            assert(run(&c, &m, 64) == MP_CPU_EXIT && c.x[0] == base + 5);
+            assert(c.sp == start.sp && c.x[29] == start.x[29] && !c.x[30]);
+            assert(c.nzcv == start.nzcv && m.reads && m.writes);
+        }
+    }
+    puts("CPU: compiled ARM64 Mach-O frame aligned the guest stack and restored SP/FP/LR");
+}
+
 int main(int argc, char **argv)
 {
-    if (argc == 2 || argc == 3) {
+    if (argc >= 2 && argc <= 4) {
         check_compiled_vector(argv[1]);
-        if (argc == 3) check_compiled_slot(argv[2]);
+        if (argc >= 3) check_compiled_slot(argv[2]);
+        if (argc == 4) check_compiled_frame(argv[3]);
         return 0;
     }
     check_nested();
@@ -943,6 +1032,7 @@ int main(int argc, char **argv)
     check_imm9_faults();
     check_widths();
     check_flags();
+    check_and_masks();
     check_bit_branches();
     check_addressing();
     check_indirect();
@@ -955,6 +1045,6 @@ int main(int argc, char **argv)
     check_logical_backend();
     check_mapped_backend();
     check_lookahead();
-    puts("CPU mapped: calls, stacks, widths, signed offsets and writeback, flags, bit branches, addressing, thread pointers, W/X pairs, faults, legacy, backend parity passed");
+    puts("CPU mapped: calls, stacks, widths, signed offsets and writeback, flags, AND masks, bit branches, addressing, thread pointers, W/X pairs, faults, legacy, backend parity passed");
     return 0;
 }

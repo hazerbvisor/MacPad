@@ -17,6 +17,7 @@ private struct Diagnostics: View {
         NavigationStack {
             Form {
                 GuestDiagnostics()
+                GuestDisplayCheck()
 
                 Section {
                     Label("Host diagnostics", systemImage: "ipad")

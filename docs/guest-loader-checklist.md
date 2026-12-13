@@ -8,6 +8,21 @@
 - [ ] The [fixture mapper](../image/mp_image.c) accepts only thin ARM64, subtype **0** (`ARM64_ALL`). [XNU distinguishes](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/mach/machine.h#L359-L367) V8 (1) and arm64e (2 plus capability bits). Reject unsupported slices and authenticated fixups explicitly. An M4 host does not confer guest ABI support.
 - [ ] Match the main [cache header](https://github.com/apple-oss-distributions/dyld/blob/main/include/mach-o/dyld_cache_format.h#L28-L96) against that independent manifest, not the dyld image UUID. Match each [subcache](https://github.com/apple-oss-distributions/dyld/blob/main/include/mach-o/dyld_cache_format.h#L548-L558) by UUID and VM offset. Check ranges, protections, slide and fixup formats. Remove or swap one member: fail by identity **before executing**.
 
+### Read-only inspection on the authorized source Mac
+
+The [preflight tool](../tools/README.md) prints only selected Mach-O and cache
+identity metadata from explicit local paths. It does not launch, copy, or send
+a system image. Reporting `arm64-fixture-only` is not a compatibility verdict;
+`unsupported-arm64e` means this runtime does not support that slice. Do not
+change signing, authorization, or security settings to get a passing result.
+Keep the report local unless you choose to share the metadata.
+
+A real build must still pass mapping and relocation checks that these original
+fixtures do not implement. In particular, [modern dyld path lookup][trie]
+uses a cache trie rather than treating a canonical row scan as sufficient,
+and [newer mapping and slide metadata][slide] must be understood before guest
+fixups. [Authenticated formats][auth] are not supported by MacPad.
+
 ## Entry and proof
 
 - [ ] Mirror [XNU's loader handoff](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/mach_loader.c) to the guest dynamic linker's entry, not the app's `LC_MAIN`. Validate executable mappings and distinguish bootstrap dyld from a later in-cache handoff.
@@ -19,3 +34,8 @@
 - [x] **Original loader input test:** pair the [startup frame](../startup/README.md) with an original ARM64 stack reader. Start with only PC/SP, poison X0–X3, and validate the header, `argv[1]` and apple vector in guest code. Corrupt a terminator and supply an unmapped pointer separately. Require rejection or a bounded fault, not a host crash. This needs no Apple files.
 - [ ] Reuse one fresh token per run. Two threads must retain different TLS values across a yield. Read the token from a guest-only read-only mount; writes and path escapes must fail. Echo it through a named guest service; after shutdown, stale rights must fail within a deadline.
 - [ ] On a [signed physical iPad build](https://developer.apple.com/documentation/xcode/running-your-app-on-simulated-or-physical-devices), have guest input change the displayed token once per key event. Verify resize, resume, cancellation and a clean restart. Use the interpreter with ordinary app permissions. A host redraw or unsigned CI build does not satisfy [desktop acceptance](bringup.md).
+
+
+[trie]: https://github.com/apple-oss-distributions/dyld/blob/fd8d0c4d52320ebf64db34f3cb280310d905c5ae/common/DyldSharedCache.cpp#L304-L340
+[slide]: https://github.com/apple-oss-distributions/dyld/blob/fd8d0c4d52320ebf64db34f3cb280310d905c5ae/dyld/SharedCacheRuntime.cpp#L308-L360
+[auth]: https://github.com/apple-oss-distributions/dyld/blob/fd8d0c4d52320ebf64db34f3cb280310d905c5ae/common/DyldSharedCache.cpp#L2492-L2566
