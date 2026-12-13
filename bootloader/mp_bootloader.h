@@ -9,6 +9,11 @@ extern "C" {
 #endif
 
 enum {
+    MP_BL_UNKNOWN = 0, MP_BL_TEXT, MP_BL_CONST, MP_BL_DATA, MP_BL_AUTH_CONST,
+    MP_BL_AUTH, MP_BL_DIRTY, MP_BL_TPRO, MP_BL_LINKEDIT, MP_BL_AUX_LIMIT = 16
+};
+
+enum {
     MP_BL_MAX_SLICES = 8, MP_BL_MAX_SEGMENTS = 16, MP_BL_READ_LIMIT = 65536,
     MP_BL_FAT = 1, MP_BL_ARM64E = 2, MP_BL_SUBTYPE = 4, MP_BL_LAYOUT = 8,
     MP_BL_COMMANDS = 16, MP_BL_CHAINS = 32, MP_BL_IDENTITY = 64,
@@ -19,7 +24,9 @@ enum {
 typedef struct {
     uint64_t vmaddr, vmsize, fileoff, filesize;
     uint32_t maxprot, initprot, flags, sections;
-    uint16_t pointer_format, page_size, page_count;
+    uint16_t pointer_format, page_size, page_count, role;
+    uint32_t attributes[MP_BL_AUX_LIMIT];
+    uint16_t page_start[MP_BL_AUX_LIMIT];
 } mp_bl_segment;
 
 typedef struct {
@@ -27,6 +34,7 @@ typedef struct {
     uint64_t base, pc, entry_offset; /* unslid base, raw PC, file offset within slice */
     uint32_t raw_subtype, filetype, flags, platform, minos, sdk, blockers;
     uint32_t segment_count, extra_commands, imports, fixups_offset, fixups_size;
+    uint32_t extra_ids[MP_BL_AUX_LIMIT];
     uint8_t uuid[16];
     int has_uuid, has_entry, entry_in_text, has_fixups;
     mp_bl_segment segments[MP_BL_MAX_SEGMENTS];

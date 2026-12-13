@@ -87,7 +87,13 @@ static int segment(reader *r, mp_bl_slice *s, state *st, uint64_t at, uint32_t n
         if (overlap(a->vmaddr, a->vmsize, m->vmaddr, m->vmsize) ||
             overlap(a->fileoff, a->filesize, m->fileoff, m->filesize)) return 0;
     }
-    const int text = named(p, "__TEXT");
+    static const char *const names[] = {
+        "", "__TEXT", "__DATA_CONST", "__DATA", "__AUTH_CONST", "__AUTH",
+        "__DATA_DIRTY", "__TPRO_CONST", "__LINKEDIT"
+    };
+    for (unsigned j = 1; j < sizeof names / sizeof *names; j++)
+        if (named(p, names[j])) m->role = (uint16_t)j;
+    const int text = m->role == MP_BL_TEXT;
     if (text) {
         if (st->text) return 0;
         st->text = 1;
@@ -104,10 +110,14 @@ static int segment(reader *r, mp_bl_slice *s, state *st, uint64_t at, uint32_t n
                  (index == 2 && named(p, "__DATA") && !m->flags))) {
         s->blockers |= MP_BL_LAYOUT;
     }
-    if (!text) return 1;
     for (unsigned j = 0; j < m->sections; j++) {
         uint8_t q[32];
         const uint64_t sec = at + 72 + 80 * j;
+        if (j < MP_BL_AUX_LIMIT) {
+            if (!get(r, sec + 64, q, 4)) return 0;
+            m->attributes[j] = u32(q);
+        }
+        if (!text) continue;
         if (!get(r, sec, q, 32)) return 0;
         if (!named(q, "__text")) continue;
         if (st->code || !named(q + 16, "__TEXT") || !get(r, sec + 32, q, 20)) return 0;
@@ -181,6 +191,11 @@ static int starts(reader *r, mp_bl_slice *s, const state *st) {
         if (size < 22u + 2u * seg->page_count || size > room - first - off) return 0;
         for (unsigned j = 0; j < i; j++)
             if (overlap(seen[j], lengths[j], off, size)) return 0;
+        for (unsigned j = 0; j < seg->page_count && j < MP_BL_AUX_LIMIT; j++) {
+            uint8_t b[2];
+            if (!get(r, at + first + off + 22 + 2 * j, b, 2)) return 0;
+            seg->page_start[j] = u16(b);
+        }
         seen[i] = off;
         lengths[i] = size;
         populated++;
@@ -263,6 +278,7 @@ static int inventory(reader *r, mp_bl_slice *s, int fat, uint32_t outer) {
             s->fixups_size = u32(p + 4);
             break;
         default:
+            if (s->extra_commands < MP_BL_AUX_LIMIT) s->extra_ids[s->extra_commands] = cmd;
             s->extra_commands++;
             s->blockers |= MP_BL_COMMANDS;
         }

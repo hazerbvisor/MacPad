@@ -25,6 +25,10 @@ fetch.
   (0–31 for W, 0–63 for X). In those forms register 31 is ZR, never SP. Inverted
   operands, other shifts, logical immediates and flag-setting forms are
   unsupported.
+- Non-flag-setting X ADD/SUB also accepts a W operand extended with UXTW
+  before an optional left shift of 0–4. Here register 31 means SP as the base
+  or destination, and WZR as the extended source. No other extension is
+  accepted. The emitter operates on the guest's SP slot, never the host SP.
 - W/X UBFM (including UBFX, UBFIZ and immediate LSL/LSR aliases) reads
   and writes only the integer bank. Register 31 means zero. SBFM, BFM,
   N/width mismatches and out-of-range W fields are rejected.
@@ -122,7 +126,7 @@ qemu-aarch64. It statically links the translated arithmetic fixture into an
 ARM64 test executable and compares the entire register bank to the interpreter.
 
 `sh cpu/test.sh --compiled` uses Clang and llvm-objcopy (override with
-`CLANG` and `LLVM_OBJCOPY`) to compile seven freestanding C fixtures
+`CLANG` and `LLVM_OBJCOPY`) to compile eight freestanding C fixtures
 as arm64 macOS objects and read their isolated `__TEXT,__text` sections.
 The vector copy must compile to post-indexed LDR/STR; the dependency-slot
 lookup must emit test-bit branches, and the aligned frame must mask SP.
@@ -149,6 +153,14 @@ Following XNU's [double-read check](https://github.com/apple-oss-distributions/x
 the guest must execute a 64-bit register CMP and retry when only the high
 or low word changes. The handler supplies absolute ticks, not the sum.
 The test does not read host clocks or run native guest code.
+
+The eighth indexes [segment offsets](https://github.com/apple-oss-distributions/dyld/blob/fd8d0c4d52320ebf64db34f3cb280310d905c5ae/common/MachOFile.cpp#L1523-L1532)
+and [page starts](https://github.com/apple-oss-distributions/dyld/blob/fd8d0c4d52320ebf64db34f3cb280310d905c5ae/common/MachOFile.cpp#L1608-L1617)
+using a synthetic [chained starts layout](https://github.com/apple-oss-distributions/dyld/blob/fd8d0c4d52320ebf64db34f3cb280310d905c5ae/include/mach-o/fixup-chains.h#L48-L77).
+Clang emits ADD with UXTW #2 and #1 for the 32- and 16-bit arrays.
+The test poisons the high halves of the index registers, checks that a missing
+segment skips the page read, and exercises a denied access. This workload
+assumes prevalidated records; it does not parse untrusted input.
 
 Tests check checksums, data, guest access counts, inactive-table
 short-circuiting, stack restoration, missing

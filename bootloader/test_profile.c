@@ -21,7 +21,7 @@ static int read_local(void *user, uint64_t offset, void *dst, size_t n) {
      * pointer slots, unrelated thread state, or payload past fixup starts. */
     assert(offset + n <= 656 || (offset == 912 && n == 8) ||
            (offset >= 928 && offset + n <= 944) ||
-           (offset >= 12288 && offset + n <= 12358));
+           (offset >= 12288 && offset + n <= 12360));
     file->bytes += n;
     file->calls++;
     if (file->calls == file->fail) return 0;

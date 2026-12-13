@@ -7,7 +7,7 @@ _Static_assert(offsetof(mp_cpu, x) == 0 && offsetof(mp_cpu, sp) == 31 * 8,
                "ARM64 emitter requires contiguous 64-bit guest register slots");
 
 enum opcode {
-    MOVE_WIDE, MOVE_REG, ARITH_IMM, ARITH_REG, LOGICAL_REG, UBFM, NOP,
+    MOVE_WIDE, MOVE_REG, ARITH_IMM, ARITH_REG, ARITH_UXTW, LOGICAL_REG, UBFM, NOP,
     BRANCH, COMPARE_BRANCH, RETURN, SERVICE, UNKNOWN,
     TRANSFER, CALL, SUB_FLAGS, SUB_FLAGS_REG, COND_BRANCH, PC_RELATIVE, BRANCH_REG, CALL_REG,
     READ_TPIDR, WRITE_TPIDR, TRANSFER_PAIR, TRANSFER_IMM9, TEST_BRANCH, LOGICAL_IMM
@@ -35,6 +35,10 @@ static enum opcode decode(uint32_t w)
         if (!(w >> 31) && (w & (1u << 15))) return UNKNOWN;
         return ARITH_REG;
     }
+    /* Only X ADD/SUB with Wm zero-extended before shifting. Unlike
+       shifted-register ADD/SUB, Rn/Rd=31 denote SP, but Rm=31 is WZR. */
+    if ((w & 0xbfe0e000u) == 0x8b204000u && ((w >> 10) & 7) <= 4)
+        return ARITH_UXTW;
     /* AND, ORR, EOR with LSL and N=0 only; MOV alias handled above.
        opc=3 sets flags; W instructions reserve imm6[5]. */
     if ((w & 0x1fe00000u) == 0x0a000000u) {
@@ -60,7 +64,7 @@ static enum opcode decode(uint32_t w)
 static bool arithmetic(enum opcode op)
 {
     return op == MOVE_WIDE || op == MOVE_REG || op == ARITH_IMM ||
-           op == ARITH_REG || op == LOGICAL_REG || op == UBFM || op == NOP;
+           op == ARITH_REG || op == ARITH_UXTW || op == LOGICAL_REG || op == UBFM || op == NOP;
 }
 
 static uint64_t reg(const mp_cpu *c, unsigned r)
@@ -94,6 +98,10 @@ static void interpret(mp_cpu *c, uint32_t w, enum opcode op)
         const uint64_t source = reg(c, n);
         if (r <= s) v = (source >> r) & (UINT64_MAX >> (63 - (s - r)));
         else v = (source & (UINT64_MAX >> (63 - s))) << (bits - r);
+    } else if (op == ARITH_UXTW) {
+        const uint64_t lhs = n == ZERO ? c->sp : reg(c, n);
+        const uint64_t rhs = (reg(c, m) & UINT32_MAX) << ((w >> 10) & 7);
+        v = (w & (1u << 30)) ? lhs - rhs : lhs + rhs;
     } else if (op == LOGICAL_REG) {
         /* A left shift cannot move upper X bits into a W result. */
         const unsigned shift = (w >> 10) & 63;
@@ -110,7 +118,7 @@ static void interpret(mp_cpu *c, uint32_t w, enum opcode op)
         v = (w & (1u << 30)) ? lhs - rhs : lhs + rhs;
     }
     if (d != ZERO) c->x[d] = narrowed(v, w);
-    else if (op == ARITH_IMM) c->sp = narrowed(v, w);
+    else if (op == ARITH_IMM || op == ARITH_UXTW) c->sp = narrowed(v, w);
 }
 
 /* Sign extension in unsigned arithmetic avoids shifting a negative value. */
@@ -539,7 +547,7 @@ static size_t translate(const uint8_t *text, size_t size, uint8_t *out)
         enum opcode op = decode(w);
         unsigned d = w & 31, n = (w >> 5) & 31, m = (w >> 16) & 31;
         if (!arithmetic(op)) return 0;
-        if (op == NOP || (d == ZERO && op != ARITH_IMM)) continue;
+        if (op == NOP || (d == ZERO && op != ARITH_IMM && op != ARITH_UXTW)) continue;
         if (op == MOVE_WIDE) {
             if (((w >> 29) & 3) == 3) load_slot(&wr, TEMP, d, false, true);
             emit(&wr, (w & ~31u) | TEMP);
@@ -550,10 +558,10 @@ static size_t translate(const uint8_t *text, size_t size, uint8_t *out)
                fields, but rewrite both guest registers to a scratch slot. */
             load_slot(&wr, TEMP, n, op == ARITH_IMM, true);
             emit(&wr, (w & ~1023u) | (TEMP << 5) | TEMP);
-        } else if (op == ARITH_REG || op == LOGICAL_REG) {
-            /* Both classes use ZR, never SP. Replace all register fields;
-               preserve the validated LSL immediate in bits 15:10. */
-            load_slot(&wr, TEMP, n, false, true);
+        } else if (op == ARITH_REG || op == ARITH_UXTW || op == LOGICAL_REG) {
+            /* Preserve only validated operation/shift fields. Even an
+               extended operand with SP uses a register-bank load, not host SP. */
+            load_slot(&wr, TEMP, n, op == ARITH_UXTW, true);
             load_slot(&wr, RHS, m, false, true);
             emit(&wr, (w & ~0x001f03ffu) | (RHS << 16) | (TEMP << 5) | TEMP);
         } else {

@@ -10,6 +10,8 @@ static void print_slice(unsigned i, const mp_bl_slice *s) {
            " flags=0x%" PRIx32 " blockers=0x%" PRIx32 " extra-commands=%" PRIu32,
            i, s->filetype, s->raw_subtype, s->platform, s->minos, s->sdk,
            s->flags, s->blockers, s->extra_commands);
+    for (unsigned k = 0; k < s->extra_commands && k < MP_BL_AUX_LIMIT; k++)
+        printf(" cmd=0x%" PRIx32, s->extra_ids[k]);
     if (s->has_uuid) {
         fputs(" uuid=", stdout);
         for (unsigned j = 0; j < 16; ++j) {
@@ -34,6 +36,11 @@ static void print_slice(unsigned i, const mp_bl_slice *s) {
             printf(" chain-format=%u page-size=%u pages=%u",
                    (unsigned)a->pointer_format, (unsigned)a->page_size,
                    (unsigned)a->page_count);
+        printf(" role=%u", (unsigned)a->role);
+        for (unsigned k = 0; k < a->sections && k < MP_BL_AUX_LIMIT; k++)
+            printf(" attr=0x%" PRIx32, a->attributes[k]);
+        for (unsigned k = 0; k < a->page_count && k < MP_BL_AUX_LIMIT; k++)
+            printf(" first=0x%x", (unsigned)a->page_start[k]);
         putchar('\n');
     }
 }

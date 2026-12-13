@@ -27,7 +27,11 @@ bootstrap envelope and records modern chained formats without accepting them.
 
 - Reads at most 65,536 bytes total, in chunks of at most 32 bytes. Only
   load-command metadata, the thread PC, FAT records and declared chained
-  starts headers in read-only linkedit are requested. No mappings or writes.
+  starts headers and page offsets in read-only linkedit are requested.
+  Extra command IDs, section flags and declared page offsets are capped at
+  16 each per image, segment and segment respectively. Numeric segment roles
+  are 0 unrecognized, 1 TEXT, 2 DATA_CONST, 3 DATA, 4 AUTH_CONST, 5 AUTH,
+  6 DATA_DIRTY, 7 TPRO_CONST, 8 LINKEDIT. No mappings or writes.
   A borrowed fd is read with pread, and size and times are compared again.
 - Supports thin ARM64 or FAT32/FAT64 in either byte order, up to 32 records
   and 8 declared ARM64 slices. All FAT spans must be disjoint and bounded.

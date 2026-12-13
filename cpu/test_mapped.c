@@ -1239,15 +1239,61 @@ static void check_compiled_clock_flag(const char *path)
     puts("CPU: compiled ARM64 clock flag address, denied read and one-byte retry passed");
 }
 
+static void check_compiled_chain_index(const char *path)
+{
+    uint32_t code[64];
+    const size_t words = read_compiled(path, code);
+    unsigned shifts = 0;
+    for (size_t i = 0; i < words; ++i)
+        if ((code[i] & 0xffe0e000u) == 0x8b204000u)
+            shifts |= 1u << ((code[i] >> 10) & 7);
+    assert((shifts & 6) == 6); /* Index u32 segment offsets, then u16 starts. */
+    memory source = fixture(code, words);
+    source.data[0] = 3;
+    source.data[8] = 32; /* Only segment 1 has page starts. */
+    source.data[32 + 20] = 5;
+    const unsigned expected[] = {0, 8, 0xffff, 0x1780, 0x3ff8};
+    for (size_t i = 0; i < WORDS(expected); ++i) {
+        source.data[54 + i * 2] = (uint8_t)expected[i];
+        source.data[55 + i * 2] = (uint8_t)(expected[i] >> 8);
+    }
+    for (unsigned seg = 0; seg < 3; ++seg) {
+        for (size_t page = 0; page <= WORDS(expected); ++page) {
+            /* Poison upper halves so X-register LSL would fault. A
+               missing segment must suppress even an out-of-bounds page. */
+            const mp_cpu start = {.pc = TEXT, .sp = DATA + 64, .nzcv = 0xb0000000u,
+                .x = {DATA, UINT64_C(0x1111111100000000) | seg,
+                            UINT64_C(0x2222222200000000) | page}};
+            for (int accept = -1; accept <= 1; ++accept)
+                for (size_t n = 0; n <= words; ++n)
+                    compare_backend(source, start, n, accept);
+            mp_cpu c = start;
+            memory m = source;
+            mp_cpu_stop stop = run(&c, &m, 32);
+            if (stop == MP_CPU_UNSUPPORTED)
+                fprintf(stderr, "chain index: unsupported at guest +0x%llx\n",
+                        (unsigned long long)(c.pc - TEXT));
+            if (seg == 1 && page == WORDS(expected)) {
+                assert(stop == MP_CPU_FAULT);
+            } else {
+                assert(stop == MP_CPU_EXIT && c.x[0] == (seg == 1 ? expected[page] : 0xffffu));
+            }
+            assert(m.reads == 1u + (seg == 1) && !m.writes && c.sp == start.sp);
+        }
+    }
+    puts("CPU: compiled guest chain segment/page index, absent segment and denied page passed");
+}
+
 int main(int argc, char **argv)
 {
-    if (argc >= 2 && argc <= 7) {
+    if (argc >= 2 && argc <= 8) {
         check_compiled_vector(argv[1]);
         if (argc >= 3) check_compiled_slot(argv[2]);
         if (argc >= 4) check_compiled_frame(argv[3]);
         if (argc >= 5) check_compiled_metadata(argv[4]);
         if (argc >= 6) check_compiled_rebase(argv[5]);
-        if (argc == 7) check_compiled_clock_flag(argv[6]);
+        if (argc >= 7) check_compiled_clock_flag(argv[6]);
+        if (argc == 8) check_compiled_chain_index(argv[7]);
         return 0;
     }
     check_nested();
