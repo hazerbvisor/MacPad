@@ -35,7 +35,7 @@ typedef struct {
     uint64_t text_off, text_size, entry_off, thread_pc;
     const mp_image_segment *linkedit;
     size_t total, header_end;
-    int main, dyld_info, build;
+    int main, dyld_info, build, uuid;
 } parse_state;
 
 static int section(mp_image *image, parse_state *st, const mp_image_segment *seg,
@@ -47,6 +47,21 @@ static int section(mp_image *image, parse_state *st, const mp_image_segment *seg
         addr < *previous_end || !contains(raw, seg->vmsize, addr, len) ||
         u32(p + 56) || u32(p + 60)) return 0;
     *previous_end = addr + len;
+
+    if (image->bootstrap) {
+        /* A single regular, file-backed section per non-linkedit segment.
+         * No unmodeled attributes, relocations, TLS, or section aliases. */
+        const int text = !strcmp(seg->name, "__TEXT");
+        const int constant = !strcmp(seg->name, "__DATA_CONST");
+        if (!named(p, text ? "__text" : constant ? "__const" : "__data") ||
+            !len || u32(p + 64) != (text ? UINT32_C(0x80000400) : 0u) ||
+            u32(p + 68) || u32(p + 72) || u32(p + 76)) return 0;
+        if (constant) {
+            if ((addr & 7) || (len & 7)) return 0;
+            image->const_addr = addr + image->slide;
+            image->const_size = len;
+        }
+    }
 
     if (type == 1) /* S_ZEROFILL: must be wholly in the zero-extended tail. */
         return !off && addr - raw >= seg->filesize && (seg->initprot & MP_IMAGE_W) &&
@@ -95,9 +110,15 @@ static int segment(mp_image *image, parse_state *st, const uint8_t *p, uint32_t 
     if (n < 72 || image->segment_count == MP_IMAGE_SEGMENTS) return 0;
     const uint32_t count = u32(p + 64), flags = u32(p + 68);
     if (count > SECTION_LIMIT || n != 72 + 80 * count) return 0;
-    /* Our standalone interpreter has no mutable segments, relocations,
-     * extra sections or dependencies. Reuse the ordinary range/RX checks. */
-    if (image->filetype == MP_IMAGE_DYLINKER &&
+    /* Pin segment ordinals for the opt-in self-rebasing probe. Only its
+     * __DATA_CONST carries SG_READ_ONLY (read-only after guest fixups).
+     * Segment bounds, exact access masks and overlaps are checked below. */
+    if (image->bootstrap) {
+        static const char *const order[] = {"__TEXT", "__DATA_CONST", "__DATA", "__LINKEDIT"};
+        const size_t i = image->segment_count;
+        if (i >= 4 || !named(p + 8, order[i]) ||
+            count != (i == 3 ? 0u : 1u) || flags != (i == 1 ? 0x10u : 0u)) return 0;
+    } else if (image->filetype == MP_IMAGE_DYLINKER &&
         !((named(p + 8, "__TEXT") && count == 1) ||
           (named(p + 8, "__LINKEDIT") && !count))) return 0;
     mp_image_segment *s = &image->segments[image->segment_count];
@@ -183,7 +204,15 @@ static int command(mp_image *image, parse_state *st, const uint8_t *p, uint32_t 
             memcpy(image->install_name, id, sizeof id);
             return 1;
         }
-        if (cmd != 0x19 && cmd != 0x32) return 0;
+        if (image->bootstrap && cmd == 0x1b) { /* One non-null LC_UUID. */
+            static const uint8_t zero[16] = {0};
+            if (n != 24 || st->uuid || !memcmp(p + 8, zero, 16)) return 0;
+            st->uuid = 1;
+            memcpy(image->uuid, p + 8, 16);
+            return 1;
+        }
+        if (cmd != 0x19 && cmd != 0x32 &&
+            !(image->bootstrap && cmd == 0x80000034u)) return 0;
     }
     switch (cmd) {
     case 0x19: return segment(image, st, p, n); /* LC_SEGMENT_64 */
@@ -260,6 +289,7 @@ static int parse(mp_image *image) {
         u32(file) != 0xfeedfacfu || u32(file + 4) != 0x0100000cu ||
         u32(file + 8) != 0 || u32(file + 28) != 0) return 0;
     image->filetype = u32(file + 12);
+    if (image->bootstrap && image->filetype != MP_IMAGE_DYLINKER) return 0;
     if (image->filetype == MP_IMAGE_DYLINKER) {
         if (u32(file + 24) != 1) return 0; /* MH_NOUNDEFS only. */
     } else if (image->filetype != MP_IMAGE_EXECUTE && image->filetype != MP_IMAGE_DYLIB)
@@ -282,6 +312,8 @@ static int parse(mp_image *image) {
     image->text_addr = image->base + st.text_off;
     image->text_size = st.text_size;
     if (image->filetype == MP_IMAGE_DYLINKER) {
+        if (image->bootstrap && (!st.uuid || image->segment_count != 4 ||
+            !image->const_size || !image->data_size || !image->chained.size)) return 0;
         /* LC_UNIXTHREAD carries a preferred virtual address, not an LC_MAIN
          * file offset. Add the slide once, even for a nonzero preferred VM. */
         if (!image->install_name[0] || !st.thread_pc ||
@@ -310,9 +342,10 @@ static int parse(mp_image *image) {
     return 1;
 }
 
-int mp_image_open(mp_image *out, const uint8_t *file, size_t size, uint64_t slide) {
+static int open_image(mp_image *out, const uint8_t *file, size_t size,
+                      uint64_t slide, int bootstrap) {
     if (!out) return 0;
-    *out = (mp_image){ .file = file, .size = size, .slide = slide };
+    *out = (mp_image){ .file = file, .size = size, .slide = slide, .bootstrap = bootstrap };
     if (!parse(out)) {
         *out = (mp_image){0};
         return 0;
@@ -328,6 +361,14 @@ int mp_image_open(mp_image *out, const uint8_t *file, size_t size, uint64_t slid
         memcpy(s->bytes, file + s->fileoff, (size_t)s->filesize);
     }
     return 1;
+}
+
+int mp_image_open(mp_image *out, const uint8_t *file, size_t size, uint64_t slide) {
+    return open_image(out, file, size, slide, 0);
+}
+
+int mp_image_open_bootstrap(mp_image *out, const uint8_t *file, size_t size, uint64_t slide) {
+    return open_image(out, file, size, slide, 1);
 }
 
 void mp_image_close(mp_image *image) {
@@ -367,13 +408,18 @@ int mp_image_read(void *image, uint64_t address, uint8_t *bytes, size_t length) 
     return transfer(image, address, bytes, length, MP_IMAGE_R);
 }
 
-int mp_image_write(void *image, uint64_t address, uint8_t *bytes, size_t length) {
+int mp_image_write(void *context, uint64_t address, uint8_t *bytes, size_t length) {
+    mp_image *image = context;
+    if (image && image->bootstrap &&
+        !contains(image->data_addr, image->data_size, address, length) &&
+        (image->sealed || !contains(image->const_addr, image->const_size, address, length)))
+        return 0;
     return transfer(image, address, bytes, length, MP_IMAGE_W);
 }
 
 int mp_image_fetch(void *context, uint64_t address, uint8_t *bytes, size_t length) {
     mp_image *image = context;
-    if (!image || !image->sealed ||
+    if (!image || (!image->sealed && !image->bootstrap) ||
         !contains(image->text_addr, image->text_size, address, length)) return 0;
     return transfer(image, address, bytes, length, MP_IMAGE_X);
 }

@@ -7,7 +7,7 @@ _Static_assert(offsetof(mp_cpu, x) == 0 && offsetof(mp_cpu, sp) == 31 * 8,
                "ARM64 emitter requires contiguous 64-bit guest register slots");
 
 enum opcode {
-    MOVE_WIDE, MOVE_REG, ARITH_IMM, ARITH_REG, LOGICAL_REG, NOP,
+    MOVE_WIDE, MOVE_REG, ARITH_IMM, ARITH_REG, LOGICAL_REG, UBFM, NOP,
     BRANCH, COMPARE_BRANCH, RETURN, SERVICE, UNKNOWN,
     TRANSFER, CALL, SUB_FLAGS, COND_BRANCH, PC_RELATIVE, BRANCH_REG, CALL_REG,
     READ_TPIDR, WRITE_TPIDR, TRANSFER_PAIR, TRANSFER_IMM9, TEST_BRANCH, AND_IMM
@@ -42,6 +42,13 @@ static enum opcode decode(uint32_t w)
             return UNKNOWN;
         return LOGICAL_REG;
     }
+    /* Unsigned bitfield only: sf and N must match; W reserves bit 5
+       in both immediates. Exclude SBFM and the merging BFM family. */
+    if ((w & 0x7f800000u) == 0x53000000u) {
+        const unsigned wide = w >> 31;
+        if (((w >> 22) & 1) != wide || (!wide && (w & 0x00208000u))) return UNKNOWN;
+        return UBFM;
+    }
     if (w == 0xd503201fu) return NOP;
     if ((w & 0xfc000000u) == 0x14000000u) return BRANCH;
     if ((w & 0x7e000000u) == 0x34000000u) return COMPARE_BRANCH;
@@ -53,7 +60,7 @@ static enum opcode decode(uint32_t w)
 static bool arithmetic(enum opcode op)
 {
     return op == MOVE_WIDE || op == MOVE_REG || op == ARITH_IMM ||
-           op == ARITH_REG || op == LOGICAL_REG || op == NOP;
+           op == ARITH_REG || op == LOGICAL_REG || op == UBFM || op == NOP;
 }
 
 static uint64_t reg(const mp_cpu *c, unsigned r)
@@ -79,6 +86,14 @@ static void interpret(mp_cpu *c, uint32_t w, enum opcode op)
             v |= reg(c, d) & ~(UINT64_C(65535) << shift);
     } else if (op == MOVE_REG) {
         v = reg(c, m);
+    } else if (op == UBFM) {
+        const unsigned bits = (w >> 31) ? 64 : 32;
+        const unsigned r = (w >> 16) & 63, s = (w >> 10) & 63;
+        /* Extract [s:r] at bit zero, or place [s:0] at bit (bits-r).
+           Shift counts stay below 64, even for a full-width field. */
+        const uint64_t source = reg(c, n);
+        if (r <= s) v = (source >> r) & (UINT64_MAX >> (63 - (s - r)));
+        else v = (source & (UINT64_MAX >> (63 - s))) << (bits - r);
     } else if (op == LOGICAL_REG) {
         /* A left shift cannot move upper X bits into a W result. */
         const unsigned shift = (w >> 10) & 63;
@@ -509,8 +524,10 @@ static size_t translate(const uint8_t *text, size_t size, uint8_t *out)
             emit(&wr, (w & ~31u) | TEMP);
         } else if (op == MOVE_REG) {
             load_slot(&wr, TEMP, m, false, (w >> 31) != 0);
-        } else if (op == ARITH_IMM) {
-            load_slot(&wr, TEMP, n, true, true);
+        } else if (op == ARITH_IMM || op == UBFM) {
+            /* UBFM uses ZR, not SP. Preserve the validated immediate
+               fields, but rewrite both guest registers to a scratch slot. */
+            load_slot(&wr, TEMP, n, op == ARITH_IMM, true);
             emit(&wr, (w & ~1023u) | (TEMP << 5) | TEMP);
         } else if (op == ARITH_REG || op == LOGICAL_REG) {
             /* Both classes use ZR, never SP. Replace all register fields;

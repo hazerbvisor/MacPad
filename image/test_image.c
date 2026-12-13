@@ -227,6 +227,7 @@ static void dylinker_unit(void) {
     put32(f + CODE + 8, 0xd65f03c0u); /* ret */
 
     mp_image im;
+    CHECK(!mp_image_open_bootstrap(&im, f, TOTAL, slide));
     CHECK(mp_image_open(&im, f, TOTAL, slide));
     CHECK(im.base == vm + slide && im.entry == vm + slide + CODE + 4);
     CHECK(im.text_addr == im.entry - 4 && im.text_size == 12);
@@ -276,6 +277,167 @@ static void dylinker_unit(void) {
     put64(f + LAST + 16, 0);
     CHECK(!mp_image_open(&im, f, TOTAL, slide));
     puts("image: ARM64 UNIXTHREAD slid PC, state, command roles and truncations passed");
+}
+
+/* Exercise the opt-in bootstrap lifecycle with an original 5-word program.
+ * Model a guest copying a slid data pointer into its const slot, updating
+ * its private marker and reading it indirectly. No host fixup is applied. */
+static void bootstrap_section(uint8_t *p, const char *segment, const char *name,
+                              uint32_t start, uint32_t addr, uint32_t len, int text) {
+    seg(p, segment, start, start, text ? 5u : 3u);
+    put32(p + 4, 152);
+    put32(p + 48, 4096);
+    put32(p + 64, 1);
+    p += 72;
+    memcpy(p, name, strlen(name));
+    memcpy(p + 16, segment, strlen(segment));
+    put32(p + 32, addr);
+    put32(p + 40, len);
+    put32(p + 48, addr);
+    put32(p + 52, text ? 2u : 3u);
+    if (text) put32(p + 64, UINT32_C(0x80000400));
+}
+
+static void bootstrap_unit(void) {
+    enum { CONST = TEXT + 152, PRIV = CONST + 152, META = PRIV + 152,
+           VER = META + 72, NAME = VER + 24, TH = NAME + 32, UUID = TH + 288,
+           FIX = UUID + 24, LAST = FIX + 16, CODE = 1024, SLOT = 4096,
+           MARK = 8192, TABLE = 12288, TOTAL = TABLE + 80 };
+    uint8_t raw[TOTAL + 1] = {0}, *f = raw + 1, buf[8], initial[8], updated[8];
+    const uint64_t slide = UINT64_C(0x300000000);
+    put32(f, 0xfeedfacfu);
+    put32(f + 4, 0x0100000c);
+    put32(f + 12, MP_IMAGE_DYLINKER);
+    put32(f + 16, 9);
+    put32(f + 20, LAST - 32);
+    put32(f + 24, 1);
+    bootstrap_section(f + TEXT, "__TEXT", "__text", 0, CODE, 20, 1);
+    bootstrap_section(f + CONST, "__DATA_CONST", "__const", SLOT, SLOT, 8, 0);
+    put32(f + CONST + 68, 0x10);
+    bootstrap_section(f + PRIV, "__DATA", "__data", MARK, MARK, 4, 0);
+    seg(f + META, "__LINKEDIT", TABLE, TABLE, 1);
+    put32(f + META + 48, 80);
+    cmd(f + VER, 0x32, 24);
+    put32(f + VER + 8, 1);
+    put32(f + VER + 12, 12u << 16);
+    cmd(f + NAME, 0x0f, 32);
+    put32(f + NAME + 8, 12);
+    memcpy(f + NAME + 12, "/usr/lib/dyld", 14);
+    cmd(f + TH, 0x05, 288);
+    put32(f + TH + 8, 6);
+    put32(f + TH + 12, 68);
+    put32(f + TH + 272, CODE);
+    cmd(f + UUID, 0x1b, 24);
+    f[UUID + 8] = 37;
+    cmd(f + FIX, 0x80000034u, 16);
+    put32(f + FIX + 8, TABLE);
+    put32(f + FIX + 12, 80);
+    /* Original chained metadata: zero imports, one non-authenticated slot.
+     * The mapper checks span provenance only, not the contents or target. */
+    put32(f + TABLE + 4, 32);
+    put32(f + TABLE + 8, 80);
+    put32(f + TABLE + 12, 80);
+    put32(f + TABLE + 20, 1);
+    put32(f + TABLE + 32, 4);
+    put32(f + TABLE + 40, 24);
+    put32(f + TABLE + 56, 24);
+    put32(f + TABLE + 60, (2u << 16) | 4096);
+    put32(f + TABLE + 64, SLOT);
+    put32(f + TABLE + 76, 1);
+    put64(f + SLOT, MARK);
+    put32(f + MARK, 7);
+    put32(f + CODE,      0xf9000001u); /* str x1, [x0] */
+    put32(f + CODE + 4,  0xb9000043u); /* str w3, [x2] */
+    put32(f + CODE + 8,  0xf9400004u); /* ldr x4, [x0] */
+    put32(f + CODE + 12, 0xb9400080u); /* ldr w0, [x4] */
+    put32(f + CODE + 16, 0xd65f03c0u); /* ret */
+
+    mp_image im, other;
+    CHECK(!mp_image_open(&im, f, TOTAL, slide));
+    CHECK(mp_image_open_bootstrap(&im, f, TOTAL, slide));
+    CHECK(mp_image_open_bootstrap(&other, f, TOTAL, slide));
+    CHECK(im.bootstrap && !im.sealed && !im.linked && im.segment_count == 4);
+    CHECK(im.entry == slide + CODE && !memcmp(im.uuid, f + UUID + 8, sizeof im.uuid));
+    CHECK(im.const_addr == slide + SLOT && im.const_size == 8);
+    CHECK(im.data_addr == slide + MARK && im.data_size == 4);
+    CHECK(im.chained.offset == TABLE && im.chained.size == 80 && !im.exports.size);
+    put64(initial, MARK);
+    put64(updated, slide + MARK);
+    check_permissions(&im);
+    CHECK(mp_image_fetch(&im, im.entry, buf, 4) && !memcmp(buf, f + CODE, 4));
+    CHECK(!mp_image_write(&im, im.entry, updated, 8));
+    CHECK(!mp_image_write(&im, im.base + TABLE, updated, 8));
+    CHECK(!mp_image_write(&im, im.const_addr + 1, updated, 8));
+    CHECK(!mp_image_write(&im, im.data_addr + 3, updated, 2));
+    CHECK(!mp_image_write(&im, im.data_addr, updated, SIZE_MAX));
+    CHECK(!mp_image_write(&im, UINT64_MAX, updated, 8));
+    CHECK(!mp_image_fetch(&im, im.const_addr, buf, 4));
+    CHECK(!mp_image_fetch(&im, im.data_addr, buf, 4));
+    CHECK(!mp_image_fetch(&im, im.entry + 16, buf, 8));
+    CHECK(mp_image_read(&im, im.const_addr, buf, 8) && !memcmp(buf, initial, 8));
+    mp_cpu cpu = {.pc = im.entry, .x = {im.const_addr, im.data_addr, im.data_addr, 42}};
+    CHECK(mp_cpu_run_mapped(&cpu, 5, mp_image_fetch, mp_image_read,
+                            mp_image_write, &im) == MP_CPU_EXIT && cpu.x[0] == 42);
+    CHECK(mp_image_read(&im, im.const_addr, buf, 8) && !memcmp(buf, updated, 8));
+    CHECK(mp_image_read(&other, im.const_addr, buf, 8) && !memcmp(buf, initial, 8));
+    CHECK(mp_image_read(&other, im.data_addr, buf, 4) && buf[0] == 7);
+    CHECK(!memcmp(f + SLOT, initial, 8) && f[MARK] == 7);
+
+    mp_image_seal(&im);
+    mp_image_seal(&im);
+    CHECK(im.sealed && !other.sealed);
+    check_permissions(&im);
+    CHECK(!mp_image_write(&im, im.const_addr, initial, 8));
+    CHECK(!mp_image_fetch(&im, im.const_addr, buf, 4));
+    cpu = (mp_cpu){.pc = im.entry, .x = {im.const_addr, 0, im.data_addr, 53}};
+    CHECK(mp_cpu_run_mapped(&cpu, 5, mp_image_fetch, mp_image_read,
+                            mp_image_write, &im) == MP_CPU_FAULT && cpu.pc == im.entry);
+    CHECK(mp_image_read(&im, im.const_addr, buf, 8) && !memcmp(buf, updated, 8));
+    cpu.pc += 4; /* A fresh entry into only the marker update/read suffix. */
+    CHECK(mp_cpu_run_mapped(&cpu, 4, mp_image_fetch, mp_image_read,
+                            mp_image_write, &im) == MP_CPU_EXIT && cpu.x[0] == 53);
+    CHECK(mp_image_write(&other, im.const_addr, updated, 8));
+    CHECK(mp_image_read(&other, im.data_addr, buf, 4) && buf[0] == 7);
+    mp_image_close(&other);
+    mp_image_close(&im);
+    CHECK(!im.bootstrap && !im.uuid[0] && !im.const_addr && !im.const_size);
+    CHECK(!mp_image_fetch(&im, slide + CODE, buf, 4));
+
+    for (size_t n = 0; n < TOTAL; ++n) CHECK(!mp_image_open_bootstrap(&im, f, n, slide));
+    const struct { size_t off; uint32_t value; } bad[] = {
+        {8, 0x80000002u}, {12, MP_IMAGE_DYLIB}, {12, MP_IMAGE_EXECUTE}, {24, 0},
+        {CONST + 68, 0}, {PRIV + 68, 0x10}, {CONST + 68, 0x11}, {CONST + 64, 0},
+        {CONST + 72, 0}, {CONST + 72 + 40, 7}, {CONST + 72 + 64, 1},
+        {PRIV + 72 + 64, 9}, {PRIV + 72 + 68, 1}, {PRIV + 72 + 40, 0},
+        {PRIV + 24, SLOT}, {CONST + 40, MARK}, {TH + 272, SLOT}, {TH + 272, MARK},
+        {UUID + 8, 0}, {UUID, 0x80000028u}, {FIX, 0x80000033u}, {FIX + 8, SLOT},
+        {FIX + 8, MARK}, {FIX + 8, TABLE + 1}, {FIX + 12, 27}, {FIX + 12, UINT32_MAX}
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; ++i) {
+        uint8_t *p = f + bad[i].off, old[4];
+        memcpy(old, p, 4);
+        put32(p, bad[i].value);
+        CHECK(!mp_image_open_bootstrap(&im, f, TOTAL, slide));
+        CHECK(!im.file && !im.bootstrap && !im.const_size && !im.segment_count);
+        memcpy(p, old, 4);
+    }
+    const size_t starts[] = {TEXT, CONST, PRIV, META};
+    for (size_t i = 0; i < sizeof starts / sizeof *starts; ++i) {
+        uint8_t *p = f + starts[i] + 56, old[8];
+        memcpy(old, p, 8);
+        put32(p, 7);
+        put32(p + 4, 7);
+        CHECK(!mp_image_open_bootstrap(&im, f, TOTAL, slide));
+        memcpy(p, old, 8);
+    }
+    put32(f + 16, 10);
+    put32(f + 20, LAST + 24 - 32);
+    memcpy(f + LAST, f + UUID, 24);
+    CHECK(!mp_image_open_bootstrap(&im, f, TOTAL, slide));
+    put32(f + 20, LAST + 16 - 32);
+    memcpy(f + LAST, f + FIX, 16);
+    CHECK(!mp_image_open_bootstrap(&im, f, TOTAL, slide));
+    puts("image: opt-in bootstrap pre-seal guest stores, one-way const seal and isolation passed");
 }
 
 /* The tiny metadata image deliberately leaves a large zero-fill tail. */
@@ -480,6 +642,7 @@ int main(int argc, char **argv) {
     CHECK(argc >= 1 && argc <= 3);
     unit();
     dylinker_unit();
+    bootstrap_unit();
     if (argc == 2) dylinker_file(argv[1]);
     if (argc == 3) linked(argv[1], argv[2]);
     return 0;

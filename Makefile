@@ -1,7 +1,7 @@
 CC ?= cc
 CFLAGS ?= -O2
 WARNINGS = -std=c11 -Wall -Wextra -Werror -pedantic
-COMPONENTS = cpu loader ipc scheduler mailbox guestdata instrumentation startup surfaces image linking jitcache jitverify jitreplay guestfs services cachemeta guestinput jitnative guestcall guestfault guestargs guestdisplay darwinmsg darwinabi cachelookup guestnames
+COMPONENTS = cpu loader ipc scheduler mailbox guestdata instrumentation startup surfaces image linking jitcache jitverify jitreplay guestfs services cachemeta guestinput jitnative guestcall guestfault guestargs guestdisplay darwinmsg darwinabi cachelookup guestnames bootsvc bootplan
 INCLUDES = $(addprefix -I,$(COMPONENTS) demo)
 SOURCES = smoke/main.c demo/mp_demo.c cpu/mp_cpu.c loader/mp_macho.c loader/mp_fixture.c ipc/mp_ipc.c scheduler/mp_scheduler.c mailbox/mp_mailbox.c guestdata/mp_guestdata.c instrumentation/mp_trace.c
 HEADERS = $(foreach dir,$(COMPONENTS) demo,$(wildcard $(dir)/*.h))
@@ -17,7 +17,7 @@ trace: build/macpad-smoke
 test: demo test-guest-launch test-service-bootstrap
 	@set -e; for dir in $(COMPONENTS); do sh "$$dir/test.sh"; done
 clean:
-	rm -f build/macpad-smoke build/test-linked build/test-linked-native build/test-guest-launch build/test-loader-entry build/test-loader-transfer
+	rm -f build/macpad-smoke build/test-linked build/test-linked-native build/test-guest-launch build/test-loader-entry build/test-loader-transfer build/test-rebase-entry
 
 LINKED_INCLUDES = -Icpu -Iimage -Ilinking -Istartup -Iguestargs
 LINKED_SOURCES = tests/dynamic/main.c cpu/mp_cpu.c image/mp_image.c linking/mp_link.c startup/mp_startup.c guestargs/mp_guestargs.c
@@ -94,3 +94,14 @@ test-loader-transfer: build/test-loader-transfer
 .PHONY: test-service-bootstrap
 test-service-bootstrap:
 	sh tests/fixtures/service-bootstrap/test.sh
+
+REBASE_ENTRY_SOURCES = tests/rebaseentry/main.c cpu/mp_cpu.c image/mp_image.c
+REBASE_ENTRY_HEADERS = $(wildcard cpu/*.h image/*.h)
+.PHONY: test-rebase-entry
+build/test-rebase-entry: $(REBASE_ENTRY_SOURCES) $(REBASE_ENTRY_HEADERS) Makefile
+	mkdir -p build
+	$(CC) $(CFLAGS) $(WARNINGS) -Icpu -Iimage $(REBASE_ENTRY_SOURCES) -o $@
+test-rebase-entry: build/test-rebase-entry
+	sh tests/fixtures/self-rebase/build.sh build/self-rebase
+	./build/test-rebase-entry build/self-rebase/mp-rebase
+	sh tests/fixtures/self-rebase/test.sh build/self-rebase/mp-rebase

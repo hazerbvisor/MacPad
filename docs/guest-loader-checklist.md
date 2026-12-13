@@ -27,13 +27,23 @@ fixtures do not implement. In particular, [modern dyld path lookup][trie]
 uses a cache trie rather than treating a canonical row scan as sufficient,
 and [newer mapping and slide metadata][slide] must be understood before guest
 fixups. [Authenticated formats][auth] are not supported by MacPad. The standalone fixture mapper also rejects
-arbitrary loader load commands and writable linker data. Apple's
-[self-rebase before sealing][self-rebase] requires more than the fixture's
-read-only mapping and stack-only writes. Never feed a real image to the
-fixture test or treat inspection as authorization to execute it.
+arbitrary loader load commands and writable linker data. The opt-in
+[original rebase test](../tests/rebaseentry/README.md) allows one constrained
+private layout so a guest fixture can do its own pointer fixup before a host
+lock. It does not admit Apple's loader. Never feed a real image to the fixture
+test or treat inspection as authorization to execute it.
 
 ## Entry and proof
 
+- [ ] Before claiming that Apple's actual standalone loader ran, observe its
+  [self-rebase][self-rebase] on one authorized, independently pinned slice:
+  start at its checked guest entry at a nonzero slide, and match a retired
+  guest store to a validated chained slot and expected slid target. Bytes on
+  disk and executable guest text must remain unchanged. Report the first
+  unsupported instruction or service with image-relative PC and stop. A
+  separate test must observe the guest's protection request and verify that
+  later writes to the locked data fail. The original fixture's host lock
+  does not satisfy this requirement.
 - [ ] Mirror [XNU's loader handoff](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/mach_loader.c) to the guest dynamic linker's entry, not the app's `LC_MAIN`. Validate executable mappings and distinguish bootstrap dyld from a later in-cache handoff.
 - [ ] At initial SP, pack guest words in [Darwin order](https://github.com/apple-oss-distributions/dyld/blob/main/dyld/dyldStartup.s#L23-L85): main header address, argc, argv, NULL, envp, NULL, apple, NULL. Strings are guest-owned and NUL-terminated. Use the build's [apple parameters](https://github.com/apple-oss-distributions/dyld/blob/main/dyld/DyldProcessConfig.cpp#L603-L638), including `executable_path`, not Linux auxv. ARM64 dyld saves SP into X0 then aligns SP to 16 bytes. [Calling main](https://github.com/apple-oss-distributions/dyld/blob/main/dyld/dyldMain.cpp#L1338-L1353) with argc/argv/envp/apple is later.
 - [ ] Trace guest dyld resolving a system dependency from the pinned cache into a self-authored program that actually imports it. Record the retired guest call target and return, the matched image/offset, result and exit. Withhold one cache member and require explicit failure, no import call, and no host fallback. No host symbol substitutions. Bound instructions and time; report the first unsupported operation and guest-relative PC.

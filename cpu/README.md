@@ -25,6 +25,9 @@ fetch.
   (0–31 for W, 0–63 for X). In those forms register 31 is ZR, never SP. Inverted
   operands, other shifts, logical immediates and flag-setting forms are
   unsupported.
+- W/X UBFM (including UBFX, UBFIZ and immediate LSL/LSR aliases) reads
+  and writes only the integer bank. Register 31 means zero. SBFM, BFM,
+  N/width mismatches and out-of-range W fields are rejected.
 - This API excludes guest memory operations and flag updates. Arithmetic wraps,
   W writes clear upper bits, and XZR/WZR are separate from SP.
 - `mp_cpu_run_with_backend` groups straight-line arithmetic into chunks of at most
@@ -115,13 +118,19 @@ qemu-aarch64. It statically links the translated arithmetic fixture into an
 ARM64 test executable and compares the entire register bank to the interpreter.
 
 `sh cpu/test.sh --compiled` uses Clang and llvm-objcopy (override with
-`CLANG` and `LLVM_OBJCOPY`) to compile four freestanding C fixtures
+`CLANG` and `LLVM_OBJCOPY`) to compile five freestanding C fixtures
 as arm64 macOS objects and read their isolated `__TEXT,__text` sections.
 The vector copy must compile to post-indexed LDR/STR; the dependency-slot
 lookup must emit test-bit branches, and the aligned frame must mask SP.
 The fourth fixture indexes past the arguments and walks the environment
 using the [published stack convention](https://github.com/apple-oss-distributions/dyld/blob/main/dyld/DyldProcessConfig.cpp#L143-L162);
-it must use register ADD with LSL #3. Tests check checksums, data, guest
-access counts, inactive-table short-circuiting, stack restoration, missing
+it must use register ADD with LSL #3. The fifth walks a synthetic chain of
+prevalidated plain 64-bit offset records. It extracts bits 51–62 using UBFX
+and steps in four-byte units, exercising the [record layout](https://github.com/apple-oss-distributions/dyld/blob/main/include/mach-o/fixup-chains.h#L145-L153)
+and [stride](https://github.com/apple-oss-distributions/dyld/blob/main/common/MachOFile.cpp#L1457-L1463)
+used in [standalone loader rebasing](https://github.com/apple-oss-distributions/dyld/blob/main/dyld/dyldMain.cpp#L1166-L1175).
+It is a CPU workload, not a general file parser or authenticated-pointer implementation.
+Tests check checksums, data, guest access counts, inactive-table
+short-circuiting, stack restoration, missing
 terminators and parity with accepting/declining test backends. They do not
 load macOS or execute the objects on the host.

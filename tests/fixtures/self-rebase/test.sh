@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+src=$(CDPATH='' cd "$(dirname "$0")" && pwd)
+root=$(CDPATH='' cd "$src/../../.." && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+if [ "$#" -eq 0 ]; then
+    sh "$src/build.sh" "$tmp"
+    set -- "$tmp/mp-rebase"
+elif [ "$#" -ne 1 ]; then
+    echo "usage: $0 [PATH_TO_MP_REBASE]" >&2
+    exit 2
+fi
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -pedantic ${CFLAGS:--O2} \
+    -I"$root/image" -I"$root/cpu" "$src/reject.c" \
+    "$root/image/mp_image.c" "$root/cpu/mp_cpu.c" -o "$tmp/check"
+"$tmp/check" "$1"

@@ -53,6 +53,16 @@ static const uint8_t math[] = {
     LE(0x0b007c1fu)  /* add wzr,w0,w0,lsl #31 */
 };
 
+static const uint8_t fields[] = {
+    LE(0xd373f80fu), /* ubfx x15,x0,#51,#12 */
+    LE(0xd364fc30u), /* lsr x16,x1,#36 */
+    LE(0x53010007u), /* lsl w7,w0,#31 */
+    LE(0x531c7c28u), /* lsr w8,w1,#28 */
+    LE(0xd3607ce7u), /* lsl x7,x7,#32 */
+    LE(0xd373f81fu), /* ubfx xzr,x0,#51,#12 */
+    LE(0xd3403ffcu)  /* ubfx x28,xzr,#0,#16 */
+};
+
 static void check_arithmetic(void)
 {
     mp_cpu c = {.sp = 16, .pc = VA, .nzcv = 0xb0000000};
@@ -75,6 +85,9 @@ static void check_arithmetic(void)
     assert(c.x[25] == 1 && !c.x[26]);
     assert(c.x[27] == UINT64_C(0x91a0000000001017) && c.x[28] == 0x80000001u);
     assert(c.x[29] == UINT64_C(0x8000000000000000) && !c.x[30] && c.sp == 4112);
+    assert(mp_cpu_run(&c, fields, sizeof fields, c.pc, sizeof fields / 4) == MP_CPU_LIMIT);
+    assert(c.x[7] == UINT64_C(0x8000000000000000) && c.x[8] == 15);
+    assert(c.x[15] == 0x246 && c.x[16] == 0xfffffff && !c.x[28] && c.sp == 4112);
     assert(c.nzcv == 0xb0000000);
 }
 
@@ -177,6 +190,48 @@ static void check_emitter(void)
     assert(mp_cpu_emit_arm64(math, sizeof math, out, need) == need);
 }
 
+static void check_ubfm(void)
+{
+    /* Every sf:N:immr:imms. The oracle routes each input bit individually. */
+    unsigned accepted = 0;
+    for (uint32_t i = 0; i < 16384; ++i) {
+        const unsigned bits = (i & 8192) ? 64 : 32;
+        const unsigned r = (i >> 6) & 63, s = i & 63;
+        const int valid = ((i >> 12) & 1) == (bits == 64) && r < bits && s < bits;
+        const uint32_t w = 0x53000000u | ((i >> 13) << 31) | ((i & 8191) << 10);
+        const uint8_t text[] = {LE(w)}; /* Rd aliases Rn. */
+        const uint64_t input = UINT64_C(0xf7849acd0123ef65);
+        mp_cpu c = {.pc = VA, .sp = 16, .x = {input}, .nzcv = 0x50000000};
+        assert(mp_cpu_run(&c, text, sizeof text, VA, 1) ==
+               (valid ? MP_CPU_LIMIT : MP_CPU_UNSUPPORTED));
+        assert(c.sp == 16 && c.nzcv == 0x50000000 && c.pc == VA + (valid ? 4 : 0));
+        uint8_t out[20] = {0};
+        const size_t emitted = mp_cpu_emit_arm64(text, sizeof text, out, sizeof out);
+        if (!valid) {
+            assert(c.x[0] == input && !emitted);
+            for (size_t j = 0; j < sizeof out; ++j) assert(!out[j]);
+            continue;
+        }
+        ++accepted;
+        uint64_t expected = 0;
+        for (unsigned src = r <= s ? r : 0; src <= s; ++src)
+            if ((input >> src) & 1)
+                expected |= UINT64_C(1) << ((src + bits - r) % bits);
+        assert(c.x[0] == expected && emitted == sizeof out);
+        const uint8_t rewritten[] = {LE(w | (9u << 5) | 9u)};
+        assert(!memcmp(out + 8, rewritten, sizeof rewritten));
+    }
+    assert(accepted == 5120);
+
+    const uint32_t rejected[] = {0x93400000, 0x33000000, 0xf3400000}; /* SBFM, BFM, reserved */
+    for (size_t i = 0; i < sizeof rejected / sizeof rejected[0]; ++i) {
+        const uint8_t text[] = {LE(rejected[i])};
+        mp_cpu c = {.pc = VA};
+        assert(mp_cpu_run(&c, text, sizeof text, VA, 1) == MP_CPU_UNSUPPORTED);
+        assert(mp_cpu_emit_arm64(text, sizeof text, NULL, 0) == 0);
+    }
+}
+
 static void check_shifted_arithmetic(void)
 {
     /* Exhaust sf/op/S, shift type, extended-register bit and imm6. */
@@ -249,10 +304,12 @@ static void check_logical_encodings(void)
 static void assembly_oracle(void)
 {
     mp_cpu c = { .pc = VA };
-    uint8_t generated[1024];
-    size_t n = mp_cpu_emit_arm64(math, sizeof math, generated, sizeof generated);
+    uint8_t generated[1024], block[sizeof math + sizeof fields];
+    memcpy(block, math, sizeof math);
+    memcpy(block + sizeof math, fields, sizeof fields);
+    size_t n = mp_cpu_emit_arm64(block, sizeof block, generated, sizeof generated);
     assert(n != 0);
-    assert(mp_cpu_run(&c, math, sizeof math, VA, sizeof math / 4) == MP_CPU_LIMIT);
+    assert(mp_cpu_run(&c, block, sizeof block, VA, sizeof block / 4) == MP_CPU_LIMIT);
     puts(".text\n.global _start\n_start:\n"
          "  adr x0, bank\n  bl block\n  adr x0, bank\n  adr x1, expected\n"
          "  mov x2, #32\n1: ldr x3, [x0], #8\n  ldr x4, [x1], #8\n"
@@ -277,6 +334,7 @@ int main(int argc, char **argv)
     check_emitter();
     check_logical_encodings();
     check_shifted_arithmetic();
-    puts("CPU: 4096 shifted arithmetic and 8192 logical encodings, service/resume, budget, bounds, backend, ARM64 emission passed");
+    check_ubfm();
+    puts("CPU: 4096 shifted arithmetic, 8192 logical and 16384 UBFM encodings, service/resume, budget, bounds, backend, ARM64 emission passed");
     return 0;
 }

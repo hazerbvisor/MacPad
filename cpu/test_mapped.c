@@ -1053,13 +1053,55 @@ static void check_compiled_metadata(const char *path)
     puts("CPU: compiled ARM64 Mach-O argument index and environment walk passed");
 }
 
+static void check_compiled_rebase(const char *path)
+{
+    uint32_t code[64];
+    const size_t words = read_compiled(path, code);
+    unsigned extracts = 0;
+    for (size_t i = 0; i < words; ++i)
+        if ((code[i] & 0xfffffc00u) == 0xd373f800u) ++extracts; /* UBFX #51,#12 */
+    assert(extracts);
+    const uint64_t base = UINT64_C(0x108000000);
+    const mp_cpu start = {.pc = TEXT, .sp = DATA + 64, .x = {DATA, base}, .nzcv = 0x50000000};
+    const unsigned pos[] = {0, 16, 40};
+    for (unsigned count = 1; count <= WORDS(pos); ++count) {
+        memory m = fixture(code, words);
+        uint8_t expected[sizeof m.data];
+        memset(m.data, 0x5a, sizeof m.data);
+        memcpy(expected, m.data, sizeof expected);
+        for (unsigned i = 0; i < count; ++i) {
+            const uint64_t next = i + 1 < count ? (pos[i + 1] - pos[i]) / 4 : 0;
+            const uint64_t tag = 0x80 + i, offset = UINT64_C(0xfffffffff) - i;
+            const uint64_t raw = (next << 51) | (tag << 36) | offset;
+            const uint64_t result = (tag << 56) + base + offset;
+            for (unsigned b = 0; b < 8; ++b) {
+                m.data[pos[i] + b] = (uint8_t)(raw >> (8 * b));
+                expected[pos[i] + b] = (uint8_t)(result >> (8 * b));
+            }
+        }
+        for (int accept = -1; accept <= 1; ++accept)
+            for (size_t budget = 0; budget <= 64; ++budget)
+                compare_backend(m, start, budget, accept);
+        memory denied = m;
+        denied.writable = 7;
+        mp_cpu c = start;
+        assert(run(&c, &denied, 64) == MP_CPU_FAULT && denied.writes == 1);
+        assert(!memcmp(denied.data, m.data, sizeof m.data));
+        c = start;
+        assert(run(&c, &m, 64) == MP_CPU_EXIT && c.x[0] == count && c.sp == DATA + 64);
+        assert(m.reads == count && m.writes == count && !memcmp(m.data, expected, sizeof expected));
+    }
+    puts("CPU: compiled ARM64 Mach-O plain offset chain walk and denied store passed");
+}
+
 int main(int argc, char **argv)
 {
-    if (argc >= 2 && argc <= 5) {
+    if (argc >= 2 && argc <= 6) {
         check_compiled_vector(argv[1]);
         if (argc >= 3) check_compiled_slot(argv[2]);
         if (argc >= 4) check_compiled_frame(argv[3]);
-        if (argc == 5) check_compiled_metadata(argv[4]);
+        if (argc >= 5) check_compiled_metadata(argv[4]);
+        if (argc == 6) check_compiled_rebase(argv[5]);
         return 0;
     }
     check_nested();
