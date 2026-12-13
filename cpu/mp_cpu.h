@@ -12,6 +12,7 @@ extern "C" {
 typedef struct {
     uint64_t x[31], sp, pc;
     uint32_t nzcv; /* Bits 31:28, retained across mapped execution slices. */
+    uint64_t tpidr_el0; /* Opaque per-guest-thread value. Never a host register. */
 } mp_cpu;
 
 typedef enum {
@@ -50,6 +51,18 @@ typedef int (*mp_cpu_backend)(void *context, mp_cpu *state, const uint8_t *text,
 mp_cpu_stop mp_cpu_run_with_backend(mp_cpu *cpu, const uint8_t *text, size_t size,
                                     uint64_t guest_base, size_t budget,
                                     mp_cpu_backend backend, void *context);
+
+/* Mapped equivalent. A NULL backend selects strict single-step fetching.
+   With a backend, instruction fetch may look ahead within the budget; fetch
+   must supply stable guest code and not depend on the live register bank.
+   Every attempted instruction is fetched once. No read/write, trap or branch
+   goes through the backend. The two contexts are independent. The backend
+   receives temporary arithmetic-only text (1..64 words; size in bytes) and
+   scratch state; do not retain either pointer or change guest memory. */
+mp_cpu_stop mp_cpu_run_mapped_with_backend(mp_cpu *cpu, size_t budget,
+                                          mp_cpu_access fetch, mp_cpu_access read,
+                                          mp_cpu_access write, void *context,
+                                          mp_cpu_backend backend, void *backend_context);
 
 /* Translate one straight-line block to a position-independent AArch64 leaf
    with ABI void(mp_cpu *). Writes ordinary, non-executable data only.

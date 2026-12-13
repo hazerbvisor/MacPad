@@ -1,7 +1,7 @@
 CC ?= cc
 CFLAGS ?= -O2
 WARNINGS = -std=c11 -Wall -Wextra -Werror -pedantic
-COMPONENTS = cpu loader ipc scheduler mailbox guestdata instrumentation startup surfaces image linking
+COMPONENTS = cpu loader ipc scheduler mailbox guestdata instrumentation startup surfaces image linking jitcache jitverify
 INCLUDES = $(addprefix -I,$(COMPONENTS) demo)
 SOURCES = smoke/main.c demo/mp_demo.c cpu/mp_cpu.c loader/mp_macho.c loader/mp_fixture.c ipc/mp_ipc.c scheduler/mp_scheduler.c mailbox/mp_mailbox.c guestdata/mp_guestdata.c instrumentation/mp_trace.c
 HEADERS = $(foreach dir,$(COMPONENTS) demo,$(wildcard $(dir)/*.h))

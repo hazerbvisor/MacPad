@@ -39,6 +39,12 @@ jobs:
             done
           fi
           make test-linked CC=clang CFLAGS='-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer'
+      - name: Verify translated ARM64 blocks and probe native JIT capability
+        if: runner.os == 'macOS' && runner.arch == 'ARM64'
+        run: |
+          sh jitverify/test.sh
+          sh jitnative/test.sh
+          sh jitbench/test.sh
   ipad-build:
     runs-on: macos-latest
     steps:
