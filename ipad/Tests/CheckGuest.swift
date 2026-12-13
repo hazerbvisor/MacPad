@@ -11,7 +11,11 @@ enum CheckGuest {
         for _ in 0..<2 {
             let result = GuestCheck.run()
             precondition(result == .passed, result.summary)
-            print("Synthetic guest: \(result.summary)")
+            precondition(GuestPixels.run() == [
+                255, 0, 0, 255, 0, 255, 0, 255,
+                0, 0, 255, 255, 255, 255, 255, 255
+            ])
+            print("Synthetic guest: \(result.summary); pixel readback passed")
         }
     }
 }

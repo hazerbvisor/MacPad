@@ -42,15 +42,18 @@ and retain the state and context on yields. The mapped interpreter adds:
 - Unsigned-offset integer LDR/STR (1, 2, 4 or 8 bytes, little-endian), with a
   scaled 12-bit offset. Register 31 means SP for the base and ZR for data.
   SP bases require 16-byte alignment. Ordinary bases may be unaligned.
-- BL with X30 link, RET Xn (zero target exits at the current PC), SUBS/CMP
+- ADR and ADRP produce 64-bit guest addresses, not host pointers. ADRP uses
+  4 KiB pages even with larger guest mappings. Both wrap modulo 2^64;
+  forming a value does not dereference it.
+- BR, BL/BLR with X30 link, RET Xn (only RET to zero exits), SUBS/CMP
   immediate and B.cond. Flags use `nzcv` bits 31:28. This extends the CPU
   struct; rebuild callers. Existing register offsets are unchanged.
 
 Each callback returns exactly 1 on success. Fetch is required and reads four
 bytes at an aligned PC. Missing read/write callbacks fault on use. Callbacks
 must check permissions over the **whole** span; a rejected write must store
-nothing. A failed access, misaligned RET or wrapped address leaves registers
-and PC at the offending instruction. A mapped branch itself does not fetch:
+nothing. A failed access, misaligned indirect target or overflowing load/store
+address leaves registers and PC at the offending instruction. A mapped branch itself does not fetch:
 an unmapped target faults on the next fetch. A PC without a representable
 four-byte successor is rejected. Unsupported encodings stop explicitly.
 

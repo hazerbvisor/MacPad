@@ -1,0 +1,283 @@
+#include "mp_image.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+/* Bounded reader for our LLVM-linked ARM64 macOS fixtures, not a system loader.
+ * Load-command layouts: XNU EXTERNAL_HEADERS/mach-o/loader.h. All guest bytes
+ * live in ordinary data buffers. No host code is mapped or called from them. */
+enum { BYTE_LIMIT = 4 * 1024 * 1024, COMMAND_LIMIT = 128, SECTION_LIMIT = 128 };
+
+static uint32_t u32(const uint8_t *p) {
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 |
+           (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+static uint64_t u64(const uint8_t *p) {
+    return u32(p) | (uint64_t)u32(p + 4) << 32;
+}
+
+static int contains(uint64_t base, uint64_t size, uint64_t start, uint64_t len) {
+    return start >= base && start - base <= size && len <= size - (start - base);
+}
+
+static int overlap(uint64_t a, uint64_t n, uint64_t b, uint64_t m) {
+    return n && m && (a < b ? b - a < n : a - b < m);
+}
+
+static int named(const uint8_t *field, const char *name) {
+    char fixed[16] = {0};
+    memcpy(fixed, name, strlen(name)); /* Internal names are at most 16 bytes. */
+    return memcmp(field, fixed, sizeof fixed) == 0;
+}
+
+typedef struct {
+    uint64_t text_off, text_size, entry_off;
+    const mp_image_segment *linkedit;
+    size_t total, header_end;
+    int main, dyld_info, build, interpreter;
+} parse_state;
+
+static int section(mp_image *image, parse_state *st, const mp_image_segment *seg,
+                   const uint8_t *p, uint64_t *previous_end) {
+    const uint64_t addr = u64(p + 32), len = u64(p + 40);
+    const uint32_t off = u32(p + 48), align = u32(p + 52), type = u32(p + 64) & 255u;
+    const uint64_t raw = seg->vmaddr - image->slide;
+    if (memcmp(p + 16, seg->name, 16) || align > 20 || addr % (UINT64_C(1) << align) ||
+        addr < *previous_end || !contains(raw, seg->vmsize, addr, len) ||
+        u32(p + 56) || u32(p + 60)) return 0;
+    *previous_end = addr + len;
+
+    if (type == 1) /* S_ZEROFILL: must be wholly in the zero-extended tail. */
+        return !off && addr - raw >= seg->filesize && (seg->initprot & MP_IMAGE_W);
+    if (off < st->header_end || !contains(seg->fileoff, seg->filesize, off, len) ||
+        off - seg->fileoff != addr - raw) return 0;
+    if (named(p, "__text")) {
+        if (strcmp(seg->name, "__TEXT") || st->text_size || type || !len ||
+            (addr & 3) || (len & 3)) return 0;
+        st->text_off = off;
+        st->text_size = len;
+    }
+    if (type == 9 || named(p, "__mod_init_func")) {
+        if (type != 9 || !named(p, "__mod_init_func") || image->init_count ||
+            !(seg->initprot & MP_IMAGE_W) || (addr & 7) || (len & 7) ||
+            !len || len > 8 * 64) return 0;
+        image->init_addr = addr + image->slide;
+        image->init_count = (size_t)(len / 8);
+    }
+    /* No chained, lazy, TLS or offset-based initializer sections. */
+    return type == 0 || type == 2 || type == 6 || type == 9;
+}
+
+static int segment(mp_image *image, parse_state *st, const uint8_t *p, uint32_t n) {
+    if (n < 72 || image->segment_count == MP_IMAGE_SEGMENTS) return 0;
+    const uint32_t count = u32(p + 64), flags = u32(p + 68);
+    if (count > SECTION_LIMIT || n != 72 + 80 * count) return 0;
+    mp_image_segment *s = &image->segments[image->segment_count];
+    memcpy(s->name, p + 8, 16);
+    s->vmaddr = u64(p + 24);
+    s->vmsize = u64(p + 32);
+    s->fileoff = u64(p + 40);
+    s->filesize = u64(p + 48);
+    s->maxprot = u32(p + 56);
+    s->initprot = u32(p + 60);
+    if (!s->vmsize || s->filesize > s->vmsize ||
+        !contains(0, image->size, s->fileoff, s->filesize) ||
+        s->maxprot != s->initprot || (s->vmaddr & 4095) || (s->fileoff & 4095))
+        return 0;
+    if (named(p + 8, "__PAGEZERO")) {
+        if (image->filetype != MP_IMAGE_EXECUTE || image->segment_count ||
+            s->vmaddr || s->fileoff || s->filesize || s->initprot || flags ||
+            count || s->vmsize > (UINT64_C(1) << 32)) return 0;
+        ++image->segment_count; /* Preserve classic dyld segment numbering. */
+        return 1;
+    }
+    if (s->vmsize > BYTE_LIMIT - st->total ||
+        s->vmaddr > UINT64_MAX - image->slide) return 0;
+    s->vmaddr += image->slide;
+    if (s->vmsize > UINT64_MAX - s->vmaddr) return 0;
+    st->total += (size_t)s->vmsize;
+    for (size_t i = 0; i < image->segment_count; ++i) {
+        const mp_image_segment *a = &image->segments[i];
+        if (!strcmp(a->name, s->name) ||
+            overlap(a->vmaddr, a->vmsize, s->vmaddr, s->vmsize) ||
+            overlap(a->fileoff, a->filesize, s->fileoff, s->filesize)) return 0;
+    }
+    if (flags && !(flags == 0x10 && named(p + 8, "__DATA_CONST"))) return 0;
+    if (named(p + 8, "__TEXT")) {
+        if (s->initprot != (MP_IMAGE_R | MP_IMAGE_X) || s->fileoff ||
+            s->filesize < st->header_end) return 0;
+        image->base = s->vmaddr;
+    } else if (named(p + 8, "__LINKEDIT")) {
+        if (s->initprot != MP_IMAGE_R || count || !s->filesize) return 0;
+        st->linkedit = s;
+    } else if (named(p + 8, "__DATA") || named(p + 8, "__DATA_CONST")) {
+        if (s->initprot != (MP_IMAGE_R | MP_IMAGE_W)) return 0;
+    } else return 0;
+    uint64_t previous_end = 0;
+    for (uint32_t i = 0; i < count; ++i)
+        if (!section(image, st, s, p + 72 + 80 * i, &previous_end)) return 0;
+    ++image->segment_count;
+    return 1;
+}
+
+static int copy_name(char *out, const uint8_t *p, uint32_t n, uint32_t min) {
+    if (n < min) return 0;
+    uint32_t off = u32(p + 8);
+    if (off < min || off >= n) return 0;
+    const uint8_t *end = memchr(p + off, 0, n - off);
+    if (!end || end == p + off || (size_t)(end - (p + off)) >= MP_IMAGE_NAME) return 0;
+    memcpy(out, p + off, (size_t)(end - (p + off)) + 1);
+    return 1;
+}
+
+static int command(mp_image *image, parse_state *st, const uint8_t *p, uint32_t n) {
+    switch (u32(p)) {
+    case 0x19: return segment(image, st, p, n); /* LC_SEGMENT_64 */
+    case 0x80000028u: /* LC_MAIN */
+        if (n != 24 || st->main || u64(p + 16)) return 0;
+        st->entry_off = u64(p + 8);
+        st->main = 1;
+        return 1;
+    case 0x80000022u: /* LC_DYLD_INFO_ONLY */
+    case 0x22: {
+        if (n != 48 || st->dyld_info) return 0;
+        st->dyld_info = 1;
+        mp_image_span *spans[] = { &image->rebase, &image->bind, &image->weak_bind,
+                                   &image->lazy_bind, &image->exports };
+        for (size_t i = 0; i < 5; ++i) {
+            spans[i]->offset = u32(p + 8 + i * 8);
+            spans[i]->size = u32(p + 12 + i * 8);
+        }
+        return 1;
+    }
+    case 0x0c: /* LC_LOAD_DYLIB */
+        if (image->dependency_count == MP_IMAGE_DEPENDENCIES) return 0;
+        return copy_name(image->dependencies[image->dependency_count++], p, n, 24);
+    case 0x0d: /* LC_ID_DYLIB */
+        return !image->install_name[0] && copy_name(image->install_name, p, n, 24);
+    case 0x0e: { /* LC_LOAD_DYLINKER: metadata, never a path to open. */
+        char name[MP_IMAGE_NAME];
+        if (st->interpreter || !copy_name(name, p, n, 12) || strcmp(name, "/usr/lib/dyld"))
+            return 0;
+        st->interpreter = 1;
+        return 1;
+    }
+    case 0x32: /* LC_BUILD_VERSION */
+        if (n < 24 || st->build || u32(p + 8) != 1 || !u32(p + 12) ||
+            u32(p + 20) != (n - 24) / 8) return 0;
+        st->build = 1;
+        return 1;
+    /* Do not consume symbols, debugging information, or signatures. */
+    case 0x02: /* LC_SYMTAB */
+        return n == 24 && contains(0, image->size, u32(p + 8), (uint64_t)16 * u32(p + 12)) &&
+               contains(0, image->size, u32(p + 16), u32(p + 20));
+    case 0x0b: return n == 80; /* LC_DYSYMTAB */
+    case 0x1b: return n == 24; /* LC_UUID */
+    case 0x1d: case 0x26: case 0x29: /* Signature, function starts, data in code. */
+        return n == 16 && contains(0, image->size, u32(p + 8), u32(p + 12));
+    default: return 0;
+    }
+}
+
+static int valid_spans(const mp_image *image, const mp_image_segment *link) {
+    const mp_image_span spans[] = { image->rebase, image->bind, image->weak_bind,
+                                    image->lazy_bind, image->exports };
+    for (size_t i = 0; i < 5; ++i) {
+        const mp_image_span s = spans[i];
+        if (!s.size && !s.offset) continue;
+        if (!contains(link->fileoff, link->filesize, s.offset, s.size)) return 0;
+        for (size_t j = 0; j < i; ++j)
+            if (overlap(spans[j].offset, spans[j].size, s.offset, s.size)) return 0;
+    }
+    return 1;
+}
+
+static int parse(mp_image *image) {
+    const uint8_t *file = image->file;
+    if (!file || image->size < 32 || image->size > BYTE_LIMIT || (image->slide & 4095) ||
+        u32(file) != 0xfeedfacfu || u32(file + 4) != 0x0100000cu ||
+        u32(file + 8) != 0 || u32(file + 28) != 0) return 0;
+    image->filetype = u32(file + 12);
+    if (image->filetype != MP_IMAGE_EXECUTE && image->filetype != MP_IMAGE_DYLIB) return 0;
+    const uint32_t count = u32(file + 16), span = u32(file + 20);
+    if (!count || count > COMMAND_LIMIT || span > image->size - 32) return 0;
+    parse_state st = {0};
+    st.header_end = 32 + span;
+    size_t off = 32;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (st.header_end - off < 8) return 0;
+        const uint32_t n = u32(file + off + 4);
+        if (n < 8 || (n & 7) || n > st.header_end - off ||
+            !command(image, &st, file + off, n)) return 0;
+        off += n;
+    }
+    if (off != st.header_end || !st.text_size || !st.linkedit || !st.build ||
+        !st.dyld_info || !valid_spans(image, st.linkedit)) return 0;
+    if (image->filetype == MP_IMAGE_DYLIB)
+        return image->install_name[0] && !st.main && !st.interpreter;
+    if (!st.main || !st.interpreter || image->install_name[0] || (st.entry_off & 3) ||
+        !contains(st.text_off, st.text_size, st.entry_off, 4)) return 0;
+    image->entry = image->base + st.entry_off;
+    return 1;
+}
+
+int mp_image_open(mp_image *out, const uint8_t *file, size_t size, uint64_t slide) {
+    if (!out) return 0;
+    *out = (mp_image){ .file = file, .size = size, .slide = slide };
+    if (!parse(out)) {
+        *out = (mp_image){0};
+        return 0;
+    }
+    for (size_t i = 0; i < out->segment_count; ++i) {
+        mp_image_segment *s = &out->segments[i];
+        if (!s->initprot) continue;
+        s->bytes = calloc(1, (size_t)s->vmsize);
+        if (!s->bytes) {
+            mp_image_close(out);
+            return 0;
+        }
+        memcpy(s->bytes, file + s->fileoff, (size_t)s->filesize);
+    }
+    return 1;
+}
+
+void mp_image_close(mp_image *image) {
+    if (!image) return;
+    for (size_t i = 0; i < image->segment_count; ++i) free(image->segments[i].bytes);
+    *image = (mp_image){0};
+}
+
+void mp_image_seal(mp_image *image) {
+    if (!image) return;
+    for (size_t i = 0; i < image->segment_count; ++i)
+        if (!strcmp(image->segments[i].name, "__DATA_CONST"))
+            image->segments[i].initprot &= ~(uint32_t)MP_IMAGE_W;
+}
+
+static int transfer(mp_image *image, uint64_t address, uint8_t *bytes, size_t length,
+                    uint32_t permission) {
+    if (!image || !bytes || !length) return 0;
+    for (size_t i = 0; i < image->segment_count; ++i) {
+        const mp_image_segment *s = &image->segments[i];
+        if (!s->bytes || !(s->initprot & permission) ||
+            !contains(s->vmaddr, s->vmsize, address, length)) continue;
+        uint8_t *guest = s->bytes + (size_t)(address - s->vmaddr);
+        if (permission == MP_IMAGE_W) memcpy(guest, bytes, length);
+        else memcpy(bytes, guest, length);
+        return 1;
+    }
+    return 0;
+}
+
+int mp_image_read(void *image, uint64_t address, uint8_t *bytes, size_t length) {
+    return transfer(image, address, bytes, length, MP_IMAGE_R);
+}
+
+int mp_image_write(void *image, uint64_t address, uint8_t *bytes, size_t length) {
+    return transfer(image, address, bytes, length, MP_IMAGE_W);
+}
+
+int mp_image_fetch(void *image, uint64_t address, uint8_t *bytes, size_t length) {
+    return transfer(image, address, bytes, length, MP_IMAGE_X);
+}

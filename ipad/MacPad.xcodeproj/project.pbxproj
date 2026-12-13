@@ -72,6 +72,8 @@
                 0B0000000000000000000009 /* mp_guestdata.c */,
                 0B000000000000000000000A /* mp_trace.c */,
                 0B000000000000000000000C /* mp_demo.h */,
+                0B000000000000000000000D /* mp_surface.c */,
+                0B000000000000000000000E /* mp_surface_probe.c */,
             );
             name = "Guest runtime";
             sourceTree = "<group>";
@@ -88,6 +90,10 @@
         0B000000000000000000000A /* mp_trace.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "../instrumentation/mp_trace.c"; sourceTree = "<group>"; };
         0B000000000000000000000B /* MacPad-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "MacPad-Bridging-Header.h"; sourceTree = "<group>"; };
         0B000000000000000000000C /* mp_demo.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "../demo/mp_demo.h"; sourceTree = "<group>"; };
+        0B000000000000000000000D /* mp_surface.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "../surfaces/mp_surface.c"; sourceTree = "<group>"; };
+        0B000000000000000000000E /* mp_surface_probe.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "../surfaces/mp_surface_probe.c"; sourceTree = "<group>"; };
+        0C000000000000000000000D /* mp_surface.c in Sources */ = {isa = PBXBuildFile; fileRef = 0B000000000000000000000D; };
+        0C000000000000000000000E /* mp_surface_probe.c in Sources */ = {isa = PBXBuildFile; fileRef = 0B000000000000000000000E; };
         0C0000000000000000000001 /* GuestCheck.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0B0000000000000000000001; };
         0C0000000000000000000002 /* mp_demo.c in Sources */ = {isa = PBXBuildFile; fileRef = 0B0000000000000000000002; };
         0C0000000000000000000003 /* mp_cpu.c in Sources */ = {isa = PBXBuildFile; fileRef = 0B0000000000000000000003; };
@@ -114,6 +120,8 @@
                 0C0000000000000000000008 /* mp_mailbox.c in Sources */,
                 0C0000000000000000000009 /* mp_guestdata.c in Sources */,
                 0C000000000000000000000A /* mp_trace.c in Sources */,
+                0C000000000000000000000D /* mp_surface.c in Sources */,
+                0C000000000000000000000E /* mp_surface_probe.c in Sources */,
             );
             runOnlyForDeploymentPostprocessing = 0;
         };
@@ -161,6 +169,7 @@
                     "$(SRCROOT)/../mailbox",
                     "$(SRCROOT)/../guestdata",
                     "$(SRCROOT)/../instrumentation",
+                    "$(SRCROOT)/../surfaces",
                 );
                 INFOPLIST_KEY_CFBundleDisplayName = MacPad;
                 INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
@@ -194,6 +203,7 @@
                     "$(SRCROOT)/../mailbox",
                     "$(SRCROOT)/../guestdata",
                     "$(SRCROOT)/../instrumentation",
+                    "$(SRCROOT)/../surfaces",
                 );
                 INFOPLIST_KEY_CFBundleDisplayName = MacPad;
                 INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;

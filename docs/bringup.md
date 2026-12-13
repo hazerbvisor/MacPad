@@ -24,16 +24,13 @@ Keep this test small and deterministic. Add a separate test for each subsequent 
 
 The original mailbox trace still uses the contiguous interpreter path to keep its protocol test independent. The second smoke check uses the mapped interpreter and explicit RX and RW regions. It runs two synthetic programs at identical guest addresses with private stacks and a nested call that spans scheduler yields. Separate faulting tasks attempt a store across a writable/read-only region boundary, an unmapped instruction fetch, and a service read spanning the end of its stack. The test checks that neither side of the invalid write changes and that the healthy tasks still exit with their own results.
 
-Run `make test` or the iPad **Run guest self-test** to exercise both paths. The region model is deliberately small and does not model the macOS VM subsystem. Before relying on it for normal process startup, add the necessary thread-local state and initial stack/argument layout; keep all guest addresses separate from host pointers.
+Run `make test` or the iPad **Run guest self-test** to exercise both paths. The region model is deliberately small and does not model the macOS VM subsystem. The linked probe below adds an original test program’s initial argument frame, but thread-local state is still needed for real process startup. Guest addresses remain separate from host pointers.
 
 ### 2. Real executable startup and dynamic linking
 
-The [fixture reader](../loader/README.md) accepts a narrow two-segment format. Keep that contract separate. For a selected macOS build, model the [loader's](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/mach_loader.c) segment mappings, zero-fill, protections, stack and handoff to [dyld](https://github.com/apple-oss-distributions/dyld/blob/main/dyld/dyldMain.cpp). Dynamic startup is not a jump straight to `LC_MAIN`. Support the guest's calling convention, thread state, required instructions and error returns; reject unsupported CPU subtypes explicitly.
+The original [fixture reader](../loader/README.md) stays separate. `make test-linked` compiles and links an original SDK-free ARM64 Mach-O executable and its private dylib. The host harness maps both images, applies classic pointer rebases and eager binds, seals read-only data, builds the guest argument frame, and checks that an external call returns 42 only with correct arguments and exactly one initializer run. It also checks a missing dependency by install name. [Fixture source and build requirements](../fixtures/dynamic/README.md).
 
-**Prove it in two steps:**
-
-1. Run a normally linked, self-authored ARM64 executable with a private dylib. Verify argument passing, a constructor running exactly once, a resolved external call and the expected exit value. Remove the dylib and require a named load failure.
-2. Separately show that the selected guest's actual dyld loads a system dependency from its matching shared cache. Check subcache identities, mappings, slide and required fixups. Reject a missing or mismatched subcache before execution. Host libraries or a canned symbol table do not count.
+This harness deliberately calls the initializer and LC_MAIN entry itself. It does **not** run Apple's dyld. The next loader proof is a handoff to one authorized guest build's actual dyld at its own entry, not another direct LC_MAIN call. Match the build's cache UUID and CPU subtype; characterize chained fixups, TLS and required guest services without importing Apple binaries into the repository. Resolve one system dependency, and require an explicit failure for a missing or mismatched cache.
 
 ### 3. Darwin services and real init
 
@@ -54,3 +51,5 @@ Use the [iPad checklist](../ipad/README.md) for the host probe and fixture first
 On a physical iPad, demonstrate guest login, Finder and Dock as distinct guest processes. Launch Terminal from Finder, run `printf 'MacPad %d\n' 42` and verify the output line, switch windows, close Terminal, background and resume, then reopen it. Check cancellation and a clean second session without leaked tasks or surfaces. Repeat cold and warm runs using the [measurement protocol](architecture.md#performance-and-provenance); record failures and peak memory alongside timings.
 
 Keep the interpreter as the reference. Use JIT only where already permitted; otherwise mark it **not tested**. Compare instruction-boundary state, faults and outputs before timing. Byte emission alone is not JIT execution. Use only trusted fixtures and guest software you have permission to use. Keep guest images, caches, credentials and personal traces out of the repository and CI artifacts.
+
+The diagnostic app can show a 2×2 pixel grid produced by guest ARM64 stores and copied through the surface queue. This verifies guest-to-host pixel transfer, not a Metal drawable driven by the guest or a WindowServer session.

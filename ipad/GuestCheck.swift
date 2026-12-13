@@ -25,3 +25,17 @@ enum GuestCheck: Equatable, Sendable {
         }
     }
 }
+
+/// Pixels come from interpreted ARM64 stores, not from the host Metal test.
+enum GuestPixels {
+    static let width = Int(MP_SURFACE_PROBE_WIDTH)
+    static let height = Int(MP_SURFACE_PROBE_HEIGHT)
+
+    static func run() -> [UInt8]? {
+        var pixels = [UInt8](repeating: 0, count: Int(MP_SURFACE_PROBE_BYTES))
+        let success = pixels.withUnsafeMutableBufferPointer {
+            mp_surface_probe_rgba($0.baseAddress, $0.count)
+        }
+        return success == 1 ? pixels : nil
+    }
+}

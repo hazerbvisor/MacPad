@@ -155,6 +155,89 @@ static void check_flags(void)
     }
 }
 
+/* LLVM AArch64 instruction words, including signed immediate endpoints. */
+static void check_addressing(void)
+{
+    const uint32_t program[] = {
+        0x70000000, 0x70ffffa1, /* adr x0,#3; adr x1,#-9 */
+        0x707fffe2, 0x10800003, /* adr x2,#1048575; adr x3,#-1048576 */
+        0x3000001f,             /* adr xzr,#1 */
+        0xf0000004, 0xf0ffffe5, /* adrp x4,#12288; adrp x5,#-4096 */
+        0xf07fffe6, 0x90800007, /* adrp x6,#4294963200; adrp x7,#-4294967296 */
+        0xf0ffffff, RET         /* adrp xzr,#-4096; ret */
+    };
+    memory m = fixture(program, WORDS(program));
+    m.text = TEXT + 0x1de8; /* The two ADRPs below straddle a 4 KiB boundary. */
+    const uint64_t page = m.text & ~UINT64_C(4095);
+    mp_cpu c = {.pc = m.text, .sp = DATA, .nzcv = 0xa0000000};
+    assert(run(&c, &m, WORDS(program)) == MP_CPU_EXIT);
+    assert(c.x[0] == m.text + 3 && c.x[1] == m.text - 5);
+    assert(c.x[2] == m.text + 8 + 1048575 && c.x[3] == m.text + 12 - 1048576);
+    assert(c.x[4] == page + 12288 && c.x[5] == page);
+    assert(c.x[6] == page + UINT64_C(0x100000000));
+    assert(c.x[7] == page + 4096 - UINT64_C(0x100000000));
+    assert(c.sp == DATA && c.nzcv == 0xa0000000 && !m.reads && !m.writes);
+
+    /* Address formation can wrap without ever accessing host memory. */
+    m.text = c.pc = 0;
+    assert(run(&c, &m, WORDS(program)) == MP_CPU_EXIT);
+    assert(c.x[1] == UINT64_MAX - 4 && c.x[5] == UINT64_MAX - 4095);
+    m.text = c.pc = UINT64_MAX - 255;
+    assert(run(&c, &m, WORDS(program)) == MP_CPU_EXIT);
+    assert(c.x[2] == 1048575 - 248 && c.x[4] == 8192);
+}
+
+static void check_indirect(void)
+{
+    const uint32_t stub[] = {
+        0xb0000010,  /* adrp x16,#4096 */
+        0xf9400610,  /* ldr x16,[x16,#8] */
+        0xd61f0200,  /* br x16 */
+        0, RET
+    };
+    memory m = fixture(stub, WORDS(stub));
+    m.text = DATA - 0x900;
+    for (size_t i = 0; i < 8; ++i) m.data[8 + i] = (uint8_t)((m.text + 16) >> (8 * i));
+    mp_cpu c = {.pc = m.text};
+    assert(run(&c, &m, 3) == MP_CPU_LIMIT);
+    assert(c.pc == m.text + 16 && !c.x[30] && m.reads == 1);
+    assert(run(&c, &m, 1) == MP_CPU_EXIT);
+
+    const uint32_t calls[] = {
+        0x10000070,  /* adr x16,#12 */
+        0xd63f0200,  /* blr x16 */
+        0xd61f0220,  /* br x17 */
+        RET,
+        0xd63f03c0,  /* blr x30 */
+        0xd61f03e0,  /* br xzr */
+        0xd63f03e0,  /* blr xzr */
+        0xd61f0a1f,  /* braaz x16 (unsupported) */
+        0xd63f0a1f   /* blraaz x16 (unsupported) */
+    };
+    m = fixture(calls, WORDS(calls));
+    c = (mp_cpu){.pc = TEXT, .nzcv = 0x60000000};
+    c.x[17] = TEXT + 16;
+    assert(run(&c, &m, 2) == MP_CPU_LIMIT && c.pc == TEXT + 12 && c.x[30] == TEXT + 8);
+    assert(run(&c, &m, 2) == MP_CPU_LIMIT && c.pc == TEXT + 16 && c.x[30] == TEXT + 8);
+    assert(run(&c, &m, 1) == MP_CPU_LIMIT && c.pc == TEXT + 8 && c.x[30] == TEXT + 20);
+    assert(c.nzcv == 0x60000000);
+    c.pc = TEXT + 16;
+    c.x[30] = TEXT + 1;
+    assert(run(&c, &m, 1) == MP_CPU_FAULT && c.pc == TEXT + 16 && c.x[30] == TEXT + 1);
+    c.pc = TEXT + 8;
+    c.x[17] = TEXT + 2;
+    assert(run(&c, &m, 1) == MP_CPU_FAULT && c.pc == TEXT + 8 && c.x[30] == TEXT + 1);
+    c.pc = TEXT + 20;
+    assert(run(&c, &m, 1) == MP_CPU_LIMIT && c.pc == 0 && c.x[30] == TEXT + 1);
+    assert(run(&c, &m, 1) == MP_CPU_FAULT && c.pc == 0);
+    c.pc = TEXT + 24;
+    assert(run(&c, &m, 2) == MP_CPU_FAULT && c.pc == 0 && c.x[30] == TEXT + 28);
+    for (size_t i = 7; i < WORDS(calls); ++i) {
+        c.pc = TEXT + i * 4;
+        assert(run(&c, &m, 1) == MP_CPU_UNSUPPORTED && c.pc == TEXT + i * 4);
+    }
+}
+
 static void check_faults(void)
 {
     const uint32_t program[] = {
@@ -218,7 +301,8 @@ static void check_faults(void)
 static void check_legacy(void)
 {
     const uint32_t extended[] = {
-        0xf9000081, 0xf9400081, 0x94000001, 0xd65f0080, 0x7100041f, 0x54000040
+        0xf9000081, 0xf9400081, 0x94000001, 0xd65f0080, 0x7100041f, 0x54000040,
+        0x10000070, 0xb0000010, 0xd61f0200, 0xd63f0200
     };
     mp_cpu c = {.pc = TEXT};
     for (size_t i = 0; i < WORDS(extended); ++i) {
@@ -234,8 +318,10 @@ int main(void)
     check_nested();
     check_widths();
     check_flags();
+    check_addressing();
+    check_indirect();
     check_faults();
     check_legacy();
-    puts("CPU mapped: nested calls, private stacks, widths, flags, faults, legacy passed");
+    puts("CPU mapped: nested calls, private stacks, widths, flags, addressing, indirect calls, faults, legacy passed");
     return 0;
 }

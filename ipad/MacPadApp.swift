@@ -69,12 +69,13 @@ private struct Diagnostics: View {
 
 private struct GuestDiagnostics: View {
     @State private var check: GuestCheck = .notRun
+    @State private var pixels: [UInt8]?
 
     var body: some View {
         Section {
             Label("Guest self-test", systemImage: "cpu")
                 .font(.title2.weight(.semibold))
-            Text("Run built-in ARM64 programs to check message delivery, isolated stacks, and memory faults.")
+            Text("Run built-in ARM64 programs to check messages, isolated stacks, and pixel output.")
                 .foregroundStyle(.secondary)
             Button {
                 runGuest()
@@ -89,6 +90,26 @@ private struct GuestDiagnostics: View {
             .buttonStyle(.borderedProminent)
             .disabled(check == .running)
             LabeledContent("Result", value: check.summary)
+            if let pixels {
+                LabeledContent("Guest pixels") {
+                    VStack(spacing: 1) {
+                        ForEach(0..<GuestPixels.height, id: \.self) { row in
+                            HStack(spacing: 1) {
+                                ForEach(0..<GuestPixels.width, id: \.self) { column in
+                                    let offset = 4 * (row * GuestPixels.width + column)
+                                    Rectangle()
+                                        .fill(Color(red: Double(pixels[offset]) / 255,
+                                                    green: Double(pixels[offset + 1]) / 255,
+                                                    blue: Double(pixels[offset + 2]) / 255,
+                                                    opacity: Double(pixels[offset + 3]) / 255))
+                                        .frame(width: 14, height: 14)
+                                }
+                            }
+                        }
+                    }
+                    .accessibilityLabel("Pixel grid from the interpreted guest")
+                }
+            }
         } footer: {
             Text("This is a synthetic test. It does not boot macOS or use JIT.")
         }
@@ -98,11 +119,16 @@ private struct GuestDiagnostics: View {
     private func runGuest() {
         guard check != .running else { return }
         check = .running
+        pixels = nil
         Task {
-            let result = await Task.detached(priority: .userInitiated) {
-                GuestCheck.run()
+            let result = await Task.detached(priority: .userInitiated) { () -> (GuestCheck, [UInt8]?) in
+                let core = GuestCheck.run()
+                guard core == .passed else { return (core, nil) }
+                guard let output = GuestPixels.run() else { return (.failed(201), nil) }
+                return (.passed, output)
             }.value
-            check = result
+            check = result.0
+            pixels = result.1
         }
     }
 }

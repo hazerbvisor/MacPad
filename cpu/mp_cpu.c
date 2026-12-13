@@ -9,7 +9,7 @@ _Static_assert(offsetof(mp_cpu, x) == 0 && offsetof(mp_cpu, sp) == 31 * 8,
 enum opcode {
     MOVE_WIDE, MOVE_REG, ARITH_IMM, ARITH_REG, NOP,
     BRANCH, COMPARE_BRANCH, RETURN, SERVICE, UNKNOWN,
-    TRANSFER, CALL, SUB_FLAGS, COND_BRANCH
+    TRANSFER, CALL, SUB_FLAGS, COND_BRANCH, PC_RELATIVE, BRANCH_REG, CALL_REG
 };
 enum { BLOCK_LIMIT = 64, ZERO = 31, TEMP = 9, RHS = 10 };
 
@@ -78,10 +78,15 @@ static void interpret(mp_cpu *c, uint32_t w, enum opcode op)
 }
 
 /* Sign extension in unsigned arithmetic avoids shifting a negative value. */
-static uint64_t displacement(uint32_t imm, unsigned bits)
+static uint64_t sign_extend(uint32_t imm, unsigned bits)
 {
     uint64_t sign = UINT64_C(1) << (bits - 1);
-    return (((uint64_t)imm ^ sign) - sign) * 4;
+    return ((uint64_t)imm ^ sign) - sign;
+}
+
+static uint64_t displacement(uint32_t imm, unsigned bits)
+{
+    return sign_extend(imm, bits) * 4;
 }
 
 static bool compare_branch_taken(const mp_cpu *cpu, uint32_t w)
@@ -163,6 +168,9 @@ static enum opcode decode_mapped(uint32_t w)
 {
     if ((w & 0x3f800000u) == 0x39000000u) return TRANSFER;
     if ((w & 0xfc000000u) == 0x94000000u) return CALL;
+    if ((w & 0x1f000000u) == 0x10000000u) return PC_RELATIVE;
+    if ((w & 0xfffffc1fu) == 0xd61f0000u) return BRANCH_REG;
+    if ((w & 0xfffffc1fu) == 0xd63f0000u) return CALL_REG;
     if ((w & 0xfffffc1fu) == 0xd65f0000u) return RETURN;
     if ((w & 0x7f800000u) == 0x71000000u) return SUB_FLAGS;
     if ((w & 0xff000010u) == 0x54000000u) return COND_BRANCH;
@@ -248,6 +256,15 @@ mp_cpu_stop mp_cpu_run_mapped(mp_cpu *cpu, size_t budget, mp_cpu_access fetch,
             interpret(cpu, w, op);
         } else {
             switch (op) {
+            case PC_RELATIVE: {
+                const unsigned d = w & 31;
+                const uint32_t imm = (((w >> 5) & 0x7ffffu) << 2) | ((w >> 29) & 3);
+                const uint64_t delta = sign_extend(imm, 21);
+                /* ADRP always uses 4 KiB pages, independent of guest VM granularity. */
+                if (d != ZERO) cpu->x[d] = (w >> 31)
+                    ? (pc & ~UINT64_C(4095)) + (delta << 12) : pc + delta;
+                break;
+            }
             case TRANSFER:
                 if (!transfer(cpu, w, read, write, context)) return MP_CPU_FAULT;
                 break;
@@ -258,9 +275,13 @@ mp_cpu_stop mp_cpu_run_mapped(mp_cpu *cpu, size_t budget, mp_cpu_access fetch,
                 cpu->pc = next;
                 return MP_CPU_SVC;
             case RETURN:
+            case BRANCH_REG:
+            case CALL_REG:
+                /* BLR X30 must read the old link before writing the new one. */
                 next = reg(cpu, (w >> 5) & 31);
-                if (!next) return MP_CPU_EXIT;
+                if (op == RETURN && !next) return MP_CPU_EXIT;
                 if (next & 3) return MP_CPU_FAULT;
+                if (op == CALL_REG) cpu->x[30] = pc + 4;
                 break;
             case CALL:
             case BRANCH:

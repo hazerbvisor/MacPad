@@ -9,9 +9,10 @@ swiftc -warnings-as-errors ipad/HostReport.swift ipad/Tests/CheckHostReport.swif
 "$temp/host"
 
 # Compile the same C translation units as the app. The CLI's main() is not linked.
-set -- -Idemo -Icpu -Iipc -Iloader -Ischeduler -Imailbox -Iguestdata -Iinstrumentation
+set -- -Idemo -Icpu -Iipc -Iloader -Ischeduler -Imailbox -Iguestdata -Iinstrumentation -Isurfaces
 for src in demo/mp_demo.c cpu/mp_cpu.c ipc/mp_ipc.c loader/mp_fixture.c loader/mp_macho.c \
-           scheduler/mp_scheduler.c mailbox/mp_mailbox.c guestdata/mp_guestdata.c instrumentation/mp_trace.c; do
+           scheduler/mp_scheduler.c mailbox/mp_mailbox.c guestdata/mp_guestdata.c instrumentation/mp_trace.c \
+           surfaces/mp_surface.c surfaces/mp_surface_probe.c; do
     "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -pedantic "$@" -c "$src" -o "$temp/${src##*/}.o"
 done
 swiftc -warnings-as-errors "$@" -import-objc-header ipad/MacPad-Bridging-Header.h \

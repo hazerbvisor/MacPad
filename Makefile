@@ -1,7 +1,7 @@
 CC ?= cc
 CFLAGS ?= -O2
 WARNINGS = -std=c11 -Wall -Wextra -Werror -pedantic
-COMPONENTS = cpu loader ipc scheduler mailbox guestdata instrumentation
+COMPONENTS = cpu loader ipc scheduler mailbox guestdata instrumentation startup surfaces image linking
 INCLUDES = $(addprefix -I,$(COMPONENTS) demo)
 SOURCES = smoke/main.c demo/mp_demo.c cpu/mp_cpu.c loader/mp_macho.c loader/mp_fixture.c ipc/mp_ipc.c scheduler/mp_scheduler.c mailbox/mp_mailbox.c guestdata/mp_guestdata.c instrumentation/mp_trace.c
 HEADERS = $(foreach dir,$(COMPONENTS) demo,$(wildcard $(dir)/*.h))
@@ -17,4 +17,16 @@ trace: build/macpad-smoke
 test: demo
 	@set -e; for dir in $(COMPONENTS); do sh "$$dir/test.sh"; done
 clean:
-	rm -f build/macpad-smoke
+	rm -f build/macpad-smoke build/test-linked
+
+LINKED_INCLUDES = -Icpu -Iimage -Ilinking -Istartup
+LINKED_SOURCES = tests/dynamic/main.c cpu/mp_cpu.c image/mp_image.c linking/mp_link.c startup/mp_startup.c
+LINKED_HEADERS = $(wildcard cpu/*.h image/*.h linking/*.h startup/*.h)
+.PHONY: test-linked
+build/test-linked: $(LINKED_SOURCES) $(LINKED_HEADERS) Makefile
+	mkdir -p build
+	$(CC) $(CFLAGS) $(WARNINGS) $(LINKED_INCLUDES) $(LINKED_SOURCES) -o $@
+test-linked: build/test-linked
+	sh fixtures/dynamic/build.sh build/dynamic
+	./build/test-linked build/dynamic/mp-probe build/dynamic/libMacPadProbe.dylib
+	sh image/test.sh build/dynamic/mp-probe build/dynamic/libMacPadProbe.dylib
