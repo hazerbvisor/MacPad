@@ -312,7 +312,9 @@ mp_cpu_stop mp_cpu_run_mapped_with_backend(mp_cpu *cpu, size_t budget,
                     break;
                 }
                 w = read_word(bytes);
-                op = decode_mapped(w);
+                /* Only core arithmetic can extend this block. Avoid testing
+                   every hot word against the mapped-only instruction set. */
+                op = decode(w);
             } while (arithmetic(op));
             run_block(cpu, block, count, backend, backend_context);
             budget -= count;
@@ -320,6 +322,7 @@ mp_cpu_stop mp_cpu_run_mapped_with_backend(mp_cpu *cpu, size_t budget,
                boundary word is dispatched below without a second fetch. */
             if (fault) return MP_CPU_FAULT;
             if (arithmetic(op)) continue;
+            if (op == UNKNOWN) op = decode_mapped(w);
         }
         const uint64_t pc = cpu->pc;
         uint64_t next = pc + 4;

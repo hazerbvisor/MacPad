@@ -36,3 +36,41 @@ llvm-objdump --macho --dylibs-used --bind --rebase --exports-trie \
 
 This tests one small classic dyld-info binding contract. It does not run
 Apple's dyld, use a shared cache or prove system application compatibility.
+
+## Offline ARM64 replay handoff
+
+Run these in the same checkout on the Linux producer. Use a **new** output
+directory. The trace comes from the interpreter; it is not native code.
+
+```sh
+set -eu
+make test-linked
+build/test-linked --capture build/blocks.hex build/dynamic/mp-probe build/dynamic/libMacPadProbe.dylib
+digest=$(python3 fixtures/dynamic/handoff.py pack build/dynamic build/blocks.hex build/jit-replay-payload)
+printf 'replay_digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+```
+
+Upload only the contents of `build/jit-replay-payload/`. Forward the step's
+`replay_digest` as a job output, **not** inside the artifact. On the arm64
+Mac, check out the same commit, download this run's artifact into a fresh
+directory and set `REPLAY_DIGEST` from that job output. Before generating
+or compiling any translated leaves:
+
+```sh
+set -eu
+dir=build/jit-replay-payload
+python3 fixtures/dynamic/handoff.py verify "$dir" "$REPLAY_DIGEST"
+make build/test-linked
+build/test-linked --capture build/recheck.hex "$dir/mp-probe" "$dir/libMacPadProbe.dylib"
+cmp "$dir/blocks.hex" build/recheck.hex
+```
+
+The receipt hashes three SHA-256 checksum lines in this order: `mp-probe`,
+`libMacPadProbe.dylib`, `blocks.hex` (lowercase hex, two spaces, basename,
+LF). It is independent of ZIP metadata and is **not** an archive digest or
+a signature. Each trace line is 1–64 instructions in lowercase byte order
+hex with LF, including repeated blocks, at most 1,024 lines. Verification
+checks the file set, formats and bytes; recapture checks sequence and provenance
+against the same guest inputs. Only the translated, statically linked test
+harness runs natively. Neither guest file is launched. This is not live JIT,
+an entitlement check, an iPad result or a speed measurement.

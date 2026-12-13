@@ -214,6 +214,9 @@ static int parse(mp_image *image) {
     }
     if (off != st.header_end || !st.text_size || !st.linkedit || !st.build ||
         !st.dyld_info || !valid_spans(image, st.linkedit)) return 0;
+    /* __TEXT has file offset zero and validated bounds, so this cannot wrap. */
+    image->text_addr = image->base + st.text_off;
+    image->text_size = st.text_size;
     if (image->filetype == MP_IMAGE_DYLIB)
         return image->install_name[0] && !st.main && !st.interpreter;
     if (!st.main || !st.interpreter || image->install_name[0] || (st.entry_off & 3) ||
@@ -249,10 +252,15 @@ void mp_image_close(mp_image *image) {
 }
 
 void mp_image_seal(mp_image *image) {
-    if (!image) return;
-    for (size_t i = 0; i < image->segment_count; ++i)
-        if (!strcmp(image->segments[i].name, "__DATA_CONST"))
-            image->segments[i].initprot &= ~(uint32_t)MP_IMAGE_W;
+    if (!image || !image->file || image->sealed) return;
+    for (size_t i = 0; i < image->segment_count; ++i) {
+        mp_image_segment *s = &image->segments[i];
+        if (!strcmp(s->name, "__DATA_CONST")) {
+            s->initprot &= ~(uint32_t)MP_IMAGE_W;
+            s->maxprot &= ~(uint32_t)MP_IMAGE_W;
+        }
+    }
+    image->sealed = 1;
 }
 
 static int transfer(mp_image *image, uint64_t address, uint8_t *bytes, size_t length,
@@ -260,7 +268,7 @@ static int transfer(mp_image *image, uint64_t address, uint8_t *bytes, size_t le
     if (!image || !bytes || !length) return 0;
     for (size_t i = 0; i < image->segment_count; ++i) {
         const mp_image_segment *s = &image->segments[i];
-        if (!s->bytes || !(s->initprot & permission) ||
+        if (!s->bytes || !(s->initprot & s->maxprot & permission) ||
             !contains(s->vmaddr, s->vmsize, address, length)) continue;
         uint8_t *guest = s->bytes + (size_t)(address - s->vmaddr);
         if (permission == MP_IMAGE_W) memcpy(guest, bytes, length);
@@ -278,6 +286,9 @@ int mp_image_write(void *image, uint64_t address, uint8_t *bytes, size_t length)
     return transfer(image, address, bytes, length, MP_IMAGE_W);
 }
 
-int mp_image_fetch(void *image, uint64_t address, uint8_t *bytes, size_t length) {
+int mp_image_fetch(void *context, uint64_t address, uint8_t *bytes, size_t length) {
+    mp_image *image = context;
+    if (!image || !image->sealed ||
+        !contains(image->text_addr, image->text_size, address, length)) return 0;
     return transfer(image, address, bytes, length, MP_IMAGE_X);
 }

@@ -1,8 +1,11 @@
 # Offline ARM64 differential checks
 
-Run `sh jitverify/test.sh` with a C11 compiler. The generator uses a fixed seed
-and creates 128 arithmetic blocks (1–64 instructions twice). It compares direct
-emission with the data cache on both initial lookup and repeat. It also tries
+Run `sh jitverify/test.sh` with a C11 compiler. The generator creates 128 seeded
+arithmetic blocks (1–64 instructions twice) and 32 single-instruction cases.
+The latter check the interpreter against independent expected answers for
+wraparound, overlapping operands, zero registers vs. SP, W-register narrowing,
+shifted immediates and wide-move lanes. All 160 cases compare direct emission
+with the data cache on both initial lookup and repeat. The generator also tries
 18 excluded instructions in each of three locations in a previously cached
 block. Each must fail, leaving the original valid translation intact.
 
@@ -17,7 +20,14 @@ CLANG=clang QEMU=qemu-aarch64 sh jitverify/test.sh --qemu
 The QEMU route needs Clang with an AArch64 target, LLD and user-mode QEMU.
 Both routes compare all register-bank bytes and two adjacent guard words
 against the interpreter. The caller owns PC advancement, so the emitted leaf
-must preserve PC. A mismatch returns its one-based case number (1–128).
+must preserve PC. A guest mismatch returns its one-based case number (1–160).
+
+The linked harness seeds host x19–x28 and d8–d15 (the preserved low halves
+of v8–v15) with distinct 64-bit values. It keeps x29 as a real frame pointer
+and records the expected frame address separately from the stack. After each
+leaf it checks SP and x29 against that address, then verifies all sentinels.
+On a normal return, codes 201–211 indicate x19–x29, 212 indicates SP and
+213–220 indicate d8–d15. It never sets the platform-reserved x18.
 
 This is a little-endian, offline code-generator test. No live code installation,
 JIT permission, guest dynamic linking or iPad execution is exercised.

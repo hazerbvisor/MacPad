@@ -18,7 +18,7 @@ typedef struct { uint32_t offset, size; } mp_image_span;
 typedef struct {
     char name[17];
     uint64_t vmaddr, vmsize, fileoff, filesize;
-    uint32_t initprot, maxprot;
+    uint32_t initprot, maxprot; /* Current guest access and its ceiling. */
     uint8_t *bytes;
 } mp_image_segment;
 
@@ -36,18 +36,26 @@ typedef struct {
     mp_image_span rebase, bind, weak_bind, lazy_bind, exports;
     uint64_t init_addr; /* First 64-bit initializer pointer slot, not its value. */
     size_t init_count;
+    uint64_t text_addr, text_size; /* File-backed __TEXT,__text guest span. */
+    int sealed;
 } mp_image;
 
 /* Takes a fresh output object and borrows the immutable file until close.
  * Returns 1 on success, 0 on failure (output cleared). Never executes bytes.
- * Do not copy an open image or reuse its output without closing it first. */
+ * Do not copy an open image or reuse its output without closing it first.
+ * One owner serializes access. Invalidate the address-space translation
+ * cache on teardown/replacement, even if the next image has the same base. */
 int mp_image_open(mp_image *out, const uint8_t *file, size_t size, uint64_t slide);
 void mp_image_close(mp_image *image);
-/* After fixups, make __DATA_CONST guest-read-only. */
+/* After fixups, permanently drop guest write access to __DATA_CONST and
+ * allow instruction fetch until close. Idempotent. No host permissions change.
+ * Once sealed, use checked transfers only; no raw segment or metadata edits. */
 void mp_image_seal(mp_image *image);
 
 /* Single-segment nonempty access; buffers must be separate from image storage.
- * Return 1 only on success. Failed operations never change the destination. */
+ * Return 1 only on success. Failed operations never change the destination.
+ * Only fetch requires sealing, and only the validated __text bytes may be
+ * fetched. Ordinary guest data stores cannot alter this instruction source. */
 int mp_image_fetch(void *image, uint64_t address, uint8_t *bytes, size_t length);
 int mp_image_read(void *image, uint64_t address, uint8_t *bytes, size_t length);
 int mp_image_write(void *image, uint64_t address, uint8_t *bytes, size_t length);

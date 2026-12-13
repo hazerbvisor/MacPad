@@ -3,6 +3,9 @@
 #include "mp_image.h"
 #include "mp_link.h"
 #include "mp_startup.h"
+#ifdef MP_LINKED_REPLAY
+#include "mp_replay.h"
+#endif
 
 #include <stdint.h>
 #include <stdio.h>
@@ -15,10 +18,18 @@
 #define FILE_LIMIT (4u * 1024u * 1024u)
 #define INSTALL_NAME "@executable_path/libMacPadProbe.dylib"
 #define INSN_BUDGET 1024u
+#define TRACE_LIMIT 1024u
 
 typedef struct {
     mp_image app, dylib;
     uint8_t stack[STACK_SIZE];
+    FILE *trace;
+    size_t traced;
+    int trace_failed;
+#ifdef MP_LINKED_REPLAY
+    mp_replay_stats replay;
+    int compare_failed;
+#endif
 } run_context;
 
 static int load_file(const char *path, uint8_t **out, size_t *n) {
@@ -102,9 +113,59 @@ static uint64_t load_le64(const uint8_t v[8]) {
     return n;
 }
 
+static int capture_block(void *opaque, mp_cpu *unused, const uint8_t *text, size_t length) {
+    run_context *ctx = opaque;
+    (void)unused;
+    if (ctx->trace_failed || ctx->traced == TRACE_LIMIT || length < 4 ||
+        length > 256 || length % 4) {
+        ctx->trace_failed = 1;
+        return 0;
+    }
+    static const char hex[] = "0123456789abcdef";
+    char line[513];
+    for (size_t i = 0; i < length; ++i) {
+        line[2 * i] = hex[text[i] >> 4];
+        line[2 * i + 1] = hex[text[i] & 15];
+    }
+    line[2 * length] = '\n';
+    if (fwrite(line, 1, 2 * length + 1, ctx->trace) != 2 * length + 1)
+        ctx->trace_failed = 1;
+    else
+        ++ctx->traced;
+    return 0; /* Capture uses the reference interpreter for every block. */
+}
+
+#ifdef MP_LINKED_REPLAY
+static int compare_replay(void *opaque, mp_cpu *cpu, const uint8_t *text, size_t length) {
+    run_context *ctx = opaque;
+    mp_cpu interpreted = *cpu, compiled = *cpu;
+    if (mp_replay_backend(&ctx->replay, &compiled, text, length) != 1) return 0;
+    if (mp_cpu_run(&interpreted, text, length, cpu->pc, length / 4) != MP_CPU_LIMIT ||
+        memcmp(compiled.x, interpreted.x, sizeof compiled.x) != 0 ||
+        compiled.sp != interpreted.sp || compiled.pc != cpu->pc ||
+        compiled.nzcv != interpreted.nzcv || compiled.tpidr_el0 != interpreted.tpidr_el0) {
+        fprintf(stderr, "translated block differs at guest 0x%llx (%zu bytes)\n",
+                (unsigned long long)cpu->pc, length);
+        ctx->compare_failed = 1;
+        return 0;
+    }
+    memcpy(cpu->x, compiled.x, sizeof cpu->x);
+    cpu->sp = compiled.sp;
+    return 1;
+}
+#endif
+
 static int execute(run_context *ctx, mp_cpu *state, const char *stage) {
-    const mp_cpu_stop stop = mp_cpu_run_mapped(state, INSN_BUDGET,
-                                              fetch_guest, read_guest, write_guest, ctx);
+    mp_cpu_backend backend = ctx->trace ? capture_block : NULL;
+#ifdef MP_LINKED_REPLAY
+    if (!backend) backend = compare_replay;
+#endif
+    const mp_cpu_stop stop = mp_cpu_run_mapped_with_backend(
+        state, INSN_BUDGET, fetch_guest, read_guest, write_guest, ctx, backend, ctx);
+    if (ctx->trace_failed) return 0;
+#ifdef MP_LINKED_REPLAY
+    if (ctx->compare_failed) return 0;
+#endif
     if (stop == MP_CPU_EXIT) return 1;
     fprintf(stderr, "%s stopped (%d) at 0x%llx\n", stage, (int)stop,
             (unsigned long long)state->pc);
@@ -184,17 +245,22 @@ static int test_pair(run_context *ctx) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 3) {
-        fputs("usage: test-linked PATH_TO_MP_PROBE PATH_TO_LIBMACPADPROBE\n", stderr);
+    const int capture = argc == 5 && strcmp(argv[1], "--capture") == 0;
+    if (argc != 3 && !capture) {
+        fputs("usage: test-linked [--capture BLOCKS_HEX] MP_PROBE LIBMACPADPROBE\n", stderr);
         return 2;
     }
     run_context *ctx = calloc(1, sizeof *ctx);
     uint8_t *a = NULL, *b = NULL;
     size_t an = 0, bn = 0;
     int result = 1;
-    if (!ctx || !load_file(argv[1], &a, &an)) {
+    if (ctx && capture) ctx->trace = fopen(argv[2], "wb");
+    const int app_arg = capture ? 3 : 1;
+    if (ctx && capture && !ctx->trace) {
+        fputs("unable to write arithmetic block capture\n", stderr);
+    } else if (!ctx || !load_file(argv[app_arg], &a, &an)) {
         fputs("unable to read the locally linked probe executable (4 MiB file cap)\n", stderr);
-    } else if (!load_file(argv[2], &b, &bn)) {
+    } else if (!load_file(argv[app_arg + 1], &b, &bn)) {
         fprintf(stderr, "unable to read fixture dependency %s (4 MiB file cap)\n", INSTALL_NAME);
     } else if (!mp_image_open(&ctx->app, a, an, 0) ||
                !mp_image_open(&ctx->dylib, b, bn, DYLIB_SLIDE)) {
@@ -203,8 +269,26 @@ int main(int argc, char **argv) {
         puts("PASS: linked ARM64 probe read argv, resolved an import, and returned 42 only with one initializer run");
         puts("PASS: missing dylib reported by install name");
         result = 0;
+        if (capture && !ctx->traced) result = 1;
+#ifdef MP_LINKED_REPLAY
+        if (!capture) {
+            if (!ctx->replay.accepted || ctx->replay.declined || ctx->compare_failed) {
+                fprintf(stderr, "translated replay incomplete: accepted=%zu declined=%zu\n",
+                        ctx->replay.accepted, ctx->replay.declined);
+                result = 1;
+            } else {
+                printf("PASS: %zu translated blocks agreed with the interpreter in the linked guest (offline, not live JIT)\n",
+                       ctx->replay.accepted);
+            }
+        }
+#endif
     }
-    if (ctx) { mp_image_close(&ctx->dylib); mp_image_close(&ctx->app); }
+    if (ctx) {
+        if (ctx->trace && fclose(ctx->trace) != 0) result = 1;
+        if (capture && !result) printf("Captured %zu arithmetic blocks\n", ctx->traced);
+        mp_image_close(&ctx->dylib);
+        mp_image_close(&ctx->app);
+    }
     free(ctx);
     free(a);
     free(b);

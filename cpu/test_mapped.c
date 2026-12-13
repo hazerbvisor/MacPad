@@ -565,6 +565,76 @@ static void check_mapped_backend(void)
     }
 }
 
+static int alternating_block(void *ctx, mp_cpu *state, const uint8_t *text, size_t size)
+{
+    static const int outcomes[] = {1, 0, -1};
+    block_stats *s = ctx;
+    s->accept = outcomes[s->calls % WORDS(outcomes)];
+    return test_block(ctx, state, text, size);
+}
+
+static void check_lookahead(void)
+{
+    /* Each mapped-only boundary must have the same effect after an accelerated
+       prefix as it does when fetched normally, including constrained overlaps. */
+    const uint32_t boundaries[] = {
+        0xd53bd045, 0xd51bd040, 0xf9000081, 0xf9400081, /* TPIDR, STR, LDR */
+        0xa9bf07e0, 0xa8c10fe2, 0xa9400080, /* STP, LDP, duplicate destination */
+        0x94000003, 0x10000070, 0xb0000010, /* BL, ADR, ADRP */
+        0xd61f0080, 0xd63f0080, 0xd65f0080, /* BR, BLR, RET X4 */
+        0x7100041f, 0x54000040, 0xd4001001, RET, 0x52c00000 /* invalid MOVZ */
+    };
+    mp_cpu start = {.pc = TEXT, .sp = DATA + 32, .tpidr_el0 = DATA + 16};
+    start.x[0] = 1;
+    start.x[1] = 33;
+    start.x[4] = DATA;
+    for (size_t i = 0; i < WORDS(boundaries); ++i) {
+        const uint32_t code[] = {0x91000400, boundaries[i]};
+        memory m = fixture(code, WORDS(code));
+        for (int mode = -1; mode <= 1; ++mode) {
+            block_stats s = compare_backend(m, start, 2, mode);
+            assert(s.calls == 1 && s.words == 1);
+        }
+    }
+
+    /* Same guest PCs, different code and stacks. Interleave accepting,
+       declining and erroring blocks, then replace code between calls. */
+    uint32_t code[] = {
+        0x91000400, 0x91000421, /* add x0,x0,#1; add x1,x1,#1 */
+        0xa9bf07e0,             /* stp x0,x1,[sp,#-16]! */
+        0xd2800540,             /* mov x0,#42 */
+        0xa8c10fe2,             /* ldp x2,x3,[sp],#16 */
+        0x8b030040,             /* add x0,x2,x3 */
+        0xd4001001,             /* svc #0x80 */
+        0x17fffff9              /* b -28 */
+    };
+    uint32_t peer[WORDS(code)];
+    memcpy(peer, code, sizeof peer);
+    peer[0] = 0x91001400; /* add x0,x0,#5 */
+    memory m[] = {fixture(code, WORDS(code)), fixture(peer, WORDS(peer))};
+    mp_cpu states[] = {{.pc = TEXT, .sp = DATA + 64}, {.pc = TEXT, .sp = DATA + 64}};
+    block_stats stats = {0};
+    for (unsigned i = 0; i < 4; ++i) {
+        const unsigned task = i % 2;
+        if (i == 2) code[0] = 0x91001c00; /* add x0,x0,#7 */
+        if (i == 3) m[task].writable = 56; /* Second half of STP fails. */
+        mp_cpu ref = states[task], *c = &states[task];
+        memory original = m[task];
+        const mp_cpu_stop expected = run(&ref, &original, 8);
+        const mp_cpu_stop actual = mp_cpu_run_mapped_with_backend(
+            c, 8, fetch, load, store, &m[task], alternating_block, &stats);
+        assert(expected == actual && actual == (i == 3 ? MP_CPU_FAULT : MP_CPU_SVC));
+        assert(ref.pc == c->pc && ref.sp == c->sp && !memcmp(ref.x, c->x, sizeof ref.x));
+        assert(ref.nzcv == c->nzcv && ref.tpidr_el0 == c->tpidr_el0);
+        assert(original.fetches == m[task].fetches && original.reads == m[task].reads);
+        assert(original.writes == m[task].writes && !memcmp(original.data, m[task].data, sizeof original.data));
+    }
+    assert(stats.calls == 10 && stats.words == 14);
+    assert(states[0].x[0] == 11 && m[0].data[48] == 9 && m[0].data[56] == 2);
+    assert(states[1].pc == TEXT + 8 && states[1].sp == DATA + 64);
+    assert(m[1].data[48] == 5 && m[1].data[56] == 1);
+}
+
 int main(void)
 {
     check_nested();
@@ -579,6 +649,7 @@ int main(void)
     check_faults();
     check_legacy();
     check_mapped_backend();
+    check_lookahead();
     puts("CPU mapped: calls, stacks, widths, flags, addressing, thread pointers, W/X pairs, faults, legacy, backend parity passed");
     return 0;
 }

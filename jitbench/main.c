@@ -7,41 +7,96 @@
 #include <string.h>
 #include <time.h>
 
-/* Fixed self-authored loop. CBNZ and RET are always interpreted. */
-enum {
-    PAIRS = 15, ITERATIONS = 4096, SAMPLES = 7,
-    ARITHMETIC = PAIRS * 2 + 1, BLOCK = ARITHMETIC + 1,
-    INSTRUCTIONS = BLOCK * ITERATIONS + 1, BASE = 0x10000
+enum { BASE = 0x10000, STEPS = 131072, SAMPLES = 9 };
+enum path { INTERPRET, OBSERVE, NATIVE, PATHS };
+enum layout { LOOP, REPEAT, DISTINCT };
+typedef struct {
+    const char *name;
+    unsigned stride; /* Arithmetic words plus one interpreted CBNZ. */
+    enum layout layout;
+} workload;
+
+static const workload cases[] = {
+    {"loop3", 4, LOOP}, {"loop31", 32, LOOP}, {"loop63", 64, LOOP},
+    {"repeat31", 32, REPEAT}, {"distinct31", 32, DISTINCT}
 };
 
 typedef struct {
-    uint8_t code[(BLOCK + 1) * 4];
-    size_t fetched;
+    uint8_t code[4 * (STEPS + 1)];
+    size_t size, fetched;
+    mp_cpu initial, expected;
 } program;
 
 typedef struct {
     mp_native *native;
-    size_t accepted;
+    size_t block_bytes, calls, accepted;
+    int invalid;
 } counter;
 
-static void emit(program *p, size_t i, uint32_t word) {
+typedef struct {
+    double ns[PATHS][SAMPLES], observer_delta[SAMPLES];
+    uint64_t checksum;
+    int native_covered;
+} result;
+
+static void emit(program *p, uint32_t word) {
     for (unsigned b = 0; b < 4; ++b)
-        p->code[4 * i + b] = (uint8_t)(word >> (b * 8));
+        p->code[p->size++] = (uint8_t)(word >> (b * 8));
+}
+
+/* A fixed total budget. Branches in the linear streams target the next
+   instruction; only the distinct stream changes block bytes on every call. */
+static void prepare(program *p, const workload *w, unsigned trial) {
+    unsigned blocks = STEPS / w->stride;
+    unsigned pairs = (w->stride - 2) / 2;
+    p->size = 0;
+    p->initial = (mp_cpu){
+        .x = {UINT64_MAX - 71u * trial, blocks, 97u * trial},
+        .pc = BASE, .sp = 0x8000, .nzcv = 0xa0000000u, .tpidr_el0 = 0x9988
+    };
+    p->expected = p->initial;
+    for (unsigned i = 0; i < blocks; ++i) {
+        int encode = w->layout != LOOP || !i;
+        for (unsigned j = 0; j < pairs; ++j) {
+            unsigned add = 3;
+            if (w->layout == DISTINCT && j == 0) add = i; /* 0..4095 */
+            if (w->layout == DISTINCT && j == 1) add = 128 + trial;
+            if (encode) {
+                emit(p, 0x91000000u | (add << 10)); /* ADD X0,X0,#add */
+                emit(p, 0x8b000042u);               /* ADD X2,X2,X0 */
+            }
+            /* Untimed oracle, including unsigned wraparound. */
+            p->expected.x[0] += add;
+            p->expected.x[2] += p->expected.x[0];
+        }
+        if (encode) {
+            emit(p, 0xd1000421u); /* SUB X1,X1,#1 */
+            unsigned delta = w->layout == LOOP ? 1u - w->stride : 1u;
+            emit(p, 0xb5000001u | ((delta & 0x7ffffu) << 5)); /* CBNZ X1 */
+        }
+    }
+    p->expected.x[1] = 0;
+    p->expected.pc = BASE + p->size;
+    emit(p, 0xd65f03c0u); /* RET */
 }
 
 static int fetch(void *context, uint64_t address, uint8_t *bytes, size_t size) {
     program *p = context;
-    if (address < BASE || address - BASE > sizeof p->code - 4 || size != 4)
+    if (address < BASE || address - BASE > p->size - 4 || size != 4)
         return 0;
     memcpy(bytes, p->code + (size_t)(address - BASE), 4);
     ++p->fetched;
     return 1;
 }
 
+/* The portable observer always declines, so only the interpreter retires
+   those blocks. It never generates, caches or executes native code. */
 static int counted(void *context, mp_cpu *cpu, const uint8_t *text, size_t size) {
     counter *c = context;
-    if (mp_native_backend(c->native, cpu, text, size) != 1) return 0;
-    c->accepted += size / 4;
+    ++c->calls;
+    if (size != c->block_bytes) { c->invalid = 1; return 0; }
+    if (!c->native || mp_native_backend(c->native, cpu, text, size) != 1) return 0;
+    ++c->accepted;
     return 1;
 }
 
@@ -52,82 +107,101 @@ static int now(uint64_t *ns) {
     return 1;
 }
 
-/* 1 = verified, 0 = incomplete acceleration, -1 = invalid result or timing. */
-static int sample(program *p, mp_native *native, uint64_t *elapsed) {
-    mp_cpu cpu = {.pc = BASE, .sp = 0x8000};
-    cpu.x[1] = ITERATIONS;
-    counter c = {.native = native};
+/* 1 = verified, 0 = incomplete native coverage, -1 = incorrect or untimed. */
+static int sample(program *p, const workload *w, enum path path,
+                  mp_native *native, double *ns, uint64_t *checksum) {
+    mp_cpu cpu = p->initial;
+    counter c = {.native = path == NATIVE ? native : NULL,
+                 .block_bytes = 4 * (w->stride - 1)};
     p->fetched = 0;
-    const uint64_t before = mp_native_run_count(native);
-    uint64_t start, end;
+    uint64_t before = native ? mp_native_run_count(native) : 0, start, end;
     if (!now(&start)) return -1;
     mp_cpu_stop stop = mp_cpu_run_mapped_with_backend(
-        &cpu, INSTRUCTIONS, fetch, NULL, NULL, p, native ? counted : NULL, &c);
-    if (!now(&end) || end <= start || stop != MP_CPU_EXIT ||
-        p->fetched != INSTRUCTIONS || cpu.pc != BASE + 4 * BLOCK ||
-        cpu.sp != 0x8000 || cpu.nzcv != 0 || cpu.tpidr_el0 != 0)
+        &cpu, STEPS + 1, fetch, NULL, NULL, p, path == INTERPRET ? NULL : counted, &c);
+    if (!now(&end) || end <= start) return -1;
+    uint64_t after = native ? mp_native_run_count(native) : 0;
+    const mp_cpu *e = &p->expected;
+    if (stop != MP_CPU_EXIT || p->fetched != STEPS + 1 ||
+        memcmp(cpu.x, e->x, sizeof cpu.x) || cpu.pc != e->pc || cpu.sp != e->sp ||
+        cpu.nzcv != e->nzcv || cpu.tpidr_el0 != e->tpidr_el0 ||
+        c.invalid || c.calls != (path == INTERPRET ? 0 : STEPS / w->stride) ||
+        after < before || after - before != c.accepted)
         return -1;
-    const uint64_t k = PAIRS * ITERATIONS;
-    if (cpu.x[0] != 3 * k || cpu.x[1] || cpu.x[2] != 3 * k * (k + 1) / 2)
-        return -1;
-    for (size_t i = 3; i < 31; ++i)
-        if (cpu.x[i]) return -1;
-    *elapsed = end - start;
-    if (!native) return 1;
-    const uint64_t after = mp_native_run_count(native);
-    return after >= before && after - before == ITERATIONS &&
-           c.accepted == ARITHMETIC * ITERATIONS;
+    if (path == NATIVE && c.accepted != c.calls) return 0;
+    if (path == INTERPRET)
+        *checksum = (*checksum ^ cpu.x[0]) * UINT64_C(1099511628211) + cpu.x[2];
+    *ns = (double)(end - start);
+    return 1;
 }
 
-static uint64_t median(uint64_t times[SAMPLES]) {
+static double median(double v[SAMPLES]) {
     for (size_t i = 1; i < SAMPLES; ++i) {
-        uint64_t v = times[i];
+        double value = v[i];
         size_t j = i;
-        while (j && times[j - 1] > v) {
-            times[j] = times[j - 1];
+        while (j && v[j - 1] > value) {
+            v[j] = v[j - 1];
             --j;
         }
-        times[j] = v;
+        v[j] = value;
     }
-    return times[SAMPLES / 2];
+    return v[SAMPLES / 2];
 }
 
-static int run(program *p, mp_native *native) {
-    uint64_t samples[2][SAMPLES] = {{0}};
-    int active = native != NULL;
-    for (int i = 0; i <= SAMPLES; ++i) {
-        for (int j = 0; j < 2; ++j) {
-            int which = (i + j) % 2; /* Alternate execution order; i=0 warms up. */
-            if (which && !active) continue;
-            uint64_t ns;
-            int ok = sample(p, which ? native : NULL, &ns);
-            if (ok < 0) return 1;
-            if (!ok) active = 0;
-            else if (i) samples[which][i - 1] = ns;
+static int run(program *p, const workload *w, mp_native *native, result *r) {
+    r->native_covered = native != NULL;
+    for (unsigned trial = 0; trial <= SAMPLES; ++trial) {
+        prepare(p, w, trial);
+        unsigned paths = r->native_covered ? PATHS : NATIVE;
+        for (unsigned j = 0; j < paths; ++j) {
+            enum path path = (enum path)((trial + j) % paths);
+            double elapsed;
+            int ok = sample(p, w, path, native, &elapsed, &r->checksum);
+            if (ok < 0) {
+                fprintf(stderr, "jitbench: %s trial=%u path=%d failed parity, coverage or clock\n",
+                        w->name, trial, path);
+                return 0;
+            }
+            if (!ok) r->native_covered = 0;
+            else if (trial) r->ns[path][trial - 1] = elapsed;
+        }
+        if (trial) {
+            unsigned i = trial - 1;
+            r->observer_delta[i] = (r->ns[OBSERVE][i] / r->ns[INTERPRET][i] - 1) * 100;
         }
     }
-    printf("jitbench: instructions=%d samples=%d interpreter_median_ns=%" PRIu64,
-           INSTRUCTIONS, SAMPLES, median(samples[0]));
-    if (active)
-        printf(" jit=on native_instructions=%d native_median_ns=%" PRIu64 "\n",
-               ARITHMETIC * ITERATIONS, median(samples[1]));
-    else
-        printf(" jit=off (%s)\n", native ? "incomplete native coverage" : "unavailable");
-    return 0;
+    return 1;
 }
 
-int main(void) {
-    program p = {0};
-    for (size_t i = 0; i < PAIRS; ++i) {
-        emit(&p, 2 * i, 0x91000c00u);     /* ADD X0, X0, #3 */
-        emit(&p, 2 * i + 1, 0x8b000042u); /* ADD X2, X2, X0 */
+static void report(const workload *w, result *r, const char *off) {
+    unsigned blocks = STEPS / w->stride;
+    printf("jitbench: case=%s instructions=%u samples=%u checksum=%016" PRIx64
+           " interpreter_median_ns=%.0f observer_blocks=%u observer_median_ns=%.0f"
+           " observer_paired_delta_pct=%+.2f",
+           w->name, STEPS + 1u, (unsigned)SAMPLES, r->checksum,
+           median(r->ns[INTERPRET]), blocks, median(r->ns[OBSERVE]), median(r->observer_delta));
+    if (r->native_covered)
+        printf(" jit=on native_blocks=%u native_instructions=%u native_median_ns=%.0f\n",
+               blocks, STEPS - blocks, median(r->ns[NATIVE]));
+    else
+        printf(" jit=off (%s)\n", off);
+}
+
+int main(int argc, char **argv) {
+    if (argc > 2 || (argc == 2 && strcmp(argv[1], "--portable"))) return 2;
+    static program p;
+    enum { COUNT = sizeof cases / sizeof cases[0] };
+    result results[COUNT] = {0};
+    mp_native *native = argc == 1 ? mp_native_create() : NULL;
+    const char *off = native ? "incomplete native coverage" :
+                      argc == 2 ? "portable only" : mp_native_unavailable_reason();
+    for (size_t i = 0; i < COUNT; ++i) {
+        if (!run(&p, &cases[i], native, &results[i])) {
+            if (native) mp_native_destroy(native);
+            return 1;
+        }
     }
-    emit(&p, ARITHMETIC - 1, 0xd1000421u); /* SUB X1, X1, #1 */
-    emit(&p, ARITHMETIC, 0xb5000001u | (((0u - ARITHMETIC) & 0x7ffffu) << 5));
-    emit(&p, BLOCK, 0xd65f03c0u); /* RET */
-    mp_native *native = mp_native_create();
-    int result = run(&p, native);
     if (native) mp_native_destroy(native);
-    if (result) fputs("jitbench: invalid execution or clock result\n", stderr);
-    return result;
+    /* Never publish partial timing results after a failed comparison. */
+    for (size_t i = 0; i < COUNT; ++i) report(&cases[i], &results[i], off);
+    return 0;
 }

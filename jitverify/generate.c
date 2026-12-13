@@ -105,7 +105,47 @@ static void address(unsigned reg, const char *name, unsigned id) {
     puts("#endif");
 }
 
-static void generate_case(mp_jitcache_t *cache, unsigned id, size_t count) {
+/* Independent single-instruction answers, not derived from decode/interpret.
+   For Rd=31, check SP even if the result should be discarded (ZR). */
+#define INITIAL_SP UINT64_C(0x12345678fffff000)
+struct edge { uint32_t op; uint64_t answer; };
+static const struct edge edges[] = {
+    {0x8b010000, 0},                           /* add x0,x0,x1 */
+    {0xcb010041, UINT64_MAX},                  /* sub x1,x2,x1 */
+    {0x0b010000, 0},                           /* add w0,w0,w1 */
+    {0x4b010042, UINT32_MAX},                  /* sub w2,w2,w1 */
+    {0x8b010063, UINT64_C(0x8000000000000000)}, /* add x3,x3,x1 */
+    {0x4b0100a5, 0x7fffffff},                  /* sub w5,w5,w1 */
+    {0xcb0103e6, UINT64_MAX},                  /* sub x6,xzr,x1 */
+    {0x0b0403e7, 0x89abcdef},                  /* add w7,wzr,w4 */
+    {0xcb1f0088, UINT64_C(0x0123456789abcdef)}, /* sub x8,x4,xzr */
+    {0x8b1f03e9, 0},                           /* add x9,xzr,xzr */
+    {0x2a1f03fe, 0},                           /* mov w30,wzr */
+    {0xaa0403ff, INITIAL_SP},                  /* mov xzr,x4 */
+    {0x8b01007f, INITIAL_SP},                  /* add xzr,x3,x1 */
+    {0x4b01009f, INITIAL_SP},                  /* sub wzr,w4,w1 */
+    {0xf2f5555f, INITIAL_SP},                  /* movk xzr,#0xaaaa,lsl #48 */
+    {0x52a4445f, INITIAL_SP},                  /* movz wzr,#0x2222,lsl #16 */
+    {0x917fffec, UINT64_C(0x1234567900ffe000)}, /* add x12,sp,#4095,lsl #12 */
+    {0x517fffed, 0xff000000},                  /* sub w13,wsp,#4095,lsl #12 */
+    {0x913fffff, UINT64_C(0x12345678ffffffff)}, /* add sp,sp,#4095 */
+    {0x114007ff, 0},                           /* add wsp,wsp,#1,lsl #12 */
+    {0xd100045f, UINT64_MAX},                  /* sub sp,x2,#1 */
+    {0x5100045f, UINT32_MAX},                  /* sub wsp,w2,#1 */
+    {0xf29fdb84, UINT64_C(0x0123456789abfedc)}, /* movk x4,#0xfedc */
+    {0xf2a00004, UINT64_C(0x012345670000cdef)}, /* movk x4,#0,lsl #16 */
+    {0xf2d579a4, UINT64_C(0x0123abcd89abcdef)}, /* movk x4,#0xabcd,lsl #32 */
+    {0xf2f00004, UINT64_C(0x8000456789abcdef)}, /* movk x4,#0x8000,lsl #48 */
+    {0x729fe004, 0x89abff00},                  /* movk w4,#0xff00 */
+    {0x72a8ace4, 0x4567cdef},                  /* movk w4,#0x4567,lsl #16 */
+    {0x92fffffe, UINT64_C(0x0000ffffffffffff)}, /* movn x30,#0xffff,lsl #48 */
+    {0xd2fffffd, UINT64_C(0xffff000000000000)}, /* movz x29,#0xffff,lsl #48 */
+    {0x12b579b3, 0x5432ffff},                  /* movn w19,#0xabcd,lsl #16 */
+    {0x52bfdb94, 0xfedc0000},                  /* movz w20,#0xfedc,lsl #16 */
+};
+
+static void generate_case(mp_jitcache_t *cache, unsigned id, size_t count,
+                          const struct edge *edge) {
     uint8_t code[MP_JITCACHE_MAX_INPUT], output[MP_JITCACHE_MAX_OUTPUT];
     struct bank input, expected;
     memset(&input, 0xa5, sizeof input);
@@ -115,8 +155,20 @@ static void generate_case(mp_jitcache_t *cache, unsigned id, size_t count) {
     input.cpu.sp = wide();
     input.cpu.nzcv = next() & 0xf0000000u;
     input.cpu.pc = UINT64_C(0x100000200);
+    if (edge) {
+        CHECK(count == 1);
+        input.cpu.x[0] = UINT64_MAX;
+        input.cpu.x[1] = 1;
+        input.cpu.x[2] = 0;
+        input.cpu.x[3] = INT64_MAX;
+        input.cpu.x[4] = UINT64_C(0x0123456789abcdef);
+        input.cpu.x[5] = UINT64_C(0x8000000080000000);
+        input.cpu.sp = INITIAL_SP;
+        word(code, edge->op);
+    } else {
+        for (size_t i = 0; i < count; ++i) word(code + 4 * i, arithmetic());
+    }
     memcpy(&expected, &input, sizeof input);
-    for (size_t i = 0; i < count; ++i) word(code + 4 * i, arithmetic());
     const size_t n = mp_cpu_emit_arm64(code, count * 4, output, sizeof output);
     CHECK(n && n % 4 == 0);
     const uint8_t *cached;
@@ -127,9 +179,21 @@ static void generate_case(mp_jitcache_t *cache, unsigned id, size_t count) {
     CHECK(mp_cpu_run(&expected.cpu, code, count * 4, input.cpu.pc, count) == MP_CPU_LIMIT);
     CHECK(expected.cpu.pc == input.cpu.pc + count * 4);
     expected.cpu.pc = input.cpu.pc; /* Dispatch advances PC, not the leaf. */
+    if (edge) {
+        struct bank oracle;
+        memcpy(&oracle, &input, sizeof oracle);
+        const unsigned rd = edge->op & 31;
+        if (rd == 31) oracle.cpu.sp = edge->answer;
+        else oracle.cpu.x[rd] = edge->answer;
+        if (memcmp(&oracle, &expected, sizeof oracle)) {
+            fprintf(stderr, "interpreter disagrees with case %u (0x%08" PRIx32 ")\n",
+                    id, edge->op);
+            exit(1);
+        }
+    }
 
     address(0, "bank", id);
-    printf(" add x0,x0,#8\n bl Lblock%u\n", id);
+    printf(" add x0,x0,#8\n bl Lblock%u\n bl LcheckABI\n", id);
     address(0, "bank", id);
     address(1, "expect", id);
     printf(" mov w5,#%u\n mov x2,#%zu\nLcmp%u:\n", id, sizeof input / 8, id);
@@ -143,17 +207,59 @@ static void generate_case(mp_jitcache_t *cache, unsigned id, size_t count) {
     printf(".text\nLnext%u:\n", id);
 }
 
+/* 160-byte frame: frame record, x19..x28, low halves of v8..v15. */
+static void saved_pairs(const char *op) {
+    for (unsigned r = 19; r < 29; r += 2)
+        printf(" %s x%u,x%u,[sp,#%u]\n", op, r, r + 1, 16 + 8 * (r - 19));
+    for (unsigned r = 8; r < 16; r += 2)
+        printf(" %s d%u,d%u,[sp,#%u]\n", op, r, r + 1, 96 + 8 * (r - 8));
+}
+
+static void start_harness(void) {
+    puts(".data\n.balign 8\nLframe0: .quad 0\nLsentinels0:");
+    for (unsigned i = 1; i <= 18; ++i)
+        printf(" .quad 0x%016" PRIx64 "\n", UINT64_C(0x85ebca6b9e3779b9) * i);
+    puts(".text\n.balign 4\n#ifdef __APPLE__\n.globl _main\n_main:\n"
+         "#else\n.global _start\n_start:\n#endif\n"
+         " stp x29,x30,[sp,#-160]!\n mov x29,sp");
+    saved_pairs("stp");
+    address(11, "frame", 0);
+    puts(" str x29,[x11]");
+    address(11, "sentinels", 0);
+    for (unsigned i = 0; i < 10; ++i) printf(" ldr x%u,[x11],#8\n", 19 + i);
+    for (unsigned i = 0; i < 8; ++i) printf(" ldr d%u,[x11],#8\n", 8 + i);
+}
+
+static void finish_harness(void) {
+    puts(" mov w0,#0\n b Ldone\nLfail:\n mov w0,w5\n b Ldone\nLcheckABI:");
+    /* Check both SP and FP against independent storage. Do not dereference
+       either until SP is restored, even on a failing leaf. MOV keeps NZCV. */
+    address(11, "frame", 0);
+    puts(" ldr x11,[x11]\n mov w0,#212\n cmp sp,x11\n mov sp,x11\n b.ne Ldone\n"
+         " mov w0,#211\n cmp x29,x11\n b.ne Ldone");
+    address(11, "sentinels", 0);
+    for (unsigned i = 0; i < 10; ++i)
+        printf(" mov w0,#%u\n ldr x9,[x11],#8\n cmp x%u,x9\n b.ne Ldone\n",
+               201 + i, 19 + i);
+    for (unsigned i = 0; i < 8; ++i)
+        printf(" mov w0,#%u\n ldr x9,[x11],#8\n fmov x10,d%u\n cmp x10,x9\n b.ne Ldone\n",
+               213 + i, 8 + i);
+    puts(" ret\nLdone:");
+    saved_pairs("ldp");
+    puts(" ldp x29,x30,[sp],#160\n#ifdef __APPLE__\n ret\n#else\n mov x8,#93\n svc #0\n#endif");
+}
+
 int main(void) {
     const uint32_t endian = 1;
     CHECK(*(const uint8_t *)&endian == 1);
     reject_unsupported();
     mp_jitcache_t cache;
     mp_jitcache_init(&cache);
-    puts(".text\n.balign 4\n#ifdef __APPLE__\n.globl _main\n_main:\n"
-         " stp x29,x30,[sp,#-16]!\n mov x29,sp\n#else\n.global _start\n_start:\n#endif");
-    for (unsigned i = 0; i < 128; ++i) generate_case(&cache, i + 1, i % 64 + 1);
-    puts(" mov w0,#0\n b Ldone\nLfail:\n mov w0,w5\nLdone:\n#ifdef __APPLE__\n"
-         " ldp x29,x30,[sp],#16\n ret\n#else\n mov x8,#93\n svc #0\n#endif");
+    start_harness();
+    for (unsigned i = 0; i < 128; ++i) generate_case(&cache, i + 1, i % 64 + 1, NULL);
+    for (unsigned i = 0; i < sizeof edges / sizeof *edges; ++i)
+        generate_case(&cache, 129 + i, 1, &edges[i]);
+    finish_harness();
     CHECK(!ferror(stdout));
     return 0;
 }

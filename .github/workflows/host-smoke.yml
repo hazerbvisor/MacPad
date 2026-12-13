@@ -22,8 +22,25 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - run: make test
       - run: make clean && make test CC=clang CFLAGS='-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer'
+      - name: Verify translated ARM64 blocks and probe native JIT capability
+        if: runner.os == 'macOS' && runner.arch == 'ARM64'
+        run: |
+          sh jitverify/test.sh
+          sh jitnative/test.sh
+          sh jitbench/test.sh
+  linked-arm64-app:
+    runs-on: ubuntu-latest
+    outputs:
+      replay_digest: ${{ steps.replay_payload.outputs.replay_digest }}
+    steps:
+      - name: Clone and verify workflow commit
+        shell: bash
+        run: |
+          git clone --no-checkout --no-tags "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" .
+          git fetch --no-tags origin "$GITHUB_REF"
+          git checkout --detach "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - name: Link and run the original arm64 Mach-O probe in the interpreter
-        if: runner.os == 'Linux'
         shell: bash
         run: |
           if ! command -v ld64.lld >/dev/null; then
@@ -39,12 +56,53 @@ jobs:
             done
           fi
           make test-linked CC=clang CFLAGS='-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer'
-      - name: Verify translated ARM64 blocks and probe native JIT capability
-        if: runner.os == 'macOS' && runner.arch == 'ARM64'
+      - name: Capture the linked app's translated block inputs
+        id: replay_payload
+        shell: bash
         run: |
-          sh jitverify/test.sh
-          sh jitnative/test.sh
-          sh jitbench/test.sh
+          ./build/test-linked --capture build/blocks.hex build/dynamic/mp-probe build/dynamic/libMacPadProbe.dylib
+          digest=$(python3 fixtures/dynamic/handoff.py pack build/dynamic build/blocks.hex build/jit-replay-payload)
+          echo "replay_digest=$digest" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: original-jit-replay-inputs
+          path: build/jit-replay-payload/
+          if-no-files-found: error
+          retention-days: 1
+  translated-linked-app:
+    needs: linked-arm64-app
+    runs-on: macos-latest
+    steps:
+      - name: Clone and verify workflow commit
+        shell: bash
+        run: |
+          git clone --no-checkout --no-tags "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" .
+          git fetch --no-tags origin "$GITHUB_REF"
+          git checkout --detach "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: actions/download-artifact@v4
+        with:
+          name: original-jit-replay-inputs
+          path: build/jit-replay-payload
+      - name: Verify handoff and compare statically translated linked app
+        env:
+          REPLAY_DIGEST: ${{ needs.linked-arm64-app.outputs.replay_digest }}
+        run: |
+          test "$(uname -m)" = arm64
+          python3 fixtures/dynamic/handoff.py verify build/jit-replay-payload "$REPLAY_DIGEST"
+          make build/test-linked
+          ./build/test-linked --capture build/recheck.hex build/jit-replay-payload/mp-probe build/jit-replay-payload/libMacPadProbe.dylib
+          cmp build/recheck.hex build/jit-replay-payload/blocks.hex
+          make test-linked-replay
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          cp build/jit-replay-payload/mp-probe build/jit-replay-payload/libMacPadProbe.dylib "$tmp"
+          awk 'NR==1 { key=$0 } $0!=key' build/jit-replay-payload/blocks.hex > "$tmp/blocks.hex"
+          if make test-linked-replay JIT_REPLAY_PAYLOAD="$tmp" > "$tmp/result.log" 2>&1; then
+            echo "Replay unexpectedly passed with a missing translation" >&2
+            exit 1
+          fi
+          grep -F "translated replay incomplete" "$tmp/result.log"
   ipad-build:
     runs-on: macos-latest
     steps:

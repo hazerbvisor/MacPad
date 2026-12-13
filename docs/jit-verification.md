@@ -19,6 +19,12 @@ sh jitnative/test.sh --require
 
 The second command must fail if the native backend is unavailable. Hosted CI always checks statically linked translated blocks on Apple Silicon and logs an explicit skip if live JIT is unavailable. A fallback, simulator run, or statically linked QEMU check is not a live JIT pass. Verify equal registers, PC, SP, flags, thread state and stop reasons at equivalent instruction boundaries, including unsupported instructions. Require a positive native execution count. Label this **arithmetic blocks**, not a whole-process speedup.
 
+## Compare translated blocks inside a linked app
+
+The hosted linked-app check builds the original SDK-free Mach-O executable and its private library, captures exact arithmetic blocks while interpreting, and checks the handoff digest. On Apple Silicon it re-captures the same sequence, uses the emitter to produce normal assembly source before execution, and links it into the test host. The test runs each translated block and compares registers and stack pointer with the interpreter at that boundary. Guest branches and memory operations still use the interpreter. The full probe must return 42 under the same constructor and argument checks; any missing translation fails the replay test even if interpreter fallback produces the correct app result.
+
+See [build and replay commands](../fixtures/dynamic/README.md). This is end-to-end translation verification, not live JIT, a performance result, or a macOS desktop boot.
+
 ## Timing protocol (not a measured result)
 
 1. Follow [Apple's performance-test guidance](https://developer.apple.com/documentation/xcode/writing-and-running-performance-tests). Use one optimized build without debugging, instrumentation or sanitizers. Record commit, hardware, OS, compiler flags, power and thermal state.
