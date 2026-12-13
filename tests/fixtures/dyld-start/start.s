@@ -3,8 +3,13 @@
 // bounded reads of the expected strings, including the last NUL of each.
 .text
 .p2align 10
+.ifdef MP_COMBINED
+.globl _mp_walk
+_mp_walk:
+.else
 .globl _mp_start
 _mp_start:
+.endif
     ldp x9, x10, [sp]
     cbz x9, Lbad
     sub x10, x10, #2
@@ -97,6 +102,12 @@ _mp_start:
     movz x16, #179
     svc #0x80
     cbnz x0, Lbad
+.endif
+.ifdef MP_COMBINED
+    bl _mp_rebase              // same loader, same stack, no host continuation
+    movz x30, #0
+    cmp w0, #42
+    b.ne Lbad
 .endif
     b Lscan
 .else

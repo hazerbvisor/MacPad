@@ -60,3 +60,32 @@ References: [Mach-O commands][macho], [FAT records][fat], [ARM64 thread state][t
 [fat]: https://github.com/llvm/llvm-project/blob/main/llvm/include/llvm/BinaryFormat/MachO.h
 [thread]: https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/mach/arm/_structs.h
 [chains]: https://github.com/apple-oss-distributions/dyld/blob/main/include/mach-o/fixup-chains.h
+
+## Format-12 chain inspection, not guest execution
+
+The [25G342 runner inventory][run] showed one ARM64e slice in a universal
+file, flags 0x85, seven segments, no imports, and five 16 KiB pages with
+USERLAND24 starts in DATA_CONST, AUTH_CONST, DATA and DATA_DIRTY. The segment
+with SG_READ_ONLY is DATA_CONST; TPRO_CONST has SG_NORELOC. Do **not** assume
+all encoded slots have the same authentication status.
+
+For subtype 0x80000002 the CLI separately prints `userland24-issues` and
+`userland24-starts`. A zero issue mask means **only** that a bounded,
+read-only slot census is structurally possible. It does not clear any runtime
+blocker. Bits: 1 identity/header/entry, 2 layout, 4 table, 8 pointer format or
+page shape, 16 page start, 32 unknown, duplicate or missized auxiliary command
+envelope. The expected order, protection flags, disjoint ranges and declared
+file-backed data sections matter. Multi-start lists are not supported.
+Extra command payloads, signatures and cache membership are **not** verified.
+
+For explicit immutable local buffers only, `mp_bootloader_count_arm64e` reparses
+the metadata, requires one ARM-family candidate, walks strictly forward within
+each declared page, and counts plain, tagged (subset of plain) and authenticated
+rebases separately. It rejects binds, out-of-range targets, SG_NORELOC targets,
+slot crossings and writable slots in zero-fill sections. It does not sign,
+strip, relocate, write, execute, expose raw pointers, or validate authenticity.
+This optional API is **not** called by the host or iPad inspector. CI exercises
+it only against original inert data. The hosted macOS inventory reads page
+starts from linkedit, **not** chain words from Apple code or data segments.
+
+[run]: https://github.com/hazerbvisor/MacPad/actions/runs/49177299582/job/151281665990

@@ -110,12 +110,34 @@ static int segment(reader *r, mp_bl_slice *s, state *st, uint64_t at, uint32_t n
                  (index == 2 && named(p, "__DATA") && !m->flags))) {
         s->blockers |= MP_BL_LAYOUT;
     }
+    uint64_t end = m->vmaddr;
     for (unsigned j = 0; j < m->sections; j++) {
         uint8_t q[32];
         const uint64_t sec = at + 72 + 80 * j;
         if (j < MP_BL_AUX_LIMIT) {
             if (!get(r, sec + 64, q, 4)) return 0;
             m->attributes[j] = u32(q);
+        }
+        if (s->raw_subtype == 0x80000002u && index >= 1 && index <= 4 && j < 4) {
+            if (!get(r, sec + 16, q, 16)) return 0;
+            if (memcmp(q, p, 16)) s->arm64e_issues |= MP_BL12_LAYOUT;
+            if (!get(r, sec + 32, q, 20)) return 0;
+            uint64_t addr = wide(q, 0), bytes = wide(q + 8, 0);
+            uint32_t off = u32(q + 16);
+            if (addr < end || !inside(m->vmaddr, m->vmsize, addr, bytes)) {
+                s->arm64e_issues |= MP_BL12_LAYOUT;
+                continue;
+            }
+            end = addr + bytes;
+            if (m->attributes[j] == 1 && !off) continue; /* S_ZEROFILL */
+            if (m->attributes[j] || !inside(m->fileoff, m->filesize, off, bytes) ||
+                off - m->fileoff != addr - m->vmaddr ||
+                addr - m->vmaddr > UINT32_MAX || bytes > UINT32_MAX)
+                s->arm64e_issues |= MP_BL12_LAYOUT;
+            else {
+                m->slot_begin[j] = (uint32_t)(addr - m->vmaddr);
+                m->slot_size[j] = (uint32_t)bytes;
+            }
         }
         if (!text) continue;
         if (!get(r, sec, q, 32)) return 0;
@@ -156,7 +178,13 @@ static int entry(reader *r, mp_bl_slice *s, uint64_t at, uint32_t n) {
     return at == end;
 }
 
-/* A starts-table PROFILE, not validation of individual page starts or slots. */
+static int data_slot(const mp_bl_segment *m, uint64_t rel) {
+    for (unsigned j = 0; j < 4; ++j)
+        if (inside(m->slot_begin[j], m->slot_size[j], rel, 8)) return 1;
+    return 0;
+}
+
+/* Starts-table metadata only. No reads of slot contents here. */
 static int starts(reader *r, mp_bl_slice *s, const state *st) {
     uint8_t p[28];
     const uint64_t at = s->fixups_offset, n = s->fixups_size;
@@ -164,17 +192,27 @@ static int starts(reader *r, mp_bl_slice *s, const state *st) {
     const mp_bl_segment *m = &s->segments[st->link - 1];
     if (m->initprot != 1 || m->maxprot != 1 || at < s->header_size ||
         !inside(m->fileoff, m->filesize, at, n) || !get(r, at, p, sizeof p)) return 0;
-    if (u32(p)) { s->blockers |= MP_BL_CHAINS; return 1; }
+    if (u32(p)) {
+        s->blockers |= MP_BL_CHAINS;
+        s->arm64e_issues |= MP_BL12_TABLE;
+        return 1;
+    }
     const uint32_t first = u32(p + 4), imp = u32(p + 8), sym = u32(p + 12);
     s->imports = u32(p + 16);
     if (s->imports || u32(p + 20) != 1 || u32(p + 24)) s->blockers |= MP_BL_CHAINS;
+    if (first % 4 || (imp && imp < first) || (sym && sym < imp) ||
+        s->imports || u32(p + 20) > 3 || u32(p + 24))
+        s->arm64e_issues |= MP_BL12_TABLE;
     if (first < 28 || !inside(0, n, first, 4) || imp > n || sym > n ||
         !get(r, at + first, p, 4)) return 0;
     const uint32_t count = u32(p);
-    const uint64_t room = (imp ? imp : n);
+    const uint64_t room = imp ? imp : (sym ? sym : n);
     if (!count || count > s->segment_count || !inside(0, room, first, 4 + 4 * count))
         return 0;
-    if (count != s->segment_count) s->blockers |= MP_BL_CHAINS;
+    if (count != s->segment_count) {
+        s->blockers |= MP_BL_CHAINS;
+        s->arm64e_issues |= MP_BL12_TABLE;
+    }
     uint32_t seen[MP_BL_MAX_SEGMENTS] = {0}, lengths[MP_BL_MAX_SEGMENTS] = {0};
     unsigned populated = 0;
     for (unsigned i = 0; i < count; i++) {
@@ -191,10 +229,24 @@ static int starts(reader *r, mp_bl_slice *s, const state *st) {
         if (size < 22u + 2u * seg->page_count || size > room - first - off) return 0;
         for (unsigned j = 0; j < i; j++)
             if (overlap(seen[j], lengths[j], off, size)) return 0;
+        if (off % 4 || size % 2 || u32(p + 16) || seg->vmaddr < s->base ||
+            wide(p + 8, 0) != seg->vmaddr - s->base) s->arm64e_issues |= MP_BL12_TABLE;
+        if (seg->pointer_format != 12 || seg->page_size != 16384 ||
+            !seg->page_count || seg->page_count > MP_BL_AUX_LIMIT ||
+            seg->initprot != 3 || seg->maxprot != 3 || (seg->flags & ~16u) ||
+            (uint64_t)seg->page_size * seg->page_count > seg->vmsize)
+            s->arm64e_issues |= MP_BL12_FORMAT;
         for (unsigned j = 0; j < seg->page_count && j < MP_BL_AUX_LIMIT; j++) {
             uint8_t b[2];
             if (!get(r, at + first + off + 22 + 2 * j, b, 2)) return 0;
-            seg->page_start[j] = u16(b);
+            const unsigned pos = u16(b);
+            seg->page_start[j] = (uint16_t)pos;
+            if (pos == 0xffff) continue;
+            if (pos % 8 || pos + 8 > seg->page_size ||
+                !data_slot(seg, (uint64_t)j * seg->page_size + pos) ||
+                !inside(0, seg->filesize, (uint64_t)j * seg->page_size + pos, 8))
+                s->arm64e_issues |= MP_BL12_PAGE;
+            else s->arm64e_starts++;
         }
         seen[i] = off;
         lengths[i] = size;
@@ -208,6 +260,52 @@ static int starts(reader *r, mp_bl_slice *s, const state *st) {
     }
     if (!populated) s->blockers |= MP_BL_CHAINS;
     return 1;
+}
+
+/* Compatibility with the observed seven-segment standalone layout. Only
+ * enable the read-only local slot census, never mapping or execution. */
+static void shape(mp_bl_slice *s) {
+    static const uint16_t roles[] = { MP_BL_TEXT, MP_BL_CONST, MP_BL_AUTH_CONST,
+        MP_BL_DATA, MP_BL_DIRTY, MP_BL_TPRO, MP_BL_LINKEDIT };
+    static const unsigned pages[] = {0, 1, 2, 1, 1, 0, 0};
+    uint64_t cursor = s->base;
+    if (s->raw_subtype != 0x80000002u || s->flags != 0x85u || s->slice_size > 4194304 ||
+        s->blockers & (MP_BL_ROLE | MP_BL_ENTRY | MP_BL_IDENTITY | MP_BL_PLATFORM | MP_BL_SUBTYPE))
+        s->arm64e_issues |= MP_BL12_HEADER;
+    if (!s->has_fixups || !s->arm64e_starts) s->arm64e_issues |= MP_BL12_TABLE;
+    if (s->segment_count != 7) s->arm64e_issues |= MP_BL12_LAYOUT;
+    for (unsigned i = 0; i < s->segment_count && i < 7; i++) {
+        const mp_bl_segment *m = &s->segments[i];
+        unsigned expected = !i ? 5 : i == 6 ? 1 : 3;
+        unsigned flags = i == 1 ? 16 : i == 5 ? 4 : 0;
+        if (m->role != roles[i] || m->initprot != expected || m->maxprot != expected ||
+            m->flags != flags || m->vmaddr != cursor || !m->vmsize || !m->filesize ||
+            (m->vmaddr | m->vmsize | m->fileoff) % 16384 || m->vmaddr < s->base ||
+            m->fileoff != m->vmaddr - s->base || m->filesize > m->vmsize ||
+            (i < 6 && m->filesize != m->vmsize) ||
+            (i == 6 && (m->sections || m->fileoff + m->filesize != s->slice_size)) ||
+            (i < 6 && (!m->sections || m->sections > (i ? 4u : 5u))))
+            s->arm64e_issues |= MP_BL12_LAYOUT;
+        if (m->page_count != pages[i] || (pages[i] && m->pointer_format != 12))
+            s->arm64e_issues |= MP_BL12_FORMAT;
+        cursor = m->vmaddr + m->vmsize;
+    }
+    if (s->arm64e_issues) s->arm64e_starts = 0;
+}
+
+/* Only familiar extra command envelopes, never their payloads. A command
+ * match does not validate code signatures, bindings or symbol tables. */
+static int envelope(const mp_bl_slice *s, uint32_t cmd, uint32_t n) {
+    if (s->extra_commands >= MP_BL_AUX_LIMIT) return 0;
+    for (unsigned j = 0; j < s->extra_commands; j++)
+        if (s->extra_ids[j] == cmd) return 0;
+    switch (cmd) {
+    case 2: return n == 24; /* LC_SYMTAB */
+    case 0xb: return n == 80; /* LC_DYSYMTAB */
+    case 0x80000033u: case 0x2a: case 0x1e: case 0x26: case 0x29: case 0x1d:
+        return n == 16;
+    default: return 0;
+    }
 }
 
 static int inventory(reader *r, mp_bl_slice *s, int fat, uint32_t outer) {
@@ -231,6 +329,7 @@ static int inventory(reader *r, mp_bl_slice *s, int fat, uint32_t outer) {
         s->blockers |= (s->raw_subtype & 0xffffffu) == 2 ? MP_BL_ARM64E : MP_BL_SUBTYPE;
     if (s->filetype != 7) s->blockers |= MP_BL_ROLE;
     if (s->flags != 1 || u32(p + 28)) s->blockers |= MP_BL_FLAGS;
+    if (u32(p + 28)) s->arm64e_issues |= MP_BL12_HEADER;
     if (!count || count > CMD_LIMIT || length < count * 8 || length > 1024 * 1024 ||
         s->header_size > r->length) return 0;
     uint64_t at = 32;
@@ -278,6 +377,7 @@ static int inventory(reader *r, mp_bl_slice *s, int fat, uint32_t outer) {
             s->fixups_size = u32(p + 4);
             break;
         default:
+            if (!envelope(s, cmd, n)) s->arm64e_issues |= MP_BL12_COMMAND;
             if (s->extra_commands < MP_BL_AUX_LIMIT) s->extra_ids[s->extra_commands] = cmd;
             s->extra_commands++;
             s->blockers |= MP_BL_COMMANDS;
@@ -296,6 +396,7 @@ static int inventory(reader *r, mp_bl_slice *s, int fat, uint32_t outer) {
     } else s->blockers |= MP_BL_ENTRY;
     if (!s->has_fixups) s->blockers |= MP_BL_CHAINS;
     else if (!starts(r, s, &st)) return 0;
+    shape(s);
     return 1;
 }
 
@@ -357,4 +458,67 @@ const mp_bl_slice *mp_bootloader_slice(const mp_bl_report *report, unsigned inde
 const mp_bl_segment *mp_bootloader_segment(const mp_bl_slice *slice, unsigned index) {
     if (!slice || index >= MP_BL_MAX_SEGMENTS || index >= slice->segment_count) return NULL;
     return &slice->segments[index];
+}
+
+/* Explicit local-only inspection of an existing immutable caller buffer.
+ * The hosted metadata reader is independent and never calls this function.
+ * USERLAND24: next is eleven bits in units of eight bytes. For authenticated
+ * rebases the low 32 bits are a guest image offset, NOT an authenticated VA.
+ * Preserve the distinction; never convert auth slots to ordinary pointers. */
+static int buffer_read(void *user, uint64_t offset, void *dst, size_t n) {
+    const uint8_t *file = *(const uint8_t *const *)user;
+    memcpy(dst, file + (size_t)offset, n);
+    return 1;
+}
+
+static int target_mapped(const mp_bl_slice *s, uint64_t offset) {
+    for (unsigned j = 0; j + 1 < s->segment_count; ++j) {
+        const mp_bl_segment *seg = &s->segments[j];
+        if (!(seg->flags & 4u) &&
+            inside(seg->vmaddr - s->base, seg->vmsize, offset, 1)) return 1;
+    }
+    return 0;
+}
+
+int mp_bootloader_count_arm64e(const uint8_t *file, size_t length, mp_bl_chain_counts *out) {
+    mp_bl_report report;
+    mp_bl_chain_counts counts = {0};
+    if (!out) return 0;
+    *out = counts;
+    if (!file || !mp_bootloader_profile(buffer_read, &file, length, &report) ||
+        report.count != 1) return 0;
+    const mp_bl_slice *s = &report.slices[0];
+    if (s->arm64e_issues || !s->arm64e_starts) return 0;
+    for (unsigned i = 1; i < 5; ++i) {
+        const mp_bl_segment *seg = &s->segments[i];
+        for (unsigned p = 0; p < seg->page_count; ++p) {
+            uint32_t pos = seg->page_start[p];
+            if (pos == 0xffff) continue;
+            counts.pages++;
+            for (;;) {
+                uint64_t rel = (uint64_t)p * seg->page_size + pos;
+                if (pos + 8 > seg->page_size || !inside(0, seg->filesize, rel, 8) ||
+                    !data_slot(seg, rel)) return 0;
+                /* The span and its enclosing slice were checked by scan(). */
+                uint64_t slot = s->slice_offset + seg->fileoff + rel;
+                if (!inside(0, length, slot, 8)) return 0;
+                const uint64_t raw = wide(file + (size_t)slot, 0);
+                const unsigned next = (unsigned)(raw >> 51) & 0x7ffu;
+                if ((raw >> 62) & 1) return 0; /* no imports, no binds */
+                if (raw >> 63) {
+                    if (!target_mapped(s, (uint32_t)raw)) return 0;
+                    counts.authenticated++;
+                } else {
+                    if (!target_mapped(s, raw & UINT64_C(0x7ffffffffff))) return 0;
+                    counts.plain++;
+                    if ((raw >> 43) & 255) counts.tagged++;
+                }
+                if (!next) break;
+                pos += 8 * next; /* strictly monotonic and bounded by this page */
+            }
+        }
+    }
+    if (counts.pages != s->arm64e_starts) return 0;
+    *out = counts;
+    return 1;
 }

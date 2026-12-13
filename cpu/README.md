@@ -29,6 +29,9 @@ fetch.
   before an optional left shift of 0–4. Here register 31 means SP as the base
   or destination, and WZR as the extended source. No other extension is
   accepted. The emitter operates on the guest's SP slot, never the host SP.
+- W/X MUL returns the low product without changing flags. Register 31
+  denotes ZR in every operand. MADD with a nonzero addend register, MSUB,
+  widening and high products remain unsupported.
 - W/X UBFM (including UBFX, UBFIZ and immediate LSL/LSR aliases) reads
   and writes only the integer bank. Register 31 means zero. SBFM, BFM,
   N/width mismatches and out-of-range W fields are rejected.
@@ -157,7 +160,9 @@ The test does not read host clocks or run native guest code.
 The eighth indexes [segment offsets](https://github.com/apple-oss-distributions/dyld/blob/fd8d0c4d52320ebf64db34f3cb280310d905c5ae/common/MachOFile.cpp#L1523-L1532)
 and [page starts](https://github.com/apple-oss-distributions/dyld/blob/fd8d0c4d52320ebf64db34f3cb280310d905c5ae/common/MachOFile.cpp#L1608-L1617)
 using a synthetic [chained starts layout](https://github.com/apple-oss-distributions/dyld/blob/fd8d0c4d52320ebf64db34f3cb280310d905c5ae/include/mach-o/fixup-chains.h#L48-L77).
-Clang emits ADD with UXTW #2 and #1 for the 32- and 16-bit arrays.
+Clang emits ADD with UXTW #2 and #1 for the 32- and 16-bit arrays,
+then MUL for the [page-size product](https://github.com/apple-oss-distributions/dyld/blob/fd8d0c4d52320ebf64db34f3cb280310d905c5ae/common/MachOFile.cpp#L1630-L1633)
+used to form a single-start chain address.
 The test poisons the high halves of the index registers, checks that a missing
 segment skips the page read, and exercises a denied access. This workload
 assumes prevalidated records; it does not parse untrusted input.

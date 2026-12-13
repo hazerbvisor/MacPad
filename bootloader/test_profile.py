@@ -111,3 +111,80 @@ head = pack(">II", 0xCAFEBABE, 2)
 head += b"".join(pack(">5I", ARM, 0, 128+i*len(arch), len(arch), 0) for i in range(2))
 check(head.ljust(128, b"\0") + arch*2, False)
 print("PASS: dyld profile, universal tables, denied reads, range and chain rejection")
+
+
+def userland24():
+    # Independently constructed bytes; never include any system image data.
+    pg = 16384
+    b = bytearray(8 * pg)
+    cmds = []
+    names = [b"__TEXT", b"__DATA_CONST", b"__AUTH_CONST", b"__DATA", b"__DATA_DIRTY",
+             b"__TPRO_CONST", b"__LINKEDIT"]
+    for i, name in enumerate(names):
+        idx = i + (i > 2)
+        off = idx * pg
+        size = 2 * pg if i == 2 else pg
+        access = 5 if not i else 1 if i == 6 else 3
+        flags = 16 if i == 1 else 4 if i == 5 else 0
+        pos = off if i else 4096
+        section = pack("<16s16sQQ8I", b"__data" if i else b"__text", name,
+                       BASE + pos, size if i else 64, pos, 2, 0, 0,
+                       0 if i else 0x80000400, 0, 0, 0) if i != 6 else b""
+        cmds.append(pack("<II16s4Q4I", 0x19, 72 + len(section), name, BASE + off,
+                         size, off, size, access, access, int(bool(section)), flags) + section)
+    cmds.extend([pack("<6I", 0x32, 24, 1, 0xC0000, 0xC0000, 0),
+                 pack("<II16s", 0x1B, 24, bytes(range(16))),
+                 pack("<III20s", 15, 32, 12, b"/usr/lib/dyld"),
+                 pack("<IIII256xQ8x", 5, 288, 6, 68, BASE + 4096),
+                 pack("<IIII", 0x80000034, 16, 7*pg, 176)])
+    block = b"".join(cmds)
+    pack_into("<8I", b, 0, 0xFEEDFACF, ARM, 0x80000002, 7, len(cmds), len(block), 0x85, 0)
+    b[32:32+len(block)] = block
+    chain = 7 * pg
+    pack_into("<7I", b, chain, 0, 32, 176, 176, 0, 1, 0)
+    pack_into("<8I", b, chain+32, 7, 0, 32, 56, 88, 112, 0, 0)
+    for page, loc in ((1, 64), (2, 88), (4, 120), (5, 144)):
+        pack_into("<IHHQIHH", b, chain + loc, 32 if page == 2 else 24,
+                  pg, 12, page * pg, 0, 2 if page == 2 else 1, 8)
+    pack_into("<H", b, chain+88+24, 8)
+    for page in range(1, 6):
+        first = (1 << 51) | (0x44 << 43 if page == 1 else 0) | 4096
+        second = (1 << 63) | (page << 32) | 0x1008
+        pack_into("<2Q", b, page*pg + 8, first, second)
+    return b
+
+
+profile = userland24()
+assert "userland24-issues=0x0 userland24-starts=5" in check(profile)
+run([str(Path(TMP) / "test_arm64e"), str(path)], check=True)
+for off, fmt, value in [
+    (24, "I", 1), (28, "I", 1), (184+68, "I", 0), (184+60, "I", 7),
+    (184+72+48, "I", 0), (184+72+64, "I", 1), (184+72+40, "Q", 12),
+    (7*16384+16, "I", 1), (7*16384+40, "I", 0), (7*16384+70, "H", 2),
+    (7*16384+72, "Q", 32768), (7*16384+86, "H", 0x8000),
+    (7*16384+86, "H", 16384), (7*16384+86, "H", 1),
+]:
+    changed = profile.copy()
+    pack_into("<" + fmt, changed, off, value)
+    assert "userland24-starts=0" in check(changed), (off, fmt, value)
+# Extra load command envelopes must be recognized and unique. Their
+# dependent records are not consumed by this local chain census.
+for ids, allowed in [([0x80000033, 2, 0xb, 0x2a, 0x1e, 0x26, 0x29, 0x1d], True),
+                     ([0x26, 0x26], False), ([0x12345678], False)]:
+    extra = b""
+    for tag in ids:
+        n = {2: 24, 0xb: 80}.get(tag, 16)
+        extra += pack("<II", tag, n).ljust(n, b"\0")
+    changed = profile.copy()
+    count = int.from_bytes(changed[16:20], "little")
+    span = int.from_bytes(changed[20:24], "little")
+    changed[32 + span:32 + span + len(extra)] = extra
+    pack_into("<II", changed, 16, count + len(ids), span + len(extra))
+    assert ("userland24-starts=5" in check(changed)) == allowed
+changed = profile.copy()
+pack_into("<II", changed, 7*16384 + 8, 0, 120)
+check(changed, False)  # No imported names may overlap the starts table.
+for raw in (0x80000002, 2):
+    header = pack(">7I", 0xCAFEBABE, 1, ARM, raw, 16384, len(profile), 14)
+    fat_profile = header.ljust(16384, b"\0") + profile
+    assert ("userland24-starts=5" in check(fat_profile)) == (raw == 0x80000002)

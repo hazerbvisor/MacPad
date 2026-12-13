@@ -21,12 +21,21 @@ enum {
     MP_BL_FLAGS = 1024, MP_BL_UNPINNED = 2048
 };
 
+/* Independent exclusions for the observed ARM64e USERLAND24 chain shape.
+ * No exclusions means pages can be inspected, not mapped or executed. */
+enum {
+    MP_BL12_HEADER = 1, MP_BL12_LAYOUT = 2, MP_BL12_TABLE = 4,
+    MP_BL12_FORMAT = 8, MP_BL12_PAGE = 16, MP_BL12_COMMAND = 32
+};
+
 typedef struct {
     uint64_t vmaddr, vmsize, fileoff, filesize;
     uint32_t maxprot, initprot, flags, sections;
     uint16_t pointer_format, page_size, page_count, role;
     uint32_t attributes[MP_BL_AUX_LIMIT];
     uint16_t page_start[MP_BL_AUX_LIMIT];
+    /* Writable USERLAND24 section bounds relative to the segment. */
+    uint32_t slot_begin[4], slot_size[4];
 } mp_bl_segment;
 
 typedef struct {
@@ -35,6 +44,7 @@ typedef struct {
     uint32_t raw_subtype, filetype, flags, platform, minos, sdk, blockers;
     uint32_t segment_count, extra_commands, imports, fixups_offset, fixups_size;
     uint32_t extra_ids[MP_BL_AUX_LIMIT];
+    uint32_t arm64e_issues, arm64e_starts;
     uint8_t uuid[16];
     int has_uuid, has_entry, entry_in_text, has_fixups;
     mp_bl_segment segments[MP_BL_MAX_SEGMENTS];
@@ -59,6 +69,15 @@ int mp_bootloader_path(const char *path, mp_bl_report *out);
 /* Pointer valid only for the lifetime of an unchanged successful report. */
 const mp_bl_slice *mp_bootloader_slice(const mp_bl_report *report, unsigned index);
 const mp_bl_segment *mp_bootloader_segment(const mp_bl_slice *slice, unsigned index);
+
+typedef struct {
+    uint32_t pages, plain, authenticated, tagged;
+} mp_bl_chain_counts;
+
+/* Explicit immutable, caller-owned local buffer only. Not used by the Files
+ * inspector, host CLI or CI host inventory. Never signs, fixes or runs code.
+ * Returns aggregate counts or 0 with a cleared result, never raw slot values. */
+int mp_bootloader_count_arm64e(const uint8_t *file, size_t length, mp_bl_chain_counts *out);
 
 #ifdef __cplusplus
 }

@@ -7,7 +7,7 @@ _Static_assert(offsetof(mp_cpu, x) == 0 && offsetof(mp_cpu, sp) == 31 * 8,
                "ARM64 emitter requires contiguous 64-bit guest register slots");
 
 enum opcode {
-    MOVE_WIDE, MOVE_REG, ARITH_IMM, ARITH_REG, ARITH_UXTW, LOGICAL_REG, UBFM, NOP,
+    MOVE_WIDE, MOVE_REG, ARITH_IMM, ARITH_REG, ARITH_UXTW, LOGICAL_REG, UBFM, MUL, NOP,
     BRANCH, COMPARE_BRANCH, RETURN, SERVICE, UNKNOWN,
     TRANSFER, CALL, SUB_FLAGS, SUB_FLAGS_REG, COND_BRANCH, PC_RELATIVE, BRANCH_REG, CALL_REG,
     READ_TPIDR, WRITE_TPIDR, TRANSFER_PAIR, TRANSFER_IMM9, TEST_BRANCH, LOGICAL_IMM
@@ -46,6 +46,8 @@ static enum opcode decode(uint32_t w)
             return UNKNOWN;
         return LOGICAL_REG;
     }
+    /* MUL is MADD with Ra=ZR. Other three-source operations stay excluded. */
+    if ((w & 0x7fe0fc00u) == 0x1b007c00u) return MUL;
     /* Unsigned bitfield only: sf and N must match; W reserves bit 5
        in both immediates. Exclude SBFM and the merging BFM family. */
     if ((w & 0x7f800000u) == 0x53000000u) {
@@ -64,7 +66,8 @@ static enum opcode decode(uint32_t w)
 static bool arithmetic(enum opcode op)
 {
     return op == MOVE_WIDE || op == MOVE_REG || op == ARITH_IMM ||
-           op == ARITH_REG || op == ARITH_UXTW || op == LOGICAL_REG || op == UBFM || op == NOP;
+           op == ARITH_REG || op == ARITH_UXTW || op == LOGICAL_REG ||
+           op == UBFM || op == MUL || op == NOP;
 }
 
 static uint64_t reg(const mp_cpu *c, unsigned r)
@@ -98,6 +101,9 @@ static void interpret(mp_cpu *c, uint32_t w, enum opcode op)
         const uint64_t source = reg(c, n);
         if (r <= s) v = (source >> r) & (UINT64_MAX >> (63 - (s - r)));
         else v = (source & (UINT64_MAX >> (63 - s))) << (bits - r);
+    } else if (op == MUL) {
+        /* The low product wraps naturally; narrowed() clears W's high half. */
+        v = reg(c, n) * reg(c, m);
     } else if (op == ARITH_UXTW) {
         const uint64_t lhs = n == ZERO ? c->sp : reg(c, n);
         const uint64_t rhs = (reg(c, m) & UINT32_MAX) << ((w >> 10) & 7);
@@ -558,7 +564,7 @@ static size_t translate(const uint8_t *text, size_t size, uint8_t *out)
                fields, but rewrite both guest registers to a scratch slot. */
             load_slot(&wr, TEMP, n, op == ARITH_IMM, true);
             emit(&wr, (w & ~1023u) | (TEMP << 5) | TEMP);
-        } else if (op == ARITH_REG || op == ARITH_UXTW || op == LOGICAL_REG) {
+        } else if (op == ARITH_REG || op == ARITH_UXTW || op == LOGICAL_REG || op == MUL) {
             /* Preserve only validated operation/shift fields. Even an
                extended operand with SP uses a register-bank load, not host SP. */
             load_slot(&wr, TEMP, n, op == ARITH_UXTW, true);

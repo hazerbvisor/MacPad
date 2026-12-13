@@ -4,10 +4,12 @@ if [ "$#" -eq 2 ] && [ -n "$1" ] && [ "$2" = --protect ]; then
     variant=protect
 elif [ "$#" -eq 2 ] && [ -n "$1" ] && [ "$2" = --mach-init ]; then
     variant=init
+elif [ "$#" -eq 2 ] && [ -n "$1" ] && [ "$2" = --combined ]; then
+    variant=combined
 elif [ "$#" -eq 1 ] && [ -n "$1" ]; then
     variant=normal
 else
-    echo "usage: $0 OUTPUT_DIRECTORY [--protect|--mach-init]" >&2
+    echo "usage: $0 OUTPUT_DIRECTORY [--protect|--mach-init|--combined]" >&2
     exit 2
 fi
 cc=${CLANG:-clang}
@@ -22,7 +24,15 @@ tmp=$(mktemp -d "$out/.chain.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 set -- -target arm64-apple-macos12.0 -c "$src/start.s"
 if [ "$variant" != normal ]; then set -- "$@" -Wa,-defsym,MP_PROTECT=1; fi
-if [ "$variant" = init ]; then set -- "$@" -Wa,-defsym,MP_INIT=1; fi
+if [ "$variant" = init ] || [ "$variant" = combined ]; then
+    set -- "$@" -Wa,-defsym,MP_INIT=1
+fi
+if [ "$variant" = combined ]; then
+    set -- "$@" -Wa,-defsym,MP_COMBINED=1
+    "$cc" -target arm64-apple-macos12.0 -c "$src/../dyld-start/start.s" \
+        -Wa,-defsym,MP_TRANSFER=1 -Wa,-defsym,MP_CLOCK=1 \
+        -Wa,-defsym,MP_COMBINED=1 -o "$tmp/entry.o"
+fi
 "$cc" "$@" -o "$tmp/compact.o"
 "$cc" "$@" -Wa,-defsym,MP_SPACED=1 -o "$tmp/spaced.o"
 set -- -arch arm64 -platform_version macos 12.0 12.0 -no_adhoc_codesign -fixup_chains
@@ -30,6 +40,7 @@ case "${ld##*/}" in
     lld|lld-[0-9]*) set -- -flavor darwin "$@" ;;
 esac
 set -- "$@" -dylib -install_name /usr/lib/dyld
+if [ "$variant" = combined ]; then set -- "$@" "$tmp/entry.o"; fi
 "$ld" "$@" "$tmp/compact.o" -o "$tmp/compact"
 "$ld" "$@" -headerpad 0x5000 "$tmp/spaced.o" -o "$tmp/spaced"
 python3 -I -B "$src/fixture.py" "$tmp"

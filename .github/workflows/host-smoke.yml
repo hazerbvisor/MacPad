@@ -61,6 +61,7 @@ jobs:
           fi
           make test-linked test-linked-chained test-loader-entry test-loader-transfer test-rebase-entry test-rebase-chain CC=clang CFLAGS='-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer'
           sh tools/test.sh build/dynamic/mp-probe build/dynamic/libMacPadProbe.dylib build/dyld-start/mp-dyld
+          CC=clang CFLAGS='-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer' sh tests/bootcombined/test.sh
       - name: Verify the full native test refuses a non-native host
         shell: bash
         run: |

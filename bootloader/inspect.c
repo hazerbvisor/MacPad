@@ -12,6 +12,9 @@ static void print_slice(unsigned i, const mp_bl_slice *s) {
            s->flags, s->blockers, s->extra_commands);
     for (unsigned k = 0; k < s->extra_commands && k < MP_BL_AUX_LIMIT; k++)
         printf(" cmd=0x%" PRIx32, s->extra_ids[k]);
+    if (s->raw_subtype == 0x80000002u)
+        printf(" userland24-issues=0x%" PRIx32 " userland24-starts=%" PRIu32,
+               s->arm64e_issues, s->arm64e_starts);
     if (s->has_uuid) {
         fputs(" uuid=", stdout);
         for (unsigned j = 0; j < 16; ++j) {

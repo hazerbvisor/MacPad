@@ -24,8 +24,13 @@ Lsecond:
 
 .text
 .p2align 10
+.ifdef MP_COMBINED
+.private_extern _mp_rebase
+_mp_rebase:
+.else
 .globl _mp_walk
 _mp_walk:
+.endif
     adrp x9, ___dso_handle@PAGE
     add x9, x9, ___dso_handle@PAGEOFF
     cbz x9, Lbad
@@ -234,6 +239,22 @@ Lpage:
     cmp w26, #14                // fixture expects a 16 KiB guest
     b.ne Lbad
 .endif
+.ifdef MP_COMBINED
+    // A reserved but empty guest region must fail before copyout.
+    sub sp, sp, #16
+    str x19, [sp]
+    mov x0, sp
+    movz x16, #294
+    cmp xzr, x19                 // prime carry clear
+    svc #0x80
+    b.cc Lbad
+    cmp x0, #12
+    b.ne Lbad
+    ldr x22, [sp]
+    add sp, sp, #16
+    sub x22, x22, x19
+    cbnz x22, Lbad
+.endif
     mov x0, x19
     mov x1, x20
     movz w2, #1                 // PROT_READ
@@ -251,7 +272,9 @@ Lpage:
     ldr w7, [x6]
     add w0, w0, w7
 .ifdef MP_PROTECT
+.ifndef MP_COMBINED
     str xzr, [x1]               // negative control: must now fault
+.endif
 .endif
     ret
 Lbad:

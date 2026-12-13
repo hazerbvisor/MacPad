@@ -1243,15 +1243,19 @@ static void check_compiled_chain_index(const char *path)
 {
     uint32_t code[64];
     const size_t words = read_compiled(path, code);
-    unsigned shifts = 0;
-    for (size_t i = 0; i < words; ++i)
+    unsigned shifts = 0, products = 0;
+    for (size_t i = 0; i < words; ++i) {
+        if ((code[i] & 0xffe0fc00u) == 0x1b007c00u) ++products;
         if ((code[i] & 0xffe0e000u) == 0x8b204000u)
             shifts |= 1u << ((code[i] >> 10) & 7);
-    assert((shifts & 6) == 6); /* Index u32 segment offsets, then u16 starts. */
+    }
+    assert(products && (shifts & 6) == 6); /* Index u32 segment offsets, then u16 starts. */
     memory source = fixture(code, words);
     source.data[0] = 3;
     source.data[8] = 32; /* Only segment 1 has page starts. */
+    source.data[32 + 5] = 0x40; /* 16 KiB */
     source.data[32 + 20] = 5;
+    const uint64_t base = UINT64_C(0x1ffffc000);
     const unsigned expected[] = {0, 8, 0xffff, 0x1780, 0x3ff8};
     for (size_t i = 0; i < WORDS(expected); ++i) {
         source.data[54 + i * 2] = (uint8_t)expected[i];
@@ -1263,7 +1267,7 @@ static void check_compiled_chain_index(const char *path)
                missing segment must suppress even an out-of-bounds page. */
             const mp_cpu start = {.pc = TEXT, .sp = DATA + 64, .nzcv = 0xb0000000u,
                 .x = {DATA, UINT64_C(0x1111111100000000) | seg,
-                            UINT64_C(0x2222222200000000) | page}};
+                            UINT64_C(0x2222222200000000) | page, base}};
             for (int accept = -1; accept <= 1; ++accept)
                 for (size_t n = 0; n <= words; ++n)
                     compare_backend(source, start, n, accept);
@@ -1273,15 +1277,17 @@ static void check_compiled_chain_index(const char *path)
             if (stop == MP_CPU_UNSUPPORTED)
                 fprintf(stderr, "chain index: unsupported at guest +0x%llx\n",
                         (unsigned long long)(c.pc - TEXT));
+            const int present = seg == 1 && page < WORDS(expected) && expected[page] != 0xffff;
             if (seg == 1 && page == WORDS(expected)) {
                 assert(stop == MP_CPU_FAULT);
             } else {
-                assert(stop == MP_CPU_EXIT && c.x[0] == (seg == 1 ? expected[page] : 0xffffu));
+                const uint64_t slot = present ? base + page * 16384 + expected[page] : 0;
+                assert(stop == MP_CPU_EXIT && c.x[0] == slot);
             }
-            assert(m.reads == 1u + (seg == 1) && !m.writes && c.sp == start.sp);
+            assert(m.reads == 1u + (seg == 1) + present && !m.writes && c.sp == start.sp);
         }
     }
-    puts("CPU: compiled guest chain segment/page index, absent segment and denied page passed");
+    puts("CPU: compiled guest chain slot address, absent segment/page and denied page passed");
 }
 
 int main(int argc, char **argv)

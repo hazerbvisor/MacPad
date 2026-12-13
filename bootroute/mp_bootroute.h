@@ -1,0 +1,77 @@
+#ifndef MACPAD_MP_BOOTROUTE_H
+#define MACPAD_MP_BOOTROUTE_H
+
+#include "../bootsvc/mp_bootsvc.h"
+#include "../clockpage/mp_clockpage.h"
+#include "../guestargs/mp_entry.h"
+#include "../guestinit/mp_guestinit.h"
+#include "../guestprotect/mp_guestprotect.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct {
+    mp_image *loader, *app;     /* Fresh bootstrap loader, sealed import-free app. */
+    uint8_t *stack;
+    size_t stack_size;
+    uint64_t stack_base, sp;
+    mp_ipc_t *bus;
+    uint32_t kernel, pid, self_name, reply_name;
+    /* Both zero = unknown. Otherwise reserve a page-aligned EMPTY guest
+     * region. No backing cache bytes or address are supplied to the guest. */
+    uint64_t empty_base, empty_size;
+    uint64_t absolute, sleep;
+} mp_bootroute_config;
+
+typedef enum {
+    MP_ROUTE_LIMIT, MP_ROUTE_RESUME, MP_ROUTE_HANDOFF, /* resumable events */
+    MP_ROUTE_EXITED, MP_ROUTE_BAD_SERVICE, MP_ROUTE_UNSUPPORTED_SERVICE,
+    MP_ROUTE_BAD_HANDOFF, MP_ROUTE_FAULT, MP_ROUTE_UNSUPPORTED_INSN, MP_ROUTE_RETURN
+} mp_route_reason;
+
+typedef enum {
+    MP_ROUTE_NONE, MP_ROUTE_FETCH, MP_ROUTE_READ, MP_ROUTE_WRITE, MP_ROUTE_COPYOUT
+} mp_route_access;
+
+typedef struct {
+    mp_route_reason reason;
+    int app;                   /* Origin; handoff still belongs to loader. */
+    uint64_t pc;               /* SVC instruction, offending PC, or next PC at limit. */
+    uint64_t selector;         /* Full X16 for every SVC, even if rejected before decode. */
+    mp_route_access denied;
+    uint64_t address;          /* Guest-only; meaningful only if denied != NONE. */
+    size_t size;
+    mp_darwin_trap trap;       /* Decoded for a valid SVC, including unsupported. */
+} mp_bootroute_event;
+
+/* One stable, serialized session. All fields for observation only. */
+typedef struct {
+    mp_bootroute_config config;
+    mp_cpu cpu;
+    mp_guestprotect protection;
+    mp_guestinit ports;
+    mp_clockpage_t page;
+    mp_bootsvc_t services;
+    mp_darwin_guest process;
+    mp_bootroute_event event;
+    int entered, stopped;
+} mp_bootroute;
+
+/* Use a fresh output and disjoint, stable host storage. All mapped bytes,
+ * images, task IDs, stack and bus remain borrowed until close. Reserve the
+ * guest names in this task. Never copy or remap a live session. */
+int mp_bootroute_open(mp_bootroute *r, const mp_bootroute_config *config);
+void mp_bootroute_close(mp_bootroute *r);
+
+/* Run up to the next event with this instruction ceiling. A NULL backend is
+ * the interpreter. An optional trusted backend has the mp_cpu_backend contract.
+ * Consume each returned event before calling again. A terminal stop is sticky:
+ * the first error or guest exit survives all retries. NULL on invalid API use. */
+const mp_bootroute_event *mp_bootroute_next(mp_bootroute *r, size_t budget,
+                                             mp_cpu_backend backend, void *context);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+here=$(CDPATH='' cd "$(dirname "$0")" && pwd)
+root=$(CDPATH='' cd "$here/../.." && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+cd "$root"
+sh tests/fixtures/dyld-start/build.sh "$tmp" --transfer
+sh tests/fixtures/self-rebase-chain/build.sh "$tmp" --combined
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -pedantic ${CFLAGS:--O2} \
+    tests/bootcombined/main.c bootroute/mp_bootroute.c guestinit/mp_guestinit.c \
+    guestprotect/mp_guestprotect.c bootsvc/mp_bootsvc.c clockpage/mp_clockpage.c \
+    darwinabi/mp_darwin.c guestargs/mp_entry.c startup/mp_startup.c ipc/mp_ipc.c \
+    image/mp_image.c image/mp_chain_inventory.c cpu/mp_cpu.c -o "$tmp/check"
+"$tmp/check" "$tmp/mp-app" "$tmp/mp-app-padded" "$tmp/mp-chain" "$tmp/mp-chain-spaced"

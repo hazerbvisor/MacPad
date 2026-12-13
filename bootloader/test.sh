@@ -9,4 +9,5 @@ build() {
 }
 build inspect
 build test_profile
+build test_arm64e
 python3 -I -B test_profile.py "$tmp/inspect" "$tmp/test_profile" "$tmp"
