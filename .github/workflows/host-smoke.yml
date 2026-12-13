@@ -22,12 +22,11 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - run: make test
       - run: make clean && make test CC=clang CFLAGS='-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer'
-      - name: Verify translated ARM64 blocks and probe native JIT capability
+      - name: Verify statically translated ARM64 blocks and dispatch
         if: runner.os == 'macOS' && runner.arch == 'ARM64'
         run: |
           sh jitverify/test.sh
-          sh jitnative/test.sh
-          sh jitbench/test.sh
+          sh jitbench/test.sh --portable
   linked-arm64-app:
     runs-on: ubuntu-latest
     outputs:
@@ -56,6 +55,14 @@ jobs:
             done
           fi
           make test-linked CC=clang CFLAGS='-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer'
+      - name: Verify the full native test refuses a non-native host
+        shell: bash
+        run: |
+          make build/test-linked-native
+          rc=0
+          ./build/test-linked-native build/dynamic/mp-probe build/dynamic/libMacPadProbe.dylib > build/native-status.log 2>&1 || rc=$?
+          test "$rc" -eq 77
+          grep -F "no live JIT proof" build/native-status.log
       - name: Capture the linked app's translated block inputs
         id: replay_payload
         shell: bash

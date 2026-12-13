@@ -8,7 +8,7 @@
 | Ordinary iPad app | [Provisioning profiles](https://developer.apple.com/documentation/technotes/tn3125-inside-code-signing-provisioning-profiles) authorize entitlement claims. Adding a key to a project does not grant it. Apple's [Apple silicon guidance](https://developer.apple.com/documentation/apple-silicon/porting-just-in-time-compilers-to-apple-silicon) also distinguishes macOS-only APIs from iOS. |
 | Alternative browser engine | [BrowserEngineKit](https://developer.apple.com/documentation/browserenginekit/creating-browser-extensions-in-xcode) describes JIT for website scripts in a web content extension, subject to [specific eligibility](https://developer.apple.com/support/alternative-browser-engines/). That is not permission to translate macOS programs. |
 
-## Verification before timing
+## Separate native smoke test
 
 On an authorized native arm64 Mac, from the repository root:
 
@@ -17,13 +17,66 @@ sh cpu/test.sh
 sh jitnative/test.sh --require
 ```
 
-The second command must fail if the native backend is unavailable. Hosted CI always checks statically linked translated blocks on Apple Silicon and logs an explicit skip if live JIT is unavailable. A fallback, simulator run, or statically linked QEMU check is not a live JIT pass. Verify equal registers, PC, SP, flags, thread state and stop reasons at equivalent instruction boundaries, including unsupported instructions. Require a positive native execution count. Label this **arithmetic blocks**, not a whole-process speedup.
+The second command requires the native backend. Its 128 synthetic executions
+check arithmetic and register state at a guest store fault. They do **not**
+run the linked guest below. Hosted CI runs the portable checks only; it does not retry native execution. A green workflow alone is not live JIT evidence.
 
-## Compare translated blocks inside a linked app
+## Linked guest: two different tests
 
-The hosted linked-app check builds the original SDK-free Mach-O executable and its private library, captures exact arithmetic blocks while interpreting, and checks the handoff digest. On Apple Silicon it re-captures the same sequence, uses the emitter to produce normal assembly source before execution, and links it into the test host. The test runs each translated block and compares registers and stack pointer with the interpreter at that boundary. Guest branches and memory operations still use the interpreter. The full probe must return 42 under the same constructor and argument checks; any missing translation fails the replay test even if interpreter fallback produces the correct app result.
+Both tests use the [original SDK-free fixture](../fixtures/dynamic/README.md):
+`mp-probe` and `libMacPadProbe.dylib`. The host harness maps both as guest data.
+Never launch the images as host processes or load the library into the host.
+The interpreter still handles guest branches and memory operations.
 
-See [build and replay commands](../fixtures/dynamic/README.md). This is end-to-end translation verification, not live JIT, a performance result, or a macOS desktop boot.
+**Offline replay (hosted CI).** Linux links the images and captures guest
+arithmetic blocks in `blocks.hex`. The arm64 Mac job verifies the handoff
+receipt, reproduces the trace, then runs `make test-linked-replay`. This links
+the translated blocks into the test runner **before** execution. Omitting a
+required block must fail even if the interpreter could produce the right answer.
+This is not live JIT.
+
+**Live JIT (optional physical Mac test).** Use a native arm64 macOS process on
+Apple silicon, not Rosetta, arm64e, a simulator or an iPad. The
+[backend](../jitnative/mp_native.c) requires an already permitted `MAP_JIT`
+mapping and per-thread JIT write protection. Apple's [platform guide](https://developer.apple.com/documentation/apple-silicon/porting-just-in-time-compilers-to-apple-silicon)
+notes that the write-protection API used here is incompatible with a JIT
+callback allowlist. If the host policy does not permit this path, stop.
+This test does not request or change permissions.
+
+From a fresh checkout with a C11 compiler, Clang, LLVM LLD and Python 3:
+
+```sh
+set -eu
+make test-linked
+build/test-linked --capture build/blocks.hex build/dynamic/mp-probe build/dynamic/libMacPadProbe.dylib
+digest=$(python3 fixtures/dynamic/handoff.py pack build/dynamic build/blocks.hex build/jit-replay-payload)
+python3 fixtures/dynamic/handoff.py verify build/jit-replay-payload "$digest"
+make test-linked-native JIT_REPLAY_PAYLOAD=build/jit-replay-payload
+```
+
+The last command compiles the [harness](../tests/dynamic/main.c) with
+`MP_LINKED_NATIVE`. It reads only the two Mach-O files, **not** `blocks.hex`.
+An existing verified handoff from the same revision also works: run only
+the last command. For an unsupported host the runner `build/test-linked-native`
+exits **77** with “no live JIT proof”; `make` reports a nonzero failure, not
+necessarily 77. Do not count a skip or interpreter fallback as a pass.
+
+Record the commit, Mac model, macOS build, toolchain and complete output.
+A pass requires all of the following:
+
+- The guest returns **42** only with the right arguments and one initializer
+  run. Invalid arguments return 64; zero or repeated initialization returns
+  65. A missing library is reported by install name.
+- Each eligible arithmetic call agrees with the interpreter on X0–X30 and
+  SP. The translated block preserves PC, NZCV and TPIDR_EL0; the dispatcher
+  advances PC. Native executions must equal all calls and the sum of warm and cold slot counts, with zero declines and rejections.
+- Require exit zero **and** the final `PASS: N live JIT blocks matched` line.
+  The current LLVM 21 fixture trace has **15 calls** across all cases, **7**
+  distinct blocks. Compare N with the capture for the same build, not a fixed
+  linker-independent count. The capture alone proves no native execution.
+
+The differential check runs two paths for comparison. It neither measures
+a speedup nor establishes iPad JIT, Apple's dyld or a macOS desktop.
 
 ## Timing protocol (not a measured result)
 

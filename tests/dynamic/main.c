@@ -3,6 +3,12 @@
 #include "mp_image.h"
 #include "mp_link.h"
 #include "mp_startup.h"
+#if defined(MP_LINKED_REPLAY) && defined(MP_LINKED_NATIVE)
+#error choose one linked probe backend
+#endif
+#ifdef MP_LINKED_NATIVE
+#include "mp_native.h"
+#endif
 #ifdef MP_LINKED_REPLAY
 #include "mp_replay.h"
 #endif
@@ -28,6 +34,12 @@ typedef struct {
     int trace_failed;
 #ifdef MP_LINKED_REPLAY
     mp_replay_stats replay;
+#endif
+#ifdef MP_LINKED_NATIVE
+    mp_native *native;
+#endif
+#if defined(MP_LINKED_REPLAY) || defined(MP_LINKED_NATIVE)
+    size_t backend_calls, declined;
     int compare_failed;
 #endif
 } run_context;
@@ -135,11 +147,17 @@ static int capture_block(void *opaque, mp_cpu *unused, const uint8_t *text, size
     return 0; /* Capture uses the reference interpreter for every block. */
 }
 
-#ifdef MP_LINKED_REPLAY
-static int compare_replay(void *opaque, mp_cpu *cpu, const uint8_t *text, size_t length) {
+#if defined(MP_LINKED_REPLAY) || defined(MP_LINKED_NATIVE)
+static int compare_backend(void *opaque, mp_cpu *cpu, const uint8_t *text, size_t length) {
     run_context *ctx = opaque;
     mp_cpu interpreted = *cpu, compiled = *cpu;
-    if (mp_replay_backend(&ctx->replay, &compiled, text, length) != 1) return 0;
+    ++ctx->backend_calls;
+#ifdef MP_LINKED_NATIVE
+    const int executed = mp_native_backend(ctx->native, &compiled, text, length);
+#else
+    const int executed = mp_replay_backend(&ctx->replay, &compiled, text, length);
+#endif
+    if (executed != 1) { ++ctx->declined; return 0; }
     if (mp_cpu_run(&interpreted, text, length, cpu->pc, length / 4) != MP_CPU_LIMIT ||
         memcmp(compiled.x, interpreted.x, sizeof compiled.x) != 0 ||
         compiled.sp != interpreted.sp || compiled.pc != cpu->pc ||
@@ -157,13 +175,13 @@ static int compare_replay(void *opaque, mp_cpu *cpu, const uint8_t *text, size_t
 
 static int execute(run_context *ctx, mp_cpu *state, const char *stage) {
     mp_cpu_backend backend = ctx->trace ? capture_block : NULL;
-#ifdef MP_LINKED_REPLAY
-    if (!backend) backend = compare_replay;
+#if defined(MP_LINKED_REPLAY) || defined(MP_LINKED_NATIVE)
+    if (!backend) backend = compare_backend;
 #endif
     const mp_cpu_stop stop = mp_cpu_run_mapped_with_backend(
         state, INSN_BUDGET, fetch_guest, read_guest, write_guest, ctx, backend, ctx);
     if (ctx->trace_failed) return 0;
-#ifdef MP_LINKED_REPLAY
+#if defined(MP_LINKED_REPLAY) || defined(MP_LINKED_NATIVE)
     if (ctx->compare_failed) return 0;
 #endif
     if (stop == MP_CPU_EXIT) return 1;
@@ -245,17 +263,36 @@ static int test_pair(run_context *ctx) {
 }
 
 int main(int argc, char **argv) {
+#if defined(MP_LINKED_REPLAY) || defined(MP_LINKED_NATIVE)
+    const int capture = 0;
+    if (argc != 3) {
+        fputs("usage: linked backend probe MP_PROBE LIBMACPADPROBE (no capture mode)\n", stderr);
+        return 2;
+    }
+#else
     const int capture = argc == 5 && strcmp(argv[1], "--capture") == 0;
     if (argc != 3 && !capture) {
         fputs("usage: test-linked [--capture BLOCKS_HEX] MP_PROBE LIBMACPADPROBE\n", stderr);
         return 2;
     }
+#endif
     run_context *ctx = calloc(1, sizeof *ctx);
     uint8_t *a = NULL, *b = NULL;
     size_t an = 0, bn = 0;
     int result = 1;
     if (ctx && capture) ctx->trace = fopen(argv[2], "wb");
     const int app_arg = capture ? 3 : 1;
+#ifdef MP_LINKED_NATIVE
+    if (ctx && !capture) {
+        ctx->native = mp_native_create();
+        if (!ctx->native) {
+            fprintf(stderr, "linked native JIT unavailable: %s (no live JIT proof)\n",
+                    mp_native_unavailable_reason());
+            free(ctx);
+            return 77;
+        }
+    }
+#endif
     if (ctx && capture && !ctx->trace) {
         fputs("unable to write arithmetic block capture\n", stderr);
     } else if (!ctx || !load_file(argv[app_arg], &a, &an)) {
@@ -283,6 +320,28 @@ int main(int argc, char **argv) {
         }
 #endif
     }
+#ifdef MP_LINKED_NATIVE
+    if (ctx && ctx->native) {
+        const uint64_t native = mp_native_run_count(ctx->native);
+        const uint64_t hits = mp_native_hit_count(ctx->native);
+        const uint64_t misses = mp_native_miss_count(ctx->native);
+        const uint64_t rejected = mp_native_reject_count(ctx->native);
+        if (!result && !ctx->compare_failed && !ctx->declined &&
+            native > 0 && native == ctx->backend_calls && hits <= native &&
+            misses == native - hits && !rejected) {
+            printf("PASS: %llu live JIT blocks matched the interpreter in the linked guest (macOS host only)\n",
+                   (unsigned long long)native);
+            printf("native slot counts: warm=%llu cold=%llu rejected=%llu\n",
+                   (unsigned long long)hits, (unsigned long long)misses,
+                   (unsigned long long)rejected);
+        } else {
+            fprintf(stderr, "linked native JIT did not pass: calls=%zu declined=%zu native=%llu\n",
+                    ctx->backend_calls, ctx->declined, (unsigned long long)native);
+            result = 1;
+        }
+        mp_native_destroy(ctx->native);
+    }
+#endif
     if (ctx) {
         if (ctx->trace && fclose(ctx->trace) != 0) result = 1;
         if (capture && !result) printf("Captured %zu arithmetic blocks\n", ctx->traced);

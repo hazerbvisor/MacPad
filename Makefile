@@ -1,7 +1,7 @@
 CC ?= cc
 CFLAGS ?= -O2
 WARNINGS = -std=c11 -Wall -Wextra -Werror -pedantic
-COMPONENTS = cpu loader ipc scheduler mailbox guestdata instrumentation startup surfaces image linking jitcache jitverify jitreplay
+COMPONENTS = cpu loader ipc scheduler mailbox guestdata instrumentation startup surfaces image linking jitcache jitverify jitreplay guestfs services cachemeta guestinput jitnative
 INCLUDES = $(addprefix -I,$(COMPONENTS) demo)
 SOURCES = smoke/main.c demo/mp_demo.c cpu/mp_cpu.c loader/mp_macho.c loader/mp_fixture.c ipc/mp_ipc.c scheduler/mp_scheduler.c mailbox/mp_mailbox.c guestdata/mp_guestdata.c instrumentation/mp_trace.c
 HEADERS = $(foreach dir,$(COMPONENTS) demo,$(wildcard $(dir)/*.h))
@@ -14,10 +14,10 @@ demo: build/macpad-smoke
 	./build/macpad-smoke
 trace: build/macpad-smoke
 	@./build/macpad-smoke --trace
-test: demo
+test: demo test-guest-launch
 	@set -e; for dir in $(COMPONENTS); do sh "$$dir/test.sh"; done
 clean:
-	rm -f build/macpad-smoke build/test-linked
+	rm -f build/macpad-smoke build/test-linked build/test-linked-native build/test-guest-launch
 
 LINKED_INCLUDES = -Icpu -Iimage -Ilinking -Istartup
 LINKED_SOURCES = tests/dynamic/main.c cpu/mp_cpu.c image/mp_image.c linking/mp_link.c startup/mp_startup.c
@@ -40,3 +40,22 @@ test-linked-replay:
 	  $(CC) $(CFLAGS) $(WARNINGS) -DMP_LINKED_REPLAY $(LINKED_INCLUDES) -Ijitreplay \
 	    $(LINKED_SOURCES) jitreplay/mp_replay.c "$$tmp/replay-blocks.S" "$$tmp/replay-table.c" -o "$$tmp/test-linked-replay"; \
 	  "$$tmp/test-linked-replay" "$(JIT_REPLAY_PAYLOAD)/mp-probe" "$(JIT_REPLAY_PAYLOAD)/libMacPadProbe.dylib"
+
+NATIVE_LINKED_SOURCES = $(LINKED_SOURCES) jitnative/mp_native.c jitcache/mp_jitcache.c
+NATIVE_LINKED_HEADERS = $(LINKED_HEADERS) $(wildcard jitnative/*.h jitcache/*.h)
+.PHONY: test-linked-native
+build/test-linked-native: $(NATIVE_LINKED_SOURCES) $(NATIVE_LINKED_HEADERS) Makefile
+	mkdir -p build
+	$(CC) $(CFLAGS) $(WARNINGS) -DMP_LINKED_NATIVE $(LINKED_INCLUDES) -Ijitnative -Ijitcache $(NATIVE_LINKED_SOURCES) -o $@
+test-linked-native: build/test-linked-native
+	./build/test-linked-native "$(JIT_REPLAY_PAYLOAD)/mp-probe" "$(JIT_REPLAY_PAYLOAD)/libMacPadProbe.dylib"
+
+
+GUEST_LAUNCH_SOURCES = tests/guestlaunch/main.c cpu/mp_cpu.c guestdata/mp_guestdata.c guestfs/mp_guestfs.c ipc/mp_ipc.c scheduler/mp_scheduler.c services/mp_services.c
+GUEST_LAUNCH_HEADERS = $(wildcard cpu/*.h guestdata/*.h guestfs/*.h ipc/*.h scheduler/*.h services/*.h)
+.PHONY: test-guest-launch
+build/test-guest-launch: $(GUEST_LAUNCH_SOURCES) $(GUEST_LAUNCH_HEADERS) Makefile
+	mkdir -p build
+	$(CC) $(CFLAGS) $(WARNINGS) -Icpu -Iguestdata -Iguestfs -Iipc -Ischeduler -Iservices $(GUEST_LAUNCH_SOURCES) -o $@
+test-guest-launch: build/test-guest-launch
+	./build/test-guest-launch

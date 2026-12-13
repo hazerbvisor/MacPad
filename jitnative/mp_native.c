@@ -8,11 +8,11 @@
 #include <TargetConditionals.h>
 #endif
 
-static _Thread_local const char *reason = "native runner requires Apple Silicon macOS";
+static _Thread_local const char *reason = "native runner not requested";
 const char *mp_native_unavailable_reason(void) { return reason; }
 
-#if defined(__APPLE__) && TARGET_OS_OSX && defined(__aarch64__) && !defined(__arm64e__)
-#include "mp_jitcache.h"
+#if defined(__APPLE__) && TARGET_OS_OSX && !TARGET_OS_SIMULATOR && !TARGET_OS_MACCATALYST && defined(__aarch64__) && !defined(__arm64e__)
+#include "slot_plan.h"
 
 #include <libkern/OSCacheControl.h>
 #include <pthread.h>
@@ -20,17 +20,9 @@ const char *mp_native_unavailable_reason(void) { return reason; }
 #include <string.h>
 #include <sys/mman.h>
 
-enum { MAX_TEXT = 64 * 4, MAX_CODE = 4096, NATIVE_SLOTS = 8 };
-typedef struct {
-    size_t key_size;
-    uint8_t key[MAX_TEXT];
-} native_slot;
 struct mp_native {
     void *mapping;
-    native_slot slots[NATIVE_SLOTS];
-    mp_jitcache_t cache;
-    size_t next_slot;
-    uint64_t runs;
+    native_slots table;
     pthread_t owner;
 };
 
@@ -48,7 +40,8 @@ mp_native *mp_native_create(void) {
         free(n);
         return NULL;
     }
-    mp_jitcache_init(&n->cache);
+    mp_jitcache_init(&n->table.cache);
+    reason = "";
     n->owner = pthread_self();
     return n;
 }
@@ -61,45 +54,49 @@ void mp_native_destroy(mp_native *n) {
 
 int mp_native_backend(void *opaque, mp_cpu *cpu, const uint8_t *text, size_t length) {
     mp_native *n = opaque;
-    if (!n || !cpu || !text || !length || length > MAX_TEXT ||
-        !pthread_equal(n->owner, pthread_self()))
+    if (!n || !pthread_equal(n->owner, pthread_self())) return 0;
+    slot_plan plan;
+    if (!cpu || !plan_slot(&n->table, text, length, &plan)) {
+        increment(&n->table.rejects);
         return 0;
-    size_t slot = 0;
-    while (slot < NATIVE_SLOTS &&
-           (n->slots[slot].key_size != length || memcmp(n->slots[slot].key, text, length))) ++slot;
-    if (slot == NATIVE_SLOTS) {
-        slot = n->next_slot;
-        const uint8_t *emitted = NULL;
-        const size_t count = mp_jitcache_get(&n->cache, 0, text, length, &emitted);
-        if (!count || count > MAX_CODE || !emitted) return 0;
+    }
+    uint8_t *const target = (uint8_t *)n->mapping + plan.index * MAX_CODE;
+    if (plan.bytes) {
         /* This scope is single-owner and contains only the fixed buffer copy.
            It does not execute guest code or call fixture callbacks while open. */
-        uint8_t *const target = (uint8_t *)n->mapping + slot * MAX_CODE;
         pthread_jit_write_protect_np(0);
-        memcpy(target, emitted, count);
+        memcpy(target, plan.emitted, plan.bytes);
         pthread_jit_write_protect_np(1);
-        sys_icache_invalidate(target, count);
-        memcpy(n->slots[slot].key, text, length);
-        n->slots[slot].key_size = length;
-        n->next_slot = (slot + 1) % NATIVE_SLOTS;
+        sys_icache_invalidate(target, plan.bytes);
+        publish_slot(&n->table, plan.index, text, length);
     }
     void (*entry)(mp_cpu *);
-    _Static_assert(sizeof entry == sizeof n->mapping, "unexpected host function pointer layout");
-    const void *target = (uint8_t *)n->mapping + slot * MAX_CODE;
+    _Static_assert(sizeof entry == sizeof target, "unexpected host function pointer layout");
     memcpy(&entry, &target, sizeof entry);
     entry(cpu);
-    if (n->runs != UINT64_MAX) ++n->runs;
+    increment(&n->table.runs);
+    increment(plan.bytes ? &n->table.misses : &n->table.hits);
     return 1;
 }
 
-uint64_t mp_native_run_count(const mp_native *n) {
-    return n ? n->runs : 0;
+static int owned(const mp_native *n) {
+    return n && pthread_equal(n->owner, pthread_self());
 }
+uint64_t mp_native_run_count(const mp_native *n) { return owned(n) ? n->table.runs : 0; }
+uint64_t mp_native_hit_count(const mp_native *n) { return owned(n) ? n->table.hits : 0; }
+uint64_t mp_native_miss_count(const mp_native *n) { return owned(n) ? n->table.misses : 0; }
+uint64_t mp_native_reject_count(const mp_native *n) { return owned(n) ? n->table.rejects : 0; }
 #else
-mp_native *mp_native_create(void) { return NULL; }
+mp_native *mp_native_create(void) {
+    reason = "native runner requires an arm64 Apple Silicon macOS process";
+    return NULL;
+}
 void mp_native_destroy(mp_native *n) { (void)n; }
 int mp_native_backend(void *n, mp_cpu *cpu, const uint8_t *text, size_t length) {
     (void)n; (void)cpu; (void)text; (void)length; return 0;
 }
 uint64_t mp_native_run_count(const mp_native *n) { (void)n; return 0; }
+uint64_t mp_native_hit_count(const mp_native *n) { (void)n; return 0; }
+uint64_t mp_native_miss_count(const mp_native *n) { (void)n; return 0; }
+uint64_t mp_native_reject_count(const mp_native *n) { (void)n; return 0; }
 #endif

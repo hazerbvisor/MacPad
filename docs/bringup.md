@@ -30,9 +30,13 @@ Run `make test` or the iPad **Run guest self-test** to exercise both paths. The 
 
 The original [fixture reader](../loader/README.md) stays separate. `make test-linked` compiles and links an original SDK-free ARM64 Mach-O executable and its private dylib. The host harness maps both images, applies classic pointer rebases and eager binds, seals read-only data, builds the guest argument frame, and checks that an external call returns 42 only with correct arguments and exactly one initializer run. It also checks a missing dependency by install name. [Fixture source and build requirements](../fixtures/dynamic/README.md).
 
+The [linked translation checks](jit-verification.md#linked-guest-two-different-tests) use this same pair. Hosted replay links translated arithmetic ahead of time. A separate local test requires live JIT on an already authorized Apple silicon Mac. Neither result advances the guest loader beyond this probe.
+
 This harness deliberately calls the initializer and LC_MAIN entry itself. It does **not** run Apple's dyld. The next loader proof is a handoff to one authorized guest build's actual dyld at its own entry, not another direct LC_MAIN call. Match the build's cache UUID and CPU subtype; characterize chained fixups, TLS and required guest services without importing Apple binaries into the repository. Resolve one system dependency, and require an explicit failure for a missing or mismatched cache.
 
 ### 3. Darwin services and real init
+
+`make test-guest-launch` runs the original two-task startup fixture that reads a private in-memory configuration, discovers a named service, delivers one byte and wakes the receiving task. An unknown name faults the requesting fixture, and the port is revoked when either task exits or faults. This fixture uses custom service numbers and cannot start `launchd`; it tests the boundaries that a future Darwin compatibility layer will need.
 
 Replace the synthetic register protocol at the guest ABI boundary. Model [Mach messages](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/mach/message.h), task-local port names, transferable rights, descriptor lifetimes, replies and timeouts. Implement the virtual files, descriptors, clocks, waits, threads and process lifecycle needed by the selected guest. A guest process must remain a virtual task, not a request to spawn an iPadOS process.
 
@@ -50,6 +54,6 @@ Use the [iPad checklist](../ipad/README.md) for the host probe and fixture first
 
 On a physical iPad, demonstrate guest login, Finder and Dock as distinct guest processes. Launch Terminal from Finder, run `printf 'MacPad %d\n' 42` and verify the output line, switch windows, close Terminal, background and resume, then reopen it. Check cancellation and a clean second session without leaked tasks or surfaces. Repeat cold and warm runs using the [measurement protocol](architecture.md#performance-and-provenance); record failures and peak memory alongside timings.
 
-Keep the interpreter as the reference. Use JIT only where already permitted; otherwise mark it **not tested**. Compare instruction-boundary state, faults and outputs before timing. Byte emission alone is not JIT execution. Use only trusted fixtures and guest software you have permission to use. Keep guest images, caches, credentials and personal traces out of the repository and CI artifacts.
+Keep the interpreter as the reference. Use JIT only where already permitted; otherwise mark it **not tested**. Compare instruction-boundary state, faults and outputs before timing. Byte emission alone is not JIT execution. Use only trusted fixtures and guest software you have permission to use. Keep Apple guest images, system caches, credentials and personal traces out of the repository and CI artifacts. Only the self-authored probe pair and its arithmetic capture are transferred between the linked-test jobs.
 
 The diagnostic app can show a 2×2 pixel grid produced by guest ARM64 stores and copied through the surface queue. This verifies guest-to-host pixel transfer, not a Metal drawable driven by the guest or a WindowServer session.
