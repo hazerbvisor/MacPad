@@ -1,0 +1,217 @@
+#include "mp_cpu.h"
+
+#include <stdbool.h>
+#include <string.h>
+
+_Static_assert(offsetof(mp_cpu, x) == 0 && offsetof(mp_cpu, sp) == 31 * 8,
+               "ARM64 emitter requires contiguous 64-bit guest register slots");
+
+enum opcode {
+    MOVE_WIDE, MOVE_REG, ARITH_IMM, ARITH_REG, NOP,
+    BRANCH, COMPARE_BRANCH, RETURN, SERVICE, UNKNOWN
+};
+enum { BLOCK_LIMIT = 64, ZERO = 31, TEMP = 9, RHS = 10 };
+
+static uint32_t read_word(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static enum opcode decode(uint32_t w)
+{
+    if ((w & 0x1f800000u) == 0x12800000u) {
+        if (((w >> 29) & 3) == 1 || ((w >> 31) == 0 && ((w >> 22) & 1)))
+            return UNKNOWN;
+        return MOVE_WIDE;
+    }
+    if ((w & 0x7fe0ffe0u) == 0x2a0003e0u) return MOVE_REG;
+    if ((w & 0x3f800000u) == 0x11000000u) return ARITH_IMM;
+    if ((w & 0x3fe0fc00u) == 0x0b000000u) return ARITH_REG;
+    if (w == 0xd503201fu) return NOP;
+    if ((w & 0xfc000000u) == 0x14000000u) return BRANCH;
+    if ((w & 0x7e000000u) == 0x34000000u) return COMPARE_BRANCH;
+    if (w == 0xd65f03c0u) return RETURN;
+    if (w == 0xd4001001u) return SERVICE;
+    return UNKNOWN;
+}
+
+static bool arithmetic(enum opcode op)
+{
+    return op == MOVE_WIDE || op == MOVE_REG || op == ARITH_IMM ||
+           op == ARITH_REG || op == NOP;
+}
+
+static uint64_t reg(const mp_cpu *c, unsigned r)
+{
+    return r == ZERO ? 0 : c->x[r];
+}
+
+static uint64_t narrowed(uint64_t value, uint32_t w)
+{
+    return (w >> 31) != 0 ? value : value & UINT32_MAX;
+}
+
+static void interpret(mp_cpu *c, uint32_t w, enum opcode op)
+{
+    const unsigned d = w & 31, n = (w >> 5) & 31, m = (w >> 16) & 31;
+    uint64_t v;
+    if (op == NOP) return;
+    if (op == MOVE_WIDE) {
+        unsigned shift = ((w >> 21) & 3) * 16;
+        v = (uint64_t)((w >> 5) & 65535) << shift;
+        if (((w >> 29) & 3) == 0) v = ~v;
+        if (((w >> 29) & 3) == 3)
+            v |= reg(c, d) & ~(UINT64_C(65535) << shift);
+    } else if (op == MOVE_REG) {
+        v = reg(c, m);
+    } else {
+        bool imm = op == ARITH_IMM;
+        uint64_t lhs = imm && n == ZERO ? c->sp : reg(c, n);
+        unsigned shift = (w & (1u << 22)) ? 12 : 0;
+        uint64_t rhs = imm ? ((uint64_t)((w >> 10) & 4095) << shift) : reg(c, m);
+        v = (w & (1u << 30)) ? lhs - rhs : lhs + rhs;
+    }
+    if (d != ZERO) c->x[d] = narrowed(v, w);
+    else if (op == ARITH_IMM) c->sp = narrowed(v, w);
+}
+
+/* Sign extension in unsigned arithmetic avoids shifting a negative value. */
+static uint64_t displacement(uint32_t imm, unsigned bits)
+{
+    uint64_t sign = UINT64_C(1) << (bits - 1);
+    return (((uint64_t)imm ^ sign) - sign) * 4;
+}
+
+mp_cpu_stop mp_cpu_run_with_backend(mp_cpu *cpu, const uint8_t *text, size_t size,
+                                    uint64_t guest_base, size_t budget,
+                                    mp_cpu_backend backend, void *context)
+{
+    if (!cpu || !text || !size || (size & 3) || (guest_base & 3) ||
+        size > UINT64_MAX - guest_base)
+        return MP_CPU_FAULT;
+
+    while (budget) {
+        if (cpu->pc < guest_base || (cpu->pc & 3) || cpu->pc - guest_base >= size)
+            return MP_CPU_FAULT;
+        size_t offset = (size_t)(cpu->pc - guest_base);
+        uint32_t w = read_word(text + offset);
+        enum opcode op = decode(w);
+        if (arithmetic(op)) {
+            size_t count = 1;
+            if (backend) {
+                while (count < BLOCK_LIMIT && count < budget &&
+                       count < (size - offset) / 4 &&
+                       arithmetic(decode(read_word(text + offset + count * 4))))
+                    ++count;
+                mp_cpu result = *cpu;
+                if (backend(context, &result, text + offset, count * 4) == 1) {
+                    result.pc = cpu->pc + count * 4;
+                    *cpu = result;
+                    budget -= count;
+                    continue;
+                }
+            }
+            for (size_t i = 0; i < count; ++i) {
+                w = read_word(text + offset + i * 4);
+                interpret(cpu, w, decode(w));
+            }
+            cpu->pc += count * 4;
+            budget -= count;
+            continue;
+        }
+        --budget;
+        switch (op) {
+        case SERVICE:
+            cpu->pc += 4;
+            return MP_CPU_SVC;
+        case RETURN:
+            if (cpu->x[30] == 0) return MP_CPU_EXIT;
+            cpu->pc = cpu->x[30];
+            break;
+        case BRANCH:
+            cpu->pc += displacement(w & 0x03ffffffu, 26);
+            break;
+        case COMPARE_BRANCH: {
+            bool nonzero = narrowed(reg(cpu, w & 31), w) != 0;
+            bool cbnz = (w & (1u << 24)) != 0;
+            cpu->pc += nonzero == cbnz
+                       ? displacement((w >> 5) & 0x7ffffu, 19) : 4;
+            break;
+        }
+        default:
+            return MP_CPU_UNSUPPORTED;
+        }
+    }
+    return MP_CPU_LIMIT;
+}
+
+mp_cpu_stop mp_cpu_run(mp_cpu *cpu, const uint8_t *text, size_t size,
+                       uint64_t guest_base, size_t budget)
+{
+    return mp_cpu_run_with_backend(cpu, text, size, guest_base, budget, NULL, NULL);
+}
+
+/* AArch64 code generator. The generated leaf receives the register bank in X0.
+   Every offset is a register slot, never a guest pointer. Only caller-saved
+   X9/X10 are used as temporaries. No branch or trap is copied from the input. */
+struct writer { uint8_t *out; size_t used; };
+
+static void emit(struct writer *wr, uint32_t word)
+{
+    if (wr->out) {
+        for (unsigned i = 0; i < 4; ++i)
+            wr->out[wr->used + i] = (uint8_t)(word >> (8 * i));
+    }
+    wr->used += 4;
+}
+
+static void load_slot(struct writer *wr, unsigned dst, unsigned slot,
+                      bool use_sp, bool wide)
+{
+    if (slot == ZERO && !use_sp)
+        emit(wr, 0xd2800000u | dst); /* movz xD, #0 */
+    else if (wide)
+        emit(wr, 0xf9400000u | (slot << 10) | dst); /* ldr xD, [x0, #slot*8] */
+    else
+        emit(wr, 0xb9400000u | (slot << 11) | dst); /* ldr wD, [x0, #slot*8] */
+}
+
+static size_t translate(const uint8_t *text, size_t size, uint8_t *out)
+{
+    struct writer wr = {out, 0};
+    emit(&wr, 0xd503245fu); /* bti c (hint on pre-BTI CPUs) */
+    for (size_t off = 0; off < size; off += 4) {
+        uint32_t w = read_word(text + off);
+        enum opcode op = decode(w);
+        unsigned d = w & 31, n = (w >> 5) & 31, m = (w >> 16) & 31;
+        if (!arithmetic(op)) return 0;
+        if (op == NOP || (d == ZERO && op != ARITH_IMM)) continue;
+        if (op == MOVE_WIDE) {
+            if (((w >> 29) & 3) == 3) load_slot(&wr, TEMP, d, false, true);
+            emit(&wr, (w & ~31u) | TEMP);
+        } else if (op == MOVE_REG) {
+            load_slot(&wr, TEMP, m, false, (w >> 31) != 0);
+        } else if (op == ARITH_IMM) {
+            load_slot(&wr, TEMP, n, true, true);
+            emit(&wr, (w & ~1023u) | (TEMP << 5) | TEMP);
+        } else {
+            load_slot(&wr, TEMP, n, false, true);
+            load_slot(&wr, RHS, m, false, true);
+            emit(&wr, (w & ~0x001f03ffu) | (RHS << 16) | (TEMP << 5) | TEMP);
+        }
+        emit(&wr, 0xf9000000u | (d << 10) | TEMP); /* str x9, [x0, #d*8] */
+    }
+    emit(&wr, 0xd65f03c0u); /* ret */
+    return wr.used;
+}
+
+size_t mp_cpu_emit_arm64(const uint8_t *text, size_t size, uint8_t *output,
+                         size_t capacity)
+{
+    if (!text || !size || size > BLOCK_LIMIT * 4 || (size & 3)) return 0;
+    size_t bytes = translate(text, size, NULL);
+    if (!output) return bytes;
+    if (!bytes || bytes > capacity) return 0;
+    return translate(text, size, output);
+}

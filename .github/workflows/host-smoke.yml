@@ -1,0 +1,28 @@
+name: Host smoke tests
+on:
+  push:
+    branches: [main, "feat/macpad-runtime-*"]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: make test
+      - run: make clean && make test CC=clang CFLAGS='-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer'
+  ipad-build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: sh ipad/check.sh
+      - run: xcodebuild -project ipad/MacPad.xcodeproj -scheme MacPad -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build

@@ -1,0 +1,51 @@
+#ifndef MACPAD_CPU_H
+#define MACPAD_CPU_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* X31 is SP or the zero register depending on the encoding. */
+typedef struct {
+    uint64_t x[31], sp, pc;
+} mp_cpu;
+
+typedef enum {
+    MP_CPU_SVC,          /* svc #0x80: PC now points past the instruction. */
+    MP_CPU_EXIT,         /* ret x30: synthetic return to the fixture host. */
+    MP_CPU_LIMIT,        /* Instruction budget consumed. Resume from pc. */
+    MP_CPU_FAULT,        /* Bad alignment, span, or instruction fetch. */
+    MP_CPU_UNSUPPORTED   /* Instruction outside the implemented subset. */
+} mp_cpu_stop;
+
+/* Execute at most budget instructions in a contiguous little-endian text
+   mapping. No guest pointers are interpreted as host pointers. This fixture
+   engine is NOT a full CPU: see README.md for supported instructions. */
+mp_cpu_stop mp_cpu_run(mp_cpu *cpu, const uint8_t *text, size_t size,
+                       uint64_t guest_base, size_t budget);
+
+/* Optional host-controlled accelerator. Each callback is given one straight-
+   line block of validated arithmetic instructions, excluding control flow.
+   Return 1 after applying the block to x and sp only, or return 0 for a
+   transparent interpreter fallback. The engine owns pc and the budget. */
+typedef int (*mp_cpu_backend)(void *context, mp_cpu *state, const uint8_t *text,
+                              size_t size);
+mp_cpu_stop mp_cpu_run_with_backend(mp_cpu *cpu, const uint8_t *text, size_t size,
+                                    uint64_t guest_base, size_t budget,
+                                    mp_cpu_backend backend, void *context);
+
+/* Translate one straight-line block to a position-independent AArch64 leaf
+   with ABI void(mp_cpu *). Writes ordinary, non-executable data only.
+   Set output to NULL to measure. Returns 0 on invalid input or insufficient
+   capacity; the output buffer is not modified on failure. Do not overlap
+   source and destination buffers. */
+size_t mp_cpu_emit_arm64(const uint8_t *text, size_t size, uint8_t *output,
+                         size_t capacity);
+
+#ifdef __cplusplus
+}
+#endif
+#endif
