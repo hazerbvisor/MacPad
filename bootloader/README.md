@@ -74,9 +74,16 @@ For subtype 0x80000002 the CLI separately prints `userland24-issues` and
 read-only slot census is structurally possible. It does not clear any runtime
 blocker. Bits: 1 identity/header/entry, 2 layout, 4 table, 8 pointer format or
 page shape, 16 page start, 32 unknown, duplicate or missized auxiliary command
-envelope. The expected order, protection flags, disjoint ranges and declared
-file-backed data sections matter. Multi-start lists are not supported.
-Extra command payloads, signatures and cache membership are **not** verified.
+or invalid declared table range. The expected order, protection flags,
+disjoint ranges and declared file-backed data sections matter. Multi-start lists are not supported.
+For declared [linkedit blobs](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/EXTERNAL_HEADERS/mach-o/loader.h#L1188-L1202)
+and [symbol tables](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/EXTERNAL_HEADERS/mach-o/loader.h#L917-L1031),
+nonempty spans must be disjoint from one another and the chained fixups,
+and must fit in the file-backed LINKEDIT bytes of this slice. Dynamic symbol
+group indices are bounded by the symbol count. An invalid auxiliary command
+stops the ARM64e starts-table read (bits 32, 4 and 8). No auxiliary payload is
+loaded. Command presence, payload semantics, signatures and cache membership
+are **not** verified.
 
 For explicit immutable local buffers only, `mp_bootloader_count_arm64e` reparses
 the metadata, requires one ARM-family candidate, walks strictly forward within

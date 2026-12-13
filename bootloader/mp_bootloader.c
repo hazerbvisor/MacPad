@@ -15,6 +15,10 @@ typedef struct {
 typedef struct {
     uint64_t text_vm, text_size, text_file;
     int text, link, id, version, thread, uuid, code;
+    /* Five linkedit_data blobs, two SYMTAB arrays, six DYSYMTAB arrays. */
+    struct { uint64_t off, bytes; } spans[13];
+    unsigned used;
+    uint64_t symbols, required_symbols;
 } state;
 
 static uint16_t u16(const uint8_t *p) {
@@ -308,6 +312,51 @@ static int envelope(const mp_bl_slice *s, uint32_t cmd, uint32_t n) {
     }
 }
 
+/* Read only fields inside a recognized load command. Neither offsets nor
+ * counts cause any payload reads, even for a code signature or export trie. */
+static int collect_spans(reader *r, state *st, uint32_t cmd, uint64_t at) {
+    const unsigned sym[] = {16, 1}; /* nlist_64, string bytes */
+    const unsigned dyn[] = {8, 56, 4, 4, 8, 8}; /* see dysymtab_command */
+    const unsigned blob[] = {1};
+    const unsigned *width = cmd == 2 ? sym : cmd == 0xb ? dyn : blob;
+    const unsigned count = cmd == 2 ? 2 : cmd == 0xb ? 6 : 1;
+    uint8_t pair[8];
+    if (cmd == 0x2a) return 1; /* LC_SOURCE_VERSION has no offsets */
+    if (cmd == 0xb) {
+        /* Local, external and undefined groups index LC_SYMTAB. That
+         * command may occur later; check the highest exclusive end then. */
+        for (unsigned i = 0; i < 3; ++i, at += 8) {
+            if (!get(r, at, pair, sizeof pair)) return 0;
+            uint64_t end = (uint64_t)u32(pair) + u32(pair + 4);
+            if (u32(pair + 4) && end > st->required_symbols) st->required_symbols = end;
+        }
+    }
+    for (unsigned i = 0; i < count; ++i, at += 8) {
+        if (st->used >= sizeof st->spans / sizeof st->spans[0] ||
+            !get(r, at, pair, sizeof pair)) return 0;
+        uint32_t entries = u32(pair + 4);
+        if (cmd == 2 && !i) st->symbols = entries;
+        st->spans[st->used].off = u32(pair);
+        st->spans[st->used++].bytes = (uint64_t)entries * width[i];
+    }
+    return 1;
+}
+
+static int spans_valid(const mp_bl_slice *s, const state *st) {
+    if (!st->used) return 1;
+    if (!st->link || st->required_symbols > st->symbols) return 0;
+    const mp_bl_segment *link = &s->segments[st->link - 1];
+    for (unsigned i = 0; i < st->used; ++i) {
+        const uint64_t at = st->spans[i].off, n = st->spans[i].bytes;
+        if (!n && !at) continue;
+        if (!inside(link->fileoff, link->filesize, at, n) ||
+            overlap(s->fixups_offset, s->fixups_size, at, n)) return 0;
+        for (unsigned j = 0; j < i; ++j)
+            if (overlap(st->spans[j].off, st->spans[j].bytes, at, n)) return 0;
+    }
+    return 1;
+}
+
 static int inventory(reader *r, mp_bl_slice *s, int fat, uint32_t outer) {
     uint8_t p[32];
     state st = {0};
@@ -378,6 +427,11 @@ static int inventory(reader *r, mp_bl_slice *s, int fat, uint32_t outer) {
             break;
         default:
             if (!envelope(s, cmd, n)) s->arm64e_issues |= MP_BL12_COMMAND;
+            else if (s->raw_subtype == 0x80000002u && s->filetype == 7) {
+                if (!collect_spans(r, &st, cmd, at + 8)) return 0;
+                if (cmd == 0x29 && st.spans[st.used - 1].bytes % 8)
+                    s->arm64e_issues |= MP_BL12_COMMAND; /* data_in_code_entry */
+            }
             if (s->extra_commands < MP_BL_AUX_LIMIT) s->extra_ids[s->extra_commands] = cmd;
             s->extra_commands++;
             s->blockers |= MP_BL_COMMANDS;
@@ -394,7 +448,11 @@ static int inventory(reader *r, mp_bl_slice *s, int fat, uint32_t outer) {
         s->entry_in_text = 1;
         s->entry_offset = st.text_file + (s->pc - st.text_vm);
     } else s->blockers |= MP_BL_ENTRY;
-    if (!s->has_fixups) s->blockers |= MP_BL_CHAINS;
+    if (!spans_valid(s, &st)) s->arm64e_issues |= MP_BL12_COMMAND;
+    /* Don't read a starts table that shares bytes with a declared blob. */
+    if (!s->has_fixups || (s->raw_subtype == 0x80000002u &&
+                           (s->arm64e_issues & MP_BL12_COMMAND)))
+        s->blockers |= MP_BL_CHAINS;
     else if (!starts(r, s, &st)) return 0;
     shape(s);
     return 1;

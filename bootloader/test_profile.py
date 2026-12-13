@@ -188,3 +188,40 @@ for raw in (0x80000002, 2):
     header = pack(">7I", 0xCAFEBABE, 1, ARM, raw, 16384, len(profile), 14)
     fat_profile = header.ljust(16384, b"\0") + profile
     assert ("userland24-starts=5" in check(fat_profile)) == (raw == 0x80000002)
+
+# Disjoint auxiliary tables in the 16 KiB LINKEDIT segment. The source
+# version is opaque, and dynamic-symbol groups use indices, not file offsets.
+link = 7 * 16384
+extra = b"".join([
+    pack("<4I", 0x80000033, 16, link+176, 16),
+    pack("<20I", 0xb, 80, 0, 1, 1, 2, 3, 0, link+256, 1, link+264, 1,
+         link+320, 1, link+324, 1, link+328, 1, link+336, 1),
+    pack("<6I", 2, 24, link+192, 3, link+240, 16),
+    pack("<IIQ", 0x2a, 16, 2**64-1),
+    pack("<4I", 0x1e, 16, link+344, 8),
+    pack("<4I", 0x26, 16, link+352, 8),
+    pack("<4I", 0x29, 16, link+360, 8),
+    pack("<4I", 0x1d, 16, link+368, 16384-368),
+])
+aux = profile.copy()
+count = int.from_bytes(aux[16:20], "little")
+span = int.from_bytes(aux[20:24], "little")
+aux[32+span:32+span+len(extra)] = extra
+pack_into("<II", aux, 16, count+8, span+len(extra))
+assert "userland24-starts=5" in check(aux)
+# Every declared file offset is relative to the selected slice.
+prefix = pack(">7I", 0xCAFEBABE, 1, ARM, 0x80000002, 16384, len(aux), 14)
+assert "userland24-starts=5" in check(prefix.ljust(16384, b"\0") + aux)
+for field, value in [(8, link+175), (16+16, 2**32-1), (16+20, 3),
+                     (96+8, link-1), (96+12, 2**28), (96+16, link+239),
+                     (136+8, link+345), (152+8, link+344), (168+12, 7),
+                     (184+12, 16384-367)] + [(16+36+8*i, 2**31) for i in range(6)]:
+    changed = aux.copy()
+    pack_into("<I", changed, 32+span+field, value)
+    assert "userland24-issues=0x2c userland24-starts=0" in check(changed), field
+# A malformed starts offset would be read if overlapping offsets were followed.
+changed = aux.copy()
+pack_into("<I", changed, 32+span+8, link)
+pack_into("<I", changed, link+4, 1)
+assert "userland24-issues=0x2c userland24-starts=0" in check(changed)
+print("PASS: ARM64e auxiliary table spans, symbols, checked widths and relative offsets")
