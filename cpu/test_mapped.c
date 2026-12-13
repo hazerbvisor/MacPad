@@ -251,6 +251,67 @@ static void check_flags(void)
     }
 }
 
+static void check_register_flags(void)
+{
+    /* Independent oracle: shift one bit at a time, and use signed comparison
+       (N != V) after flipping the sign bit to predict overflow. */
+    const uint64_t values[] = {0, 1, UINT64_MAX, 0x7fffffff, 0x80000000,
+        UINT64_C(0x7fffffffffffffff), UINT64_C(0x8000000000000000),
+        UINT64_C(0x800000017fffffff), UINT64_C(0x7fffffff80000001)};
+    for (unsigned wide = 0; wide < 2; ++wide) {
+        const unsigned bits = wide ? 64 : 32;
+        const uint64_t mask = wide ? UINT64_MAX : UINT32_MAX;
+        const uint64_t sign = UINT64_C(1) << (bits - 1);
+        for (unsigned kind = 0; kind < 4; ++kind) {
+            for (unsigned shift = 0; shift < 64; ++shift) {
+                const uint32_t op = 0x6b010000u | (wide << 31) | (kind << 22) | (shift << 10);
+                const int valid = kind != 3 && shift < bits;
+                for (size_t i = 0; i < WORDS(values); ++i) {
+                    for (size_t j = 0; j < WORDS(values); ++j) {
+                        const uint64_t a = values[i] & mask;
+                        uint64_t b = values[j] & mask;
+                        for (unsigned s = 0; s < shift; ++s) {
+                            if (kind == 0) b = (b << 1) & mask;
+                            else b = (b >> 1) | (kind == 2 ? b & sign : 0);
+                        }
+                        const uint64_t result = (a - b) & mask;
+                        const int neg = (result & sign) != 0;
+                        const uint32_t flags = ((uint32_t)neg << 31) |
+                            ((uint32_t)(a == b) << 30) | ((uint32_t)(a >= b) << 29) |
+                            ((uint32_t)(neg != ((a ^ sign) < (b ^ sign))) << 28);
+                        /* Rd aliases Rn or Rm, or discards the result (CMP). */
+                        const unsigned dest[] = {0, 1, 31};
+                        for (size_t k = 0; k < WORDS(dest); ++k) {
+                            const uint32_t word = op | dest[k];
+                            memory m = fixture(&word, 1);
+                            mp_cpu c = {.pc = TEXT, .sp = DATA, .nzcv = 0x90000000,
+                                        .x = {values[i], values[j]}};
+                            assert(run(&c, &m, 1) == (valid ? MP_CPU_LIMIT : MP_CPU_UNSUPPORTED));
+                            assert(c.pc == TEXT + (valid ? 4 : 0) && c.sp == DATA);
+                            assert(c.nzcv == (valid ? flags : 0x90000000u));
+                            assert(c.x[0] == (valid && dest[k] == 0 ? result : values[i]));
+                            assert(c.x[1] == (valid && dest[k] == 1 ? result : values[j]));
+                            assert(m.fetches == 1 && !m.reads && !m.writes);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    const uint32_t code[] = {
+        0xeb0103e2, /* subs x2,xzr,x1 */
+        0x6b1f005f, /* cmp w2,wzr */
+        0xeb1f03ff, /* cmp xzr,xzr */
+        0xeb21601f  /* extended register: cmp x0,x1,uxtx (unsupported) */
+    };
+    memory m = fixture(code, WORDS(code));
+    mp_cpu c = {.pc = TEXT, .sp = DATA, .x = {0, 1}};
+    assert(run(&c, &m, 1) == MP_CPU_LIMIT && c.x[2] == UINT64_MAX && c.nzcv == 0x80000000u);
+    assert(run(&c, &m, 1) == MP_CPU_LIMIT && c.nzcv == 0xa0000000u);
+    assert(run(&c, &m, 1) == MP_CPU_LIMIT && c.nzcv == 0x60000000u);
+    assert(run(&c, &m, 1) == MP_CPU_UNSUPPORTED && c.pc == TEXT + 12 && c.sp == DATA);
+}
+
 static void check_logical_masks(void)
 {
     /* Build an independent oracle by enumerating runs, not decoding fields.
@@ -710,7 +771,8 @@ static void check_legacy(void)
         0x10000070, 0xb0000010, 0xd61f0200, 0xd63f0200, 0xd53bd045, 0xd51bd040,
         0xa9bf7bfd, 0xa8c17bfd, 0x29be07e0, 0x28c20fe2,
         0xf81f0ffe, 0xf84107fe, 0xf8000084, 0xf8400084,
-        0x36000040, 0xb7fc0000, 0x12000000, 0x927cec1f, 0xb2704fe8, 0x3200001f
+        0x36000040, 0xb7fc0000, 0x12000000, 0x927cec1f, 0xb2704fe8, 0x3200001f,
+        0xeb0103e2, 0x6b1f005f, 0xeb09015f
     };
     mp_cpu c = {.pc = TEXT};
     for (size_t i = 0; i < WORDS(extended); ++i) {
@@ -900,6 +962,7 @@ static void check_lookahead(void)
         0x360fffe0, 0x37f80040, /* TBZ w0,#1,-4 and TBNZ w0,#31,+8 */
         0x94000003, 0x10000070, 0xb0000010, /* BL, ADR, ADRP */
         0xd61f0080, 0xd63f0080, 0xd65f0080, /* BR, BLR, RET X4 */
+        0xeb01001f, 0x6b410402, 0xeb810402, 0xebc10402, /* CMP, SUBS LSR, ASR, reserved */
         0x7100041f, 0x54000040, 0xd4001001, RET, 0x52c00000 /* invalid MOVZ */
     };
     mp_cpu start = {.pc = TEXT, .sp = DATA + 32, .tpidr_el0 = DATA + 16};
@@ -1192,6 +1255,7 @@ int main(int argc, char **argv)
     check_imm9_faults();
     check_widths();
     check_flags();
+    check_register_flags();
     check_logical_masks();
     check_or_immediate();
     check_bit_branches();
@@ -1206,6 +1270,6 @@ int main(int argc, char **argv)
     check_logical_backend();
     check_mapped_backend();
     check_lookahead();
-    puts("CPU mapped: calls, stacks, widths, signed offsets and writeback, flags, AND/ORR masks, bit branches, addressing, thread pointers, W/X pairs, faults, legacy, backend parity passed");
+    puts("CPU mapped: calls, stacks, widths, signed offsets and writeback, immediate/register flags, AND/ORR masks, bit branches, addressing, thread pointers, W/X pairs, faults, legacy, backend parity passed");
     return 0;
 }

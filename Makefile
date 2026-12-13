@@ -89,6 +89,7 @@ test-loader-transfer: build/test-loader-transfer
 	sh tests/fixtures/dyld-start/build.sh build/dyld-transfer --transfer
 	./build/test-loader-transfer build/dyld-transfer/mp-app build/dyld-transfer/mp-dyld
 	./build/test-loader-transfer build/dyld-transfer/mp-app-padded build/dyld-transfer/mp-dyld
+	python3 -B tests/fixtures/dyld-start/test_stops.py build/test-loader-transfer build/dyld-transfer
 	sh darwinabi/test.sh --linked
 
 .PHONY: test-service-bootstrap

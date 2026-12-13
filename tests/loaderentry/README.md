@@ -37,3 +37,13 @@ host exit routine. All instructions still run inside the fixed budget.
 This verifies a normal entry handoff and two implemented call behaviors.
 It does not establish real dynamic imports, Darwin services, or support
 for Apple's dyld.
+
+### Finding the first stop
+
+The transfer test reports the first failing operation by class and byte
+offset from the relevant image base (`loader+...` or `app+...`), or
+`outside` for a PC outside both text sections. A service failure identifies
+the trapping instruction, not the resume PC. No loader service is dispatched.
+If the instruction budget expires, the offset is for the last retired
+instruction. No absolute addresses, register values or guest strings are logged.
+The negative tests alter temporary copies of these original fixtures only.

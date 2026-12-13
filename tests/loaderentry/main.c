@@ -24,6 +24,7 @@ typedef struct {
     uint8_t stack[STACK_SIZE];
 #ifdef MP_TEST_LOADER_TRANSFER
     unsigned entered_app;
+    const char *access_fault;
 #endif
 } probe;
 
@@ -67,8 +68,11 @@ static int fetch(void *opaque, uint64_t addr, uint8_t *out, size_t n) {
     probe *p = opaque;
     if (mp_image_fetch(&p->linker, addr, out, n)) return 1;
 #ifdef MP_TEST_LOADER_TRANSFER
-    if (!p->entered_app && addr != p->app.entry) return 0;
-    if (!mp_image_fetch(&p->app, addr, out, n)) return 0;
+    if ((!p->entered_app && addr != p->app.entry) ||
+        !mp_image_fetch(&p->app, addr, out, n)) {
+        p->access_fault = "fetch-fault";
+        return 0;
+    }
     p->entered_app = 1;
     return 1;
 #else
@@ -87,36 +91,88 @@ static int read_guest(void *opaque, uint64_t addr, uint8_t *out, size_t n) {
         memcpy(out, p->stack + (size_t)(addr - STACK_BASE), n);
         return 1;
     }
-    return mp_image_read(&p->linker, addr, out, n) ||
-           mp_image_read(&p->app, addr, out, n);
+    if (mp_image_read(&p->linker, addr, out, n) ||
+        mp_image_read(&p->app, addr, out, n)) return 1;
+#ifdef MP_TEST_LOADER_TRANSFER
+    p->access_fault = "read-fault";
+#endif
+    return 0;
 }
 
 static int write_guest(void *opaque, uint64_t addr, uint8_t *src, size_t n) {
     probe *p = opaque;
-    if (!stack_contains(addr, n)) return 0;
+    if (!stack_contains(addr, n)) {
+#ifdef MP_TEST_LOADER_TRANSFER
+        p->access_fault = "write-fault";
+#endif
+        return 0;
+    }
     memcpy(p->stack + (size_t)(addr - STACK_BASE), src, n);
     return 1;
 }
 
+/* Restrict diagnostics to fixed labels and offsets in validated text. */
+static int in_text(const mp_image *image, uint64_t pc) {
+    return pc >= image->base && pc >= image->text_addr &&
+           pc - image->text_addr < image->text_size;
+}
+
+static void print_where(const probe *p, uint64_t pc) {
+    if (in_text(&p->linker, pc))
+        fprintf(stderr, "loader+0x%llx", (unsigned long long)(pc - p->linker.base));
+    else if (in_text(&p->app, pc))
+        fprintf(stderr, "app+0x%llx", (unsigned long long)(pc - p->app.base));
+    else
+        fputs("outside", stderr);
+}
+
 #ifdef MP_TEST_LOADER_TRANSFER
+static int failed(const probe *p, uint64_t pc, const char *reason, unsigned calls) {
+    fprintf(stderr, "loader transfer: %s at ", reason);
+    print_where(p, pc);
+    fprintf(stderr, ", checked calls=%u\n", calls);
+    return 0;
+}
+
+static const char *unsupported_service(mp_darwin_kind kind) {
+    switch (kind) {
+    case MP_DARWIN_BSD: return "unsupported-bsd";
+    case MP_DARWIN_INDIRECT: return "unsupported-indirect";
+    case MP_DARWIN_MACH: return "unsupported-mach";
+    case MP_DARWIN_PLATFORM: return "unsupported-platform";
+    }
+    return "unsupported-service";
+}
+
 static int run_transfer(probe *p, mp_cpu *cpu, uint64_t initial_sp) {
     mp_darwin_guest guest;
     if (!mp_darwin_init(&guest, 73)) return 0;
     unsigned calls = 0;
+    uint64_t instruction_pc = cpu->pc;
     for (unsigned i = 0; i < INSN_BUDGET; ++i) {
-        const uint64_t instruction_pc = cpu->pc;
+        /* SVC advances the PC, but the report must point to the trap. */
+        instruction_pc = cpu->pc;
+        p->access_fault = NULL;
         const mp_cpu_stop stop = mp_cpu_run_mapped(cpu, 1, fetch, read_guest,
                                                    write_guest, p);
         if (stop == MP_CPU_LIMIT) continue;
-        if (stop == MP_CPU_SVC && p->entered_app &&
-            instruction_pc >= p->app.text_addr &&
-            instruction_pc - p->app.text_addr < p->app.text_size) {
+        if (stop == MP_CPU_SVC) {
             mp_darwin_trap trap = {0};
+            if (!p->entered_app || !in_text(&p->app, instruction_pc)) {
+                /* The loader has no services. Classify, never dispatch. */
+                if (!mp_darwin_decode(cpu, stop, fetch, p, &trap) || trap.pc != instruction_pc)
+                    return failed(p, instruction_pc, "invalid-trap", calls);
+                return failed(p, instruction_pc, unsupported_service(trap.kind), calls);
+            }
             const mp_darwin_result result =
                 mp_darwin_handle(&guest, cpu, stop, fetch, read_guest, p, &trap);
-            if (result == MP_DARWIN_INVALID || result == MP_DARWIN_UNSUPPORTED ||
-                trap.kind != MP_DARWIN_BSD || trap.pc != instruction_pc ||
-                trap.resume_pc != instruction_pc + 4) break;
+            if (result == MP_DARWIN_INVALID || trap.pc != instruction_pc ||
+                trap.resume_pc != instruction_pc + 4)
+                return failed(p, instruction_pc, "invalid-trap", calls);
+            if (result == MP_DARWIN_UNSUPPORTED)
+                return failed(p, instruction_pc, unsupported_service(trap.kind), calls);
+            if (trap.kind != MP_DARWIN_BSD)
+                return failed(p, instruction_pc, "unexpected-service", calls);
             if (calls == 0 && trap.number == 4 && result == MP_DARWIN_RESUME &&
                 cpu->x[0] == 1 && !(cpu->nzcv & 0x20000000u) &&
                 guest.out.size == 1 && guest.out.bytes[0] == '7' && !guest.err.size) {
@@ -128,14 +184,14 @@ static int run_transfer(probe *p, mp_cpu *cpu, uint64_t initial_sp) {
                 guest.out.bytes[0] == '7' && !guest.err.size &&
                 cpu->sp == initial_sp)
                 return 1;
+            return failed(p, instruction_pc, "unexpected-service-result", calls);
         }
-        fprintf(stderr, "loader transfer: stop=%d at 0x%llx, checked calls=%u\n",
-                (int)stop, (unsigned long long)instruction_pc, calls);
-        return 0;
+        if (stop == MP_CPU_FAULT)
+            return failed(p, instruction_pc, p->access_fault ? p->access_fault : "cpu-fault", calls);
+        return failed(p, instruction_pc, stop == MP_CPU_EXIT ? "unexpected-return" :
+                      "unsupported-instruction", calls);
     }
-    fprintf(stderr, "loader transfer: instruction budget exhausted or unexpected trap, calls=%u\n",
-            calls);
-    return 0;
+    return failed(p, instruction_pc, "budget-last-retired", calls);
 }
 #endif
 
@@ -188,10 +244,11 @@ static int check_entry(probe *p, int mode) {
         rejected || (mode == BAD_HEADER && stop == MP_CPU_FAULT &&
                      cpu.pc >= p->linker.text_addr &&
                      cpu.pc - p->linker.text_addr < p->linker.text_size);
-    if (!ok)
-        fprintf(stderr, "loader fixture (case=%d): stop=%d pc=0x%llx result=%llu\n",
-                mode, (int)stop, (unsigned long long)cpu.pc,
-                (unsigned long long)cpu.x[0]);
+    if (!ok) {
+        fprintf(stderr, "loader fixture (case=%d): stop=%d at ", mode, (int)stop);
+        print_where(p, stop == MP_CPU_SVC ? cpu.pc - 4 : cpu.pc);
+        fputc('\n', stderr);
+    }
     return ok;
 }
 

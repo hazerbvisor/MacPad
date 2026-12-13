@@ -9,7 +9,7 @@ _Static_assert(offsetof(mp_cpu, x) == 0 && offsetof(mp_cpu, sp) == 31 * 8,
 enum opcode {
     MOVE_WIDE, MOVE_REG, ARITH_IMM, ARITH_REG, LOGICAL_REG, UBFM, NOP,
     BRANCH, COMPARE_BRANCH, RETURN, SERVICE, UNKNOWN,
-    TRANSFER, CALL, SUB_FLAGS, COND_BRANCH, PC_RELATIVE, BRANCH_REG, CALL_REG,
+    TRANSFER, CALL, SUB_FLAGS, SUB_FLAGS_REG, COND_BRANCH, PC_RELATIVE, BRANCH_REG, CALL_REG,
     READ_TPIDR, WRITE_TPIDR, TRANSFER_PAIR, TRANSFER_IMM9, TEST_BRANCH, LOGICAL_IMM
 };
 enum { BLOCK_LIMIT = 64, ZERO = 31, TEMP = 9, RHS = 10 };
@@ -236,6 +236,12 @@ static enum opcode decode_mapped(uint32_t w)
     if ((w & 0xfffffc1fu) == 0xd63f0000u) return CALL_REG;
     if ((w & 0xfffffc1fu) == 0xd65f0000u) return RETURN;
     if ((w & 0x7f800000u) == 0x71000000u) return SUB_FLAGS;
+    /* SUBS/CMP shifted register. Exclude extended operands, reserved
+       shift kind 3, and W shifts at or above 32. */
+    if ((w & 0x7f200000u) == 0x6b000000u) {
+        if (((w >> 22) & 3) == 3 || (!(w >> 31) && (w & (1u << 15)))) return UNKNOWN;
+        return SUB_FLAGS_REG;
+    }
     if ((w & 0xff000010u) == 0x54000000u) return COND_BRANCH;
     if ((w & 0x7e000000u) == 0x36000000u) return TEST_BRANCH;
     /* opc=0,1 only: AND / ORR, not EOR or flag-setting ANDS. */
@@ -314,14 +320,26 @@ static bool transfer(mp_cpu *cpu, uint32_t w, enum opcode op, mp_cpu_access read
     return true;
 }
 
-static void subtract_flags(mp_cpu *cpu, uint32_t w)
+static void subtract_flags(mp_cpu *cpu, uint32_t w, enum opcode op)
 {
     const unsigned d = w & 31, n = (w >> 5) & 31;
-    const unsigned shift = (w & (1u << 22)) ? 12 : 0;
-    const uint64_t a = narrowed(n == ZERO ? cpu->sp : reg(cpu, n), w);
-    const uint64_t b = (uint64_t)((w >> 10) & 4095) << shift;
+    const unsigned bits = (w >> 31) ? 64 : 32;
+    const uint64_t sign = UINT64_C(1) << (bits - 1);
+    /* Only the immediate form treats Rn=31 as SP. Both discard Rd=31. */
+    const uint64_t a = narrowed(op == SUB_FLAGS && n == ZERO ? cpu->sp : reg(cpu, n), w);
+    uint64_t b;
+    if (op == SUB_FLAGS_REG) {
+        const unsigned shift = (w >> 10) & 63, kind = (w >> 22) & 3;
+        const uint64_t rhs = narrowed(reg(cpu, (w >> 16) & 31), w);
+        b = kind == 0 ? rhs << shift : rhs >> shift;
+        /* ASR: fill only when shifting a negative operand by at least one bit. */
+        if (kind == 2 && shift && (rhs & sign)) b |= UINT64_MAX << (bits - shift);
+        b = narrowed(b, w);
+    } else {
+        const unsigned shift = (w & (1u << 22)) ? 12 : 0;
+        b = (uint64_t)((w >> 10) & 4095) << shift;
+    }
     const uint64_t result = narrowed(a - b, w);
-    const uint64_t sign = UINT64_C(1) << ((w >> 31) ? 63 : 31);
     const bool overflow = ((a ^ b) & (a ^ result) & sign) != 0;
     cpu->nzcv = ((result & sign) ? 0x80000000u : 0u) |
                 (result == 0 ? 0x40000000u : 0u) |
@@ -436,7 +454,8 @@ mp_cpu_stop mp_cpu_run_mapped_with_backend(mp_cpu *cpu, size_t budget,
                     return MP_CPU_FAULT;
                 break;
             case SUB_FLAGS:
-                subtract_flags(cpu, w);
+            case SUB_FLAGS_REG:
+                subtract_flags(cpu, w, op);
                 break;
             case SERVICE:
                 cpu->pc = next;
