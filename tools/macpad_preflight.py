@@ -83,15 +83,90 @@ def thread_entry(reader, start, length, tag):
     raise Invalid("too many thread states")
 
 
-def arm_slice(reader, base, size, outer=None):
+class LoaderProfile:
+    """Recognize some hard failures of image/mp_image.c, never authorize execution."""
+
+    def __init__(self, raw, kind, flags, reserved, count, size, universal):
+        self.blockers = set()
+        self.seen = set()
+        if universal:
+            self.blockers.add("requires-thin-image")
+        if kind != 7:
+            self.blockers.add("not-mh-dylinker")
+        if raw:
+            self.blockers.add("unsupported-arm64e" if raw & 0xFFFFFF == 2 else "unsupported-subtype")
+        if flags != 1 or reserved:
+            self.blockers.add("unsupported-header-flags")
+        if size > 4 * 1024 * 1024 or count > 128:
+            self.blockers.add("fixture-limits-exceeded")
+
+    def once(self, label):
+        if label in self.seen:
+            self.blockers.add("duplicate-" + label)
+        self.seen.add(label)
+
+    def command(self, reader, at, tag, length):
+        if tag == 0x19:  # LC_SEGMENT_64; inspect labels/counts only, never payloads.
+            require(length >= 72, "short segment command")
+            name = reader.get(at + 8, 16)
+            count, = struct.unpack("<I", reader.get(at + 64, 4))
+            require(length == 72 + 80 * count, "invalid section table extent")
+            if name == b"__TEXT".ljust(16, b"\0"):
+                self.once("text")
+                if count > 1:
+                    self.blockers.add("extra-sections")
+                if not count or reader.get(at + 72, 32) != struct.pack("<16s16s", b"__text", b"__TEXT"):
+                    self.blockers.add("unsupported-text-layout")
+            elif name == b"__LINKEDIT".ljust(16, b"\0"):
+                self.once("linkedit")
+                if count:
+                    self.blockers.add("extra-sections")
+            else:
+                self.blockers.add("extra-segments")
+        elif tag == 0xF:  # LC_ID_DYLINKER, compare in place, never emit a path.
+            self.once("loader-id")
+            if length != 32 or reader.get(at + 8, 24) != struct.pack("<I20s", 12, b"/usr/lib/dyld"):
+                self.blockers.add("unsupported-loader-id")
+        elif tag == 0x32:  # LC_BUILD_VERSION
+            self.once("build-version")
+            require(length >= 24, "short build version")
+            platform, minimum, _, tools = struct.unpack("<4I", reader.get(at + 8, 16))
+            require(length == 24 + 8 * tools, "invalid build tool span")
+            if platform != 1 or not minimum:
+                self.blockers.add("unsupported-platform-or-version")
+        elif tag == 5:  # LC_UNIXTHREAD; the PC is read separately below.
+            self.once("unixthread")
+            if length != 288:
+                self.blockers.add("unsupported-thread-layout")
+        elif tag == 0x1B:
+            # LC_UUID is accepted for apps and dylibs, not on the loader path.
+            self.blockers.add("loader-lc-uuid-unsupported")
+        elif tag == 0x80000034:
+            require(length == 16, "invalid chained fixups command")
+            self.blockers.add("loader-chained-fixups-unsupported")
+        else:
+            self.blockers.add("unsupported-load-command")
+
+    def finish(self, entry):
+        required = {"text", "linkedit", "loader-id", "build-version", "unixthread"}
+        self.blockers.update("missing-" + label for label in required - self.seen)
+        if entry and entry["command"] == "LC_UNIXTHREAD":
+            pc = int(entry["pc"], 16)
+            if not pc or pc % 4:
+                self.blockers.add("invalid-thread-pc")
+        return sorted(self.blockers)
+
+
+def arm_slice(reader, base, size, outer=None, loader=False):
     require(size >= 32, "short Mach-O header")
-    magic, cpu, raw, kind, count, span, _, _ = struct.unpack("<8I", reader.get(base, 32))
+    magic, cpu, raw, kind, count, span, flags, reserved = struct.unpack("<8I", reader.get(base, 32))
     require(magic == 0xFEEDFACF and cpu == ARM64, "not a thin ARM64 Mach-O")
     subtype = raw & 0x00FFFFFF
     if outer is not None:
         require(subtype == (outer & 0x00FFFFFF), "fat and Mach-O subtypes disagree")
     require(0 < count <= MAX_COMMANDS and count * 8 <= span <= min(1 << 20, size - 32),
             "invalid load command extent")
+    profile = LoaderProfile(raw, kind, flags, reserved, count, size, outer is not None) if loader else None
     cursor = base + 32
     end = cursor + span
     ident = entry = None
@@ -99,6 +174,8 @@ def arm_slice(reader, base, size, outer=None):
         require(cursor + 8 <= end, "truncated load command")
         tag, length = struct.unpack("<II", reader.get(cursor, 8))
         require(8 <= length <= end - cursor and not length % 8, "invalid load command size")
+        if profile is not None:
+            profile.command(reader, cursor, tag, length)
         if tag == 0x1B:  # LC_UUID
             require(length == 24 and ident is None, "invalid or duplicate UUID")
             ident = str(UUID(bytes=reader.get(cursor + 8, 16)))
@@ -114,14 +191,17 @@ def arm_slice(reader, base, size, outer=None):
     require(cursor == end, "load command count mismatch")
     status = "arm64-fixture-only" if raw == 0 else (
         "unsupported-arm64e" if subtype == 2 else "unsupported-subtype")
-    return {"uuid": ident, "raw_subtype": f"0x{raw:08x}", "runtime_subtype": status,
-            "filetype": kind, "entry": entry}
+    result = {"uuid": ident, "raw_subtype": f"0x{raw:08x}", "runtime_subtype": status,
+              "filetype": kind, "entry": entry}
+    if profile is not None:
+        result["blockers"] = profile.finish(entry)
+    return result
 
 
-def image_info(reader):
+def image_info(reader, loader=False):
     fmt = FAT.get(reader.get(0, 4))
     if fmt is None:
-        return [arm_slice(reader, 0, reader.size)]
+        return [arm_slice(reader, 0, reader.size, loader=loader)]
     width = struct.calcsize(fmt)
     count, = struct.unpack(fmt[0] + "I", reader.get(4, 4))
     table_end = 8 + count * width
@@ -138,7 +218,12 @@ def image_info(reader):
         if cpu == ARM64:
             selected.append((offset, size, raw))
     require(selected, "no ARM64 slice")
-    return [arm_slice(reader, *s) for s in selected]
+    return [arm_slice(reader, *s, loader=loader) for s in selected]
+
+
+def loader_info(reader):
+    # A negative inventory only: absence of a known blocker proves nothing.
+    return {"status": "not-admitted", "slices": image_info(reader, loader=True)}
 
 
 def cache_uuid(reader):
@@ -160,10 +245,14 @@ class Arguments(argparse.ArgumentParser):
 def main(argv=None):
     parser = Arguments(description=__doc__, allow_abbrev=False)
     parser.add_argument("--build", required=True, help="Explicit macOS build, e.g. 25G83, or fixture")
-    parser.add_argument("--image", action="append", required=True, help="One image; repeat up to 8 times")
+    parser.add_argument("--image", action="append", default=[], help="One image; repeat up to 8 times")
+    parser.add_argument("--loader", action="append", default=[], metavar="PATH",
+                        help="One bootstrap dyld candidate; report known blockers only, never admit")
     parser.add_argument("--cache", help="Optional single dyld cache file for UUID only")
     args = parser.parse_args(argv)
-    if len(args.image) > MAX_IMAGES or not re.fullmatch(r"(?:[0-9]{1,4}[A-Z][0-9]{1,6}[a-z]?|fixture)", args.build):
+    if len(args.loader) > 1 or not 1 <= len(args.image) + len(args.loader) <= MAX_IMAGES:
+        parser.error("invalid image count")
+    if not re.fullmatch(r"(?:[0-9]{1,4}[A-Z][0-9]{1,6}[a-z]?|fixture)", args.build):
         parser.error("invalid build or count")
     report = {"build": args.build, "images": []}
     label = "image"
@@ -171,6 +260,9 @@ def main(argv=None):
         for i, path in enumerate(args.image, 1):
             label = f"image {i}"
             report["images"].append(inspect_path(path, image_info))
+        if args.loader:
+            label = "loader"
+            report["loader"] = inspect_path(args.loader[0], loader_info)
         if args.cache is not None:
             label = "cache"
             report["cache_uuid"] = inspect_path(args.cache, cache_uuid)

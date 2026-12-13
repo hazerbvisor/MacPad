@@ -22,7 +22,7 @@ typedef struct {
     mp_services_t directory;
     task provider, client;
     mp_ipc_status_t lookup;
-    uint32_t challenge;
+    uint32_t challenge, previous_ack, observed_ack;
     unsigned waits, sends, receives, started;
 } session;
 
@@ -90,7 +90,7 @@ static mp_task_state step(void *context, uint32_t id) {
         if (status != MP_IPC_OK || !unpack(s, p, REQUEST, &token) ||
             mp_services_lookup(&s->directory, id, response, sizeof response-1,
                                &p->peer.port) != MP_IPC_OK ||
-            !send_packet(s, p, ACK, token) ||
+            !send_packet(s, p, ACK, s->previous_ack ? s->previous_ack : token) ||
             mp_sched_wake(&s->scheduler, CLIENT) != MP_SCHED_OK) return MP_TASK_FAULTED;
         /* Keep this endpoint alive for one more round-robin turn. */
         return MP_TASK_READY;
@@ -104,8 +104,8 @@ static mp_task_state step(void *context, uint32_t id) {
             mp_sched_wake(&s->scheduler, PROVIDER) != MP_SCHED_OK) return MP_TASK_FAULTED;
         return MP_TASK_BLOCKED;
     }
-    if (take(s, c) != MP_IPC_OK || !unpack(s, c, ACK, &token) ||
-        token != s->challenge) return MP_TASK_FAULTED;
+    if (take(s, c) != MP_IPC_OK || !unpack(s, c, ACK, &s->observed_ack) ||
+        s->observed_ack != s->challenge) return MP_TASK_FAULTED;
     ++s->started; /* Only reachable after validating the ACK in the client's memory. */
     return MP_TASK_EXITED;
 }
@@ -116,8 +116,10 @@ static int untouched(const task *t) {
            memcmp(bytes, zero, FRAME) == 0;
 }
 
-static int run(const char *registration, uint32_t token) {
-    session s = {.challenge = token, .lookup = MP_IPC_INVALID};
+/* A nonzero previous_ack injects an old, well-formed provider reply. */
+static int run(const char *registration, uint32_t token, uint32_t previous_ack) {
+    if (!token || token == previous_ack) return 0;
+    session s = {.challenge = token, .previous_ack = previous_ack, .lookup = MP_IPC_INVALID};
     mp_ipc_init(&s.bus);
     mp_sched_init(&s.scheduler);
     if (mp_sched_add(&s.scheduler, PROVIDER) != MP_SCHED_OK ||
@@ -141,23 +143,34 @@ static int run(const char *registration, uint32_t token) {
                s.lookup == MP_IPC_NO_PORT && !s.client.peer.port && !s.provider.peer.port &&
                !s.started && !s.sends && !s.receives &&
                untouched(&s.client) && untouched(&s.provider);
-    return result.status == MP_SCHED_DONE && !result.faults &&
-           s.lookup == MP_IPC_OK && s.client.peer.port == s.provider.inbox.port &&
-           s.provider.peer.port == s.client.inbox.port &&
-           s.started == 1 && s.sends == 2 && s.receives == 2;
+    if (result.status != MP_SCHED_DONE || s.lookup != MP_IPC_OK ||
+        s.client.peer.port != s.provider.inbox.port || s.provider.peer.port != s.client.inbox.port ||
+        s.sends != 2 || s.receives != 2 ||
+        mp_sched_state(&s.scheduler, PROVIDER) != MP_TASK_EXITED) return 0;
+    if (previous_ack)
+        return result.faults == 1 && s.observed_ack == previous_ack && !s.started &&
+               mp_sched_state(&s.scheduler, CLIENT) == MP_TASK_FAULTED;
+    return !result.faults && s.observed_ack == token && s.started == 1 &&
+           mp_sched_state(&s.scheduler, CLIENT) == MP_TASK_EXITED;
 }
 
 int main(void) {
-    if (!run(required, UINT32_C(0x41007fbe)) || !run(required, UINT32_C(0xfecad142))) {
+    const uint32_t first = UINT32_C(0x41007fbe), second = UINT32_C(0xfecad142);
+    if (!run(required, first, 0) || !run(required, second, 0)) {
         fputs("FAIL: service bootstrap required an exact guest acknowledgement\n", stderr);
         return 1;
     }
     puts("PASS: two task-local queues exchanged a startup token; stale ports expired");
     /* Only change the registered name. A real, live, unrelated endpoint exists. */
-    if (!run("org.macpad.probE", UINT32_C(0x41007fbe))) {
+    if (!run("org.macpad.probE", first, 0)) {
         fputs("FAIL: missing prerequisite was not isolated\n", stderr);
         return 1;
     }
     puts("PASS: missing prerequisite faulted only the client; no messages or startup");
+    if (!run(required, second, first)) {
+        fputs("FAIL: stale acknowledgement was not isolated\n", stderr);
+        return 1;
+    }
+    puts("PASS: stale acknowledgement reached the client but did not start it");
     return 0;
 }

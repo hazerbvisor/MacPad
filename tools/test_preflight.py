@@ -22,10 +22,24 @@ MAIN = struct.pack("<IIQQ", 0x80000028, 24, 992, 0)
 THREAD = struct.pack("<IIII256xQ8x", 5, 288, 6, 68, 0x123456784000)
 
 
-def thin(*commands, raw=0, kind=2):
+def thin(*commands, raw=0, kind=2, flags=0):
     body = b"".join(commands)
-    header = struct.pack("<8I", 0xFEEDFACF, pf.ARM64, raw, kind, len(commands), len(body), 0, 0)
+    header = struct.pack("<8I", 0xFEEDFACF, pf.ARM64, raw, kind, len(commands), len(body), flags, 0)
     return (header + body).ljust(1024, b"\0")
+
+
+def segment(name, sections=()):
+    body = b"".join(struct.pack("<16s16s48x", s, name) for s in sections)
+    return struct.pack("<II16s40xII", 0x19, 72+len(body), name, len(sections), 0) + body
+
+
+def loader(*extra, raw=0, sections=(b"__text",)):
+    # Deliberately no code or valid address ranges: a metadata inventory
+    # cannot establish that a file is executable.
+    version = struct.pack("<6I", 0x32, 24, 1, 0xC0000, 0xC0000, 0)
+    name = struct.pack("<III20s", 0xF, 32, 12, b"/usr/lib/dyld")
+    return thin(segment(b"__TEXT", sections), segment(b"__LINKEDIT"), version, name, THREAD,
+                *extra, raw=raw, kind=7, flags=1)
 
 
 def fat(magic):
@@ -78,6 +92,73 @@ class Preflight(unittest.TestCase):
                 read_bytes(edited)
         struct.pack_into(">I", test, 8, 0x01000007)  # Ignore non-ARM slices.
         self.assertEqual(len(read_bytes(test)), 1)
+
+    def test_loader_role(self):
+        plain = read_bytes(loader(), pf.loader_info)
+        self.assertEqual(plain["status"], "not-admitted")
+        self.assertEqual(plain["slices"][0]["blockers"], [])
+        chains = struct.pack("<IIII", 0x80000034, 16, 0xF0000000, 0x10000)
+        unknown = struct.pack("<II", 0xDEADBEEF, 8)
+        data = loader(UUID, segment(b"__DATA"), chains, unknown, raw=0x80000002,
+                      sections=(b"__text", b"__const"))
+        self.assertNotIn("blockers", read_bytes(data)[0])
+        report = read_bytes(data, pf.loader_info)
+        self.assertEqual(report["status"], "not-admitted")
+        self.assertEqual(report["slices"][0]["uuid"], LABEL)
+        self.assertEqual(report["slices"][0]["blockers"], [
+            "extra-sections", "extra-segments", "loader-chained-fixups-unsupported",
+            "loader-lc-uuid-unsupported", "unsupported-arm64e", "unsupported-load-command"])
+        for magic in pf.FAT:
+            fat_report = read_bytes(fat(magic), pf.loader_info)
+            self.assertEqual(fat_report["status"], "not-admitted")
+            first, second = fat_report["slices"]
+            self.assertIn("not-mh-dylinker", first["blockers"])
+            self.assertIn("requires-thin-image", first["blockers"])
+            self.assertIn("requires-thin-image", second["blockers"])
+            self.assertIn("unsupported-arm64e", second["blockers"])
+
+    def test_loader_negative_inventory(self):
+        for data, reason in (
+            (loader(raw=1), "unsupported-subtype"),
+            (loader(sections=()), "unsupported-text-layout"),
+            (loader(sections=(b"__const",)), "unsupported-text-layout"),
+            (loader(segment(b"__TEXT")), "duplicate-text"),
+            (loader(segment(b"__LINKEDIT", (b"__x",))), "extra-sections"),
+            (thin(UUID, kind=7), "missing-unixthread"),
+            (thin(THREAD, kind=7), "unsupported-header-flags"),
+            (thin(struct.pack("<IIII256xQ8x", 5, 288, 6, 68, 3), kind=7), "invalid-thread-pc"),
+            (thin(struct.pack("<6I", 0x32, 24, 2, 1, 0, 0), kind=7), "unsupported-platform-or-version"),
+        ):
+            self.assertIn(reason, read_bytes(data, pf.loader_info)["slices"][0]["blockers"])
+        for bad in (struct.pack("<II", 0x19, 8), struct.pack("<II", 0x32, 8),
+                    struct.pack("<II", 0x80000034, 8), struct.pack("<II56xII", 0x19, 72, 2, 0),
+                    struct.pack("<6I", 0x32, 24, 1, 2, 3, 1)):
+            with self.assertRaises(pf.Invalid):
+                read_bytes(loader(bad), pf.loader_info)
+        # Valid command extents but too many metadata reads for one file.
+        with self.assertRaisesRegex(pf.Invalid, "budget"):
+            read_bytes(thin(*([segment(b"__DATA")] * 2400), kind=7), pf.loader_info)
+
+    def test_loader_cli(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "private-name"
+            data = loader(segment(b"PRIVATE_LABEL"), UUID)
+            path.write_bytes(data)
+            before = path.stat()
+            code, out, err = invoke("--build", "fixture", "--loader", str(path))
+            self.assertEqual((code, err), (0, ""))
+            self.assertEqual(json.loads(out), {"images": [], "build": "fixture",
+                                              "loader": read_bytes(data, pf.loader_info)})
+            self.assertNotIn("PRIVATE_LABEL", out)
+            self.assertNotIn(str(path), out)
+            self.assertEqual(path.stat().st_mtime_ns, before.st_mtime_ns)
+            self.assertEqual(path.read_bytes(), data)
+            self.assertEqual(invoke("--build", "fixture", "--loader", str(path),
+                                    "--loader", str(path))[:2], (2, ""))
+            self.assertEqual(invoke("--build", "fixture")[:2], (2, ""))
+            self.assertEqual(invoke("--build", "fixture", "--image", str(path),
+                                    "--loader", str(path)+"-missing"),
+                             (1, "", "preflight: loader: cannot inspect input\n"))
 
     def test_invalid(self):
         sample = thin(UUID, THREAD, kind=7)
@@ -156,6 +237,10 @@ class Preflight(unittest.TestCase):
         self.assertEqual((code, err), (0, ""))
         images = [s[0] for s in json.loads(out)["images"]]
         self.assertEqual([im["filetype"] for im in images], [2, 6, 7])
+        code, out, err = invoke("--build", "fixture", "--loader", loader, "--image", app)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(json.loads(out)["loader"], {"status": "not-admitted",
+                                                    "slices": [dict(images[2], blockers=[])]})
         self.assertEqual(images[0]["entry"]["command"], "LC_MAIN")
         self.assertIsNone(images[1]["entry"])
         self.assertEqual(images[2]["entry"], {"command": "LC_UNIXTHREAD", "flavor": 6,

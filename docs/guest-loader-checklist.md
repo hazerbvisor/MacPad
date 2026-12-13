@@ -1,6 +1,9 @@
 # From a private dylib to guest dyld
 
-`make test-linked` proves that MacPad's own linker can run [our probe](../fixtures/dynamic/README.md). The harness calls the initializer and entry. **No Apple guest build, dyld slice, or cache UUID is verified.** These are acceptance tests, not supported features.
+`make test-linked` proves that MacPad's own linker can run [our probe](../fixtures/dynamic/README.md). After host fixture fixups, an original
+guest stub calls the initializer and branches to the app entry. **No Apple
+guest build, dyld slice, or cache UUID is verified.** These are acceptance tests,
+not supported features.
 
 ## Before running any Apple code
 
@@ -15,19 +18,25 @@ identity metadata from explicit local paths. It does not launch, copy, or send
 a system image. Reporting `arm64-fixture-only` is not a compatibility verdict;
 `unsupported-arm64e` means this runtime does not support that slice. Do not
 change signing, authorization, or security settings to get a passing result.
-Keep the report local unless you choose to share the metadata.
+Use `--loader` to list specific known fixture-mapper blockers. This role always
+returns `not-admitted`, even when the list is empty. Keep the report local
+unless you choose to share the metadata.
 
 A real build must still pass mapping and relocation checks that these original
 fixtures do not implement. In particular, [modern dyld path lookup][trie]
 uses a cache trie rather than treating a canonical row scan as sufficient,
 and [newer mapping and slide metadata][slide] must be understood before guest
-fixups. [Authenticated formats][auth] are not supported by MacPad.
+fixups. [Authenticated formats][auth] are not supported by MacPad. The standalone fixture mapper also rejects
+arbitrary loader load commands and writable linker data. Apple's
+[self-rebase before sealing][self-rebase] requires more than the fixture's
+read-only mapping and stack-only writes. Never feed a real image to the
+fixture test or treat inspection as authorization to execute it.
 
 ## Entry and proof
 
 - [ ] Mirror [XNU's loader handoff](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/mach_loader.c) to the guest dynamic linker's entry, not the app's `LC_MAIN`. Validate executable mappings and distinguish bootstrap dyld from a later in-cache handoff.
 - [ ] At initial SP, pack guest words in [Darwin order](https://github.com/apple-oss-distributions/dyld/blob/main/dyld/dyldStartup.s#L23-L85): main header address, argc, argv, NULL, envp, NULL, apple, NULL. Strings are guest-owned and NUL-terminated. Use the build's [apple parameters](https://github.com/apple-oss-distributions/dyld/blob/main/dyld/DyldProcessConfig.cpp#L603-L638), including `executable_path`, not Linux auxv. ARM64 dyld saves SP into X0 then aligns SP to 16 bytes. [Calling main](https://github.com/apple-oss-distributions/dyld/blob/main/dyld/dyldMain.cpp#L1338-L1353) with argc/argv/envp/apple is later.
-- [ ] Trace guest dyld resolving a system dependency from the pinned cache into a self-authored program that actually imports it. Record the called image/offset, result and exit. No host symbol substitutions. Bound instructions and time; report the first unsupported operation and guest-relative PC.
+- [ ] Trace guest dyld resolving a system dependency from the pinned cache into a self-authored program that actually imports it. Record the retired guest call target and return, the matched image/offset, result and exit. Withhold one cache member and require explicit failure, no import call, and no host fallback. No host symbol substitutions. Bound instructions and time; report the first unsupported operation and guest-relative PC.
 
 ## Reusable tests
 
@@ -39,3 +48,4 @@ fixups. [Authenticated formats][auth] are not supported by MacPad.
 [trie]: https://github.com/apple-oss-distributions/dyld/blob/fd8d0c4d52320ebf64db34f3cb280310d905c5ae/common/DyldSharedCache.cpp#L304-L340
 [slide]: https://github.com/apple-oss-distributions/dyld/blob/fd8d0c4d52320ebf64db34f3cb280310d905c5ae/dyld/SharedCacheRuntime.cpp#L308-L360
 [auth]: https://github.com/apple-oss-distributions/dyld/blob/fd8d0c4d52320ebf64db34f3cb280310d905c5ae/common/DyldSharedCache.cpp#L2492-L2566
+[self-rebase]: https://github.com/apple-oss-distributions/dyld/blob/fd8d0c4d52320ebf64db34f3cb280310d905c5ae/dyld/dyldMain.cpp#L1114-L1194

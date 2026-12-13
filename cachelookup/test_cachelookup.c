@@ -201,6 +201,114 @@ int main(void) {
     p[PATH_B + sizeof longest - 1] = 'x';
     fail(files, a, sizeof a - 1, MP_CACHELOOKUP_PATH);
     memcpy(data, before, sizeof data);
+    /* The main header supplies an unslid address; bytes can live in another
+     * member. Root -> "/mp/lib" -> "A.dylib"/"B.dylib" -> row 0/1. */
+    enum { TRIE = 1280 };
+    static const uint8_t trie[] = {
+        0, 1, '/', 'm', 'p', '/', 'l', 'i', 'b', 0, 11,
+        0, 2, 'A', '.', 'd', 'y', 'l', 'i', 'b', 0, 31,
+              'B', '.', 'd', 'y', 'l', 'i', 'b', 0, 34,
+        1, 0, 0, 1, 1, 0
+    };
+    uint8_t *t = q + TRIE;
+    put(p + 264, BASE + TRIE, 8);
+    put(p + 272, sizeof trie, 8);
+    memcpy(p + TRIE, trie, sizeof trie);
+    CHECK(mp_cachelookup_find(files, 2, &cache, a, sizeof a - 1, &out) == MP_CACHELOOKUP_OK);
+    memset(p + TRIE, 0, sizeof trie);
+    put(p + 264, BASE + 4 * PAGE + TRIE, 8);
+    memcpy(t, trie, sizeof trie);
+    CHECK(mp_cachelookup_find(files, 2, &cache, b, sizeof b - 1, &out) == MP_CACHELOOKUP_OK);
+    CHECK(out.file_index == 0 && out.image_index == 1 && out.header_address == SECOND);
+    fail(files, "/missing", 8, MP_CACHELOOKUP_NOT_FOUND);
+
+    for (size_t i = 0; i < sizeof trie; ++i) {
+        /* Every single-bit change in this canonical fixture is invalid. */
+        for (unsigned bit = 0; bit < 8; ++bit) {
+            t[i] ^= (uint8_t)(1u << bit);
+            fail(files, a, sizeof a - 1, MP_CACHELOOKUP_TRIE);
+            t[i] ^= (uint8_t)(1u << bit);
+        }
+        put(p + 272, i, 8);
+        fail(files, a, sizeof a - 1, MP_CACHELOOKUP_TRIE);
+        put(p + 272, sizeof trie, 8);
+    }
+    const uint64_t wrong_addr[] = {0, TRIE, BASE + TABLE, BASE + PATH_B,
+        BASE + 4 * PAGE + MAP, BASE + 5 * PAGE - 1, FIRST, UINT64_MAX};
+    for (size_t i = 0; i < sizeof wrong_addr / sizeof *wrong_addr; ++i) {
+        put(p + 264, wrong_addr[i], 8);
+        fail(files, a, sizeof a - 1, MP_CACHELOOKUP_TRIE);
+    }
+    put(p + 264, BASE + 4 * PAGE + TRIE, 8);
+    put(p + 272, UINT64_MAX, 8);
+    fail(files, a, sizeof a - 1, MP_CACHELOOKUP_TRIE);
+    put(p + 272, sizeof trie + 1, 8);
+    fail(files, a, sizeof a - 1, MP_CACHELOOKUP_TRIE);
+    put(p + 272, sizeof trie, 8);
+    put(q + 264, BASE + 4 * PAGE + TRIE, 8);
+    fail(files, a, sizeof a - 1, MP_CACHELOOKUP_TRIE);
+    put(q + 264, 0, 8);
+    t[30] = 11; /* Cycle on the non-requested path, no table fallback. */
+    fail(files, a, sizeof a - 1, MP_CACHELOOKUP_TRIE);
+    t[30] = 31; /* Shared leaf. */
+    fail(files, a, sizeof a - 1, MP_CACHELOOKUP_TRIE);
+    t[30] = 34;
+    t[35] = 0;
+    fail(files, "/missing", 8, MP_CACHELOOKUP_TRIE);
+    t[35] = 1;
+    put(p + 448, 0, 8);
+    fail(files, a, sizeof a - 1, MP_CACHELOOKUP_TRIE);
+    memcpy(data, before, sizeof data);
+
+    /* A 255-byte key needs a two-byte ULEB child offset to reach node 260. */
+    p[452] = 1;
+    memcpy(p + PATH_A, longest, sizeof longest);
+    image(one, FIRST, OFFSET_A, longest, 3);
+    put(p + 264, BASE + 4 * PAGE + TRIE, 8);
+    put(p + 272, 263, 8);
+    t[1] = 1;
+    memcpy(t + 2, longest, sizeof longest);
+    t[258] = 0x84;
+    t[259] = 2;
+    t[260] = 1;
+    CHECK(mp_cachelookup_find(files, 2, &cache, longest, sizeof longest - 1, &out) ==
+          MP_CACHELOOKUP_OK);
+    t[259] = 0;
+    fail(files, longest, sizeof longest - 1, MP_CACHELOOKUP_TRIE);
+    t[259] = 0x82;
+    fail(files, longest, sizeof longest - 1, MP_CACHELOOKUP_TRIE);
+    memcpy(data, before, sizeof data);
+
+    /* Full 32-bit row set, two RX members, two-byte offsets to 32 leaves. */
+    static const char keys[] = "0123456789abcdefghijklmnopqrstuv";
+    enum { N = 32, LEAVES = 7 + 4 * N, BYTES = LEAVES + 3 * N };
+    memset(p + TABLE, 0, PAGE - TABLE);
+    p[452] = N;
+    put(p + 264, BASE + 4 * PAGE + TRIE, 8);
+    put(p + 272, BYTES, 8);
+    t[1] = 1; t[2] = '/'; t[4] = 5; t[6] = N;
+    for (size_t i = 0; i < N; ++i) {
+        const size_t leaf = LEAVES + 3 * i, path = TABLE + 32 * N + 3 * i;
+        const size_t delta = (i % 16) * 192;
+        const uint64_t addr = BASE + (i < 16 ? 2 : 7) * PAGE + delta;
+        uint8_t *h = (i < 16 ? p : q) + PAGE + delta;
+        char key[] = {'/', keys[i], 0};
+        memcpy(p + path, key, 3);
+        put(p + TABLE + 32 * i, addr, 8);
+        put(p + TABLE + 32 * i + 24, path, 4);
+        image(h, addr, PAGE + delta, key, (uint8_t)(i + 3));
+        put(h + SEG + 32, 192, 8);
+        put(h + SEG + 48, 192, 8);
+        t[7 + 4 * i] = (uint8_t)keys[i];
+        t[9 + 4 * i] = (uint8_t)(128 | leaf);
+        t[10 + 4 * i] = 1;
+        t[leaf] = 1; t[leaf + 1] = (uint8_t)i;
+    }
+    CHECK(mp_cachelookup_find(files, 2, &cache, "/v", 2, &out) == MP_CACHELOOKUP_OK);
+    CHECK(out.image_index == 31 && out.file_index == 1);
+    t[BYTES - 2] = N;
+    fail(files, "/0", 2, MP_CACHELOOKUP_TRIE);
+    memcpy(data, before, sizeof data);
     for (size_t i = 0; i < 2; ++i) {
         for (size_t n = 0; n < SIZE; ++n) {
             files[i].size = n;
@@ -208,6 +316,6 @@ int main(void) {
         }
         files[i].size = SIZE;
     }
-    puts("cachelookup: exact split-image lookup, provenance, overlap and 16384 truncations passed");
+    puts("cachelookup: exact split-image lookup, trie agreement, provenance, overlap and 16384 truncations passed");
     return 0;
 }

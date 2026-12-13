@@ -29,7 +29,12 @@ static enum opcode decode(uint32_t w)
     }
     if ((w & 0x7fe0ffe0u) == 0x2a0003e0u) return MOVE_REG;
     if ((w & 0x3f800000u) == 0x11000000u) return ARITH_IMM;
-    if ((w & 0x3fe0fc00u) == 0x0b000000u) return ARITH_REG;
+    /* Non-flag ADD/SUB, LSL only. Bit 21 excludes extended-register
+       operands and bit 15 must be zero for W-register shifts. */
+    if ((w & 0x3fe00000u) == 0x0b000000u) {
+        if (!(w >> 31) && (w & (1u << 15))) return UNKNOWN;
+        return ARITH_REG;
+    }
     /* AND, ORR, EOR with LSL and N=0 only; MOV alias handled above.
        opc=3 sets flags; W instructions reserve imm6[5]. */
     if ((w & 0x1fe00000u) == 0x0a000000u) {
@@ -85,8 +90,8 @@ static void interpret(mp_cpu *c, uint32_t w, enum opcode op)
     } else {
         bool imm = op == ARITH_IMM;
         uint64_t lhs = imm && n == ZERO ? c->sp : reg(c, n);
-        unsigned shift = (w & (1u << 22)) ? 12 : 0;
-        uint64_t rhs = imm ? ((uint64_t)((w >> 10) & 4095) << shift) : reg(c, m);
+        unsigned shift = imm ? ((w & (1u << 22)) ? 12 : 0) : ((w >> 10) & 63);
+        uint64_t rhs = (imm ? (uint64_t)((w >> 10) & 4095) : reg(c, m)) << shift;
         v = (w & (1u << 30)) ? lhs - rhs : lhs + rhs;
     }
     if (d != ZERO) c->x[d] = narrowed(v, w);
@@ -509,7 +514,7 @@ static size_t translate(const uint8_t *text, size_t size, uint8_t *out)
             emit(&wr, (w & ~1023u) | (TEMP << 5) | TEMP);
         } else if (op == ARITH_REG || op == LOGICAL_REG) {
             /* Both classes use ZR, never SP. Replace all register fields;
-               preserve the validated logical LSL immediate in bits 15:10. */
+               preserve the validated LSL immediate in bits 15:10. */
             load_slot(&wr, TEMP, n, false, true);
             load_slot(&wr, RHS, m, false, true);
             emit(&wr, (w & ~0x001f03ffu) | (RHS << 16) | (TEMP << 5) | TEMP);

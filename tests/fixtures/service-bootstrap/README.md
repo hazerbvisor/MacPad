@@ -10,11 +10,16 @@ is transferred. Only a matching acknowledgement starts the client.
 The fixture repeats this with a different token, runs at most eight
 one-tick slices per session and expires both endpoints on task termination.
 
-The negative control changes **only** the provider's registration to
+The first negative control changes **only** the provider's registration to
 `org.macpad.probE`. A live endpoint still exists, but the exact prerequisite
 does not. The client must fault at lookup with `MP_IPC_NO_PORT`, the provider
 must remain blocked, neither receive buffer may change and no message may
-be sent. In both cases receiving on either retired endpoint must fail.
+be sent. A second control repeats the second challenge but substitutes
+the first challenge value in the provider's otherwise valid reply. Both
+messages must be received and parsed, but the client must fault without
+starting and the provider must exit normally. This simulates stale reply
+content, not reuse of an expired right. In every case receiving on either
+retired endpoint must fail.
 
 The [adapter](../../../darwinmsg/mp_darwinmsg.h) is called directly. Each
 message has a 24-byte [user header][header], [COPY_SEND][disposition],

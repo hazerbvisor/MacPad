@@ -45,7 +45,12 @@ static const uint8_t math[] = {
     LE(0xaa01fc1fu), /* orr xzr, x0, x1, lsl #63 */
     LE(0x0a0007fau), /* and w26, wzr, w0, lsl #1 */
     LE(0xaa1532b5u), /* orr x21, x21, x21, lsl #12 */
-    LE(0x2a1616d6u)  /* orr w22, w22, w22, lsl #5 */
+    LE(0x2a1616d6u), /* orr w22, w22, w22, lsl #5 */
+    LE(0x8b000cdbu), /* add x27,x6,x0,lsl #3 */
+    LE(0x4b007c1cu), /* sub w28,w0,w0,lsl #31 */
+    LE(0x8b00fffdu), /* add x29,xzr,x0,lsl #63 */
+    LE(0xcb00ffbeu), /* sub x30,x29,x0,lsl #63 */
+    LE(0x0b007c1fu)  /* add wzr,w0,w0,lsl #31 */
 };
 
 static void check_arithmetic(void)
@@ -68,6 +73,8 @@ static void check_arithmetic(void)
     assert(c.x[21] == UINT64_C(0x100100000000) && c.x[22] == 0x210000);
     assert(c.x[23] == UINT64_C(0x7fffffffffffffff) && c.x[24] == 0x7fffffff);
     assert(c.x[25] == 1 && !c.x[26]);
+    assert(c.x[27] == UINT64_C(0x91a0000000001017) && c.x[28] == 0x80000001u);
+    assert(c.x[29] == UINT64_C(0x8000000000000000) && !c.x[30] && c.sp == 4112);
     assert(c.nzcv == 0xb0000000);
 }
 
@@ -170,6 +177,37 @@ static void check_emitter(void)
     assert(mp_cpu_emit_arm64(math, sizeof math, out, need) == need);
 }
 
+static void check_shifted_arithmetic(void)
+{
+    /* Exhaust sf/op/S, shift type, extended-register bit and imm6. */
+    for (uint32_t op = 0; op < 8; ++op) {
+        for (uint32_t modifier = 0; modifier < 512; ++modifier) {
+            const uint32_t w = 0x0b010001u | (op << 29) | ((modifier >> 6) << 21)
+                             | ((modifier & 63) << 10); /* Rd aliases Rm */
+            const uint8_t code[] = {LE(w)};
+            const int valid = !(op & 1) && modifier < (op < 4 ? 32u : 64u);
+            const uint64_t a = UINT64_C(0xfeda98babba47ccc), b = UINT64_C(0xf1234567ee133359);
+            mp_cpu c = {.pc = VA, .sp = 16, .nzcv = 0x60000000, .x = {a, b}};
+            assert(mp_cpu_run(&c, code, sizeof code, VA, 1) ==
+                   (valid ? MP_CPU_LIMIT : MP_CPU_UNSUPPORTED));
+            assert(c.pc == VA + (valid ? 4 : 0) && c.sp == 16 && c.nzcv == 0x60000000);
+            uint8_t out[24] = {0};
+            const size_t bytes = mp_cpu_emit_arm64(code, sizeof code, out, sizeof out);
+            if (!valid) {
+                assert(!bytes && c.x[1] == b);
+                for (size_t i = 0; i < sizeof out; ++i) assert(!out[i]);
+                continue;
+            }
+            const uint64_t rhs = b * (UINT64_C(1) << modifier);
+            const uint64_t result = op & 2 ? a - rhs : a + rhs;
+            assert(c.x[0] == a && c.x[1] == (op < 4 ? (uint32_t)result : result));
+            /* Only the guest's shift, width and operation survive translation. */
+            const uint8_t rewritten[] = {LE(0x0b0a0129u | (op << 29) | (modifier << 10))};
+            assert(bytes == sizeof out && !memcmp(out + 12, rewritten, sizeof rewritten));
+        }
+    }
+}
+
 static void check_logical_encodings(void)
 {
     /* All sf/opc, shift-type, N and imm6 combinations, including reserved
@@ -238,6 +276,7 @@ int main(int argc, char **argv)
     check_bounds();
     check_emitter();
     check_logical_encodings();
-    puts("CPU: arithmetic, 8192 logical encodings, service/resume, budget, bounds, backend, ARM64 emission passed");
+    check_shifted_arithmetic();
+    puts("CPU: 4096 shifted arithmetic and 8192 logical encodings, service/resume, budget, bounds, backend, ARM64 emission passed");
     return 0;
 }

@@ -20,9 +20,9 @@ not elapsed time; if it expires on a branch, the new PC is checked at the next
 fetch.
 
 - Implements W/X MOVZ, MOVN, MOVK, MOV register, ADD/SUB immediate (including SP),
-  unshifted register ADD/SUB, register AND/ORR/EOR, B, CBZ/CBNZ, RET X30,
-  NOP and SVC #0x80. Logical operations accept an optional LSL on the second
-  source (0–31 for W, 0–63 for X). Register 31 is ZR, never SP. Inverted
+  register ADD/SUB and AND/ORR/EOR, B, CBZ/CBNZ, RET X30, NOP and SVC #0x80.
+  These register operations accept an optional LSL on the second source
+  (0–31 for W, 0–63 for X). In those forms register 31 is ZR, never SP. Inverted
   operands, other shifts, logical immediates and flag-setting forms are
   unsupported.
 - This API excludes guest memory operations and flag updates. Arithmetic wraps,
@@ -115,9 +115,13 @@ qemu-aarch64. It statically links the translated arithmetic fixture into an
 ARM64 test executable and compares the entire register bank to the interpreter.
 
 `sh cpu/test.sh --compiled` uses Clang and llvm-objcopy (override with
-`CLANG` and `LLVM_OBJCOPY`) to compile three freestanding C fixtures
+`CLANG` and `LLVM_OBJCOPY`) to compile four freestanding C fixtures
 as arm64 macOS objects and read their isolated `__TEXT,__text` sections.
 The vector copy must compile to post-indexed LDR/STR; the dependency-slot
 lookup must emit test-bit branches, and the aligned frame must mask SP.
-The tests check checksums, data, access counts, inactive-table short-circuiting,
-stack restoration and parity with accepting/declining test backends. They do not load macOS or execute the objects on the host.
+The fourth fixture indexes past the arguments and walks the environment
+using the [published stack convention](https://github.com/apple-oss-distributions/dyld/blob/main/dyld/DyldProcessConfig.cpp#L143-L162);
+it must use register ADD with LSL #3. Tests check checksums, data, guest
+access counts, inactive-table short-circuiting, stack restoration, missing
+terminators and parity with accepting/declining test backends. They do not
+load macOS or execute the objects on the host.

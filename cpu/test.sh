@@ -9,13 +9,14 @@ trap 'rm -rf "$build"' EXIT
 "$build/test-mapped"
 
 if [ "${1:-}" = "--compiled" ]; then
-    for source in copy_vector resolve_slot align_frame; do
+    for source in copy_vector resolve_slot align_frame find_metadata; do
         "${CLANG:-clang}" --target=arm64-apple-macos11 -Os -ffreestanding -fno-stack-protector \
             -fno-unroll-loops -fno-vectorize -fno-slp-vectorize -c "$source.c" -o "$build/$source.o"
         "${LLVM_OBJCOPY:-llvm-objcopy}" --dump-section "__TEXT,__text=$build/$source.bin" \
             "$build/$source.o" "$build/copy.o"
     done
-    "$build/test-mapped" "$build/copy_vector.bin" "$build/resolve_slot.bin" "$build/align_frame.bin"
+    "$build/test-mapped" "$build/copy_vector.bin" "$build/resolve_slot.bin" \
+        "$build/align_frame.bin" "$build/find_metadata.bin"
 fi
 
 if [ "${1:-}" = "--arm64" ]; then

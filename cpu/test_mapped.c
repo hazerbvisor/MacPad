@@ -1019,12 +1019,47 @@ static void check_compiled_frame(const char *path)
     puts("CPU: compiled ARM64 Mach-O frame aligned the guest stack and restored SP/FP/LR");
 }
 
+static void check_compiled_metadata(const char *path)
+{
+    uint32_t code[64];
+    const size_t words = read_compiled(path, code);
+    unsigned scaled = 0;
+    for (size_t i = 0; i < words; ++i)
+        if ((code[i] & 0xffe0fc00u) == 0x8b000c00u) ++scaled;
+    assert(scaled); /* The guest must multiply its dynamic index by eight. */
+    const mp_cpu start = {.pc = TEXT, .sp = DATA, .x = {DATA}, .nzcv = 0xb0000000};
+    for (unsigned argc = 0; argc <= 3; ++argc) {
+        for (unsigned envc = 0; envc <= 3 - argc; ++envc) {
+            memory m = fixture(code, words);
+            m.data[0] = 1;
+            m.data[8] = (uint8_t)argc;
+            for (unsigned i = 0; i < argc; ++i) m.data[(2 + i) * 8] = 0xa1;
+            for (unsigned i = 0; i < envc; ++i) m.data[(3 + argc + i) * 8] = 0xb2;
+            const unsigned metadata = (4 + argc + envc) * 8;
+            m.data[metadata] = 0xc3;
+            for (int accept = -1; accept <= 1; ++accept)
+                for (size_t budget = 0; budget <= 16; ++budget)
+                    compare_backend(m, start, budget, accept);
+            mp_cpu c = start;
+            assert(run(&c, &m, 32) == MP_CPU_EXIT && c.x[0] == DATA + metadata);
+            assert(m.reads == 2 + envc && !m.writes && c.sp == DATA && c.nzcv == start.nzcv);
+        }
+    }
+    /* No envp terminator in guest memory: the next load must fault. */
+    memory bad = fixture(code, words);
+    memset(bad.data + 24, 1, sizeof bad.data - 24);
+    mp_cpu c = start;
+    assert(run(&c, &bad, 64) == MP_CPU_FAULT && bad.reads == 7 && !bad.writes);
+    puts("CPU: compiled ARM64 Mach-O argument index and environment walk passed");
+}
+
 int main(int argc, char **argv)
 {
-    if (argc >= 2 && argc <= 4) {
+    if (argc >= 2 && argc <= 5) {
         check_compiled_vector(argv[1]);
         if (argc >= 3) check_compiled_slot(argv[2]);
-        if (argc == 4) check_compiled_frame(argv[3]);
+        if (argc >= 4) check_compiled_frame(argv[3]);
+        if (argc == 5) check_compiled_metadata(argv[4]);
         return 0;
     }
     check_nested();

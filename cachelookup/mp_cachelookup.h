@@ -12,7 +12,7 @@ enum { MP_CACHELOOKUP_IMAGES = 32, MP_CACHELOOKUP_NAME = 255 };
 typedef enum {
     MP_CACHELOOKUP_OK, MP_CACHELOOKUP_ARGUMENT, MP_CACHELOOKUP_CACHE,
     MP_CACHELOOKUP_TABLE, MP_CACHELOOKUP_PATH, MP_CACHELOOKUP_IMAGE,
-    MP_CACHELOOKUP_OVERLAP, MP_CACHELOOKUP_NOT_FOUND
+    MP_CACHELOOKUP_OVERLAP, MP_CACHELOOKUP_NOT_FOUND, MP_CACHELOOKUP_TRIE
 } mp_cachelookup_status;
 
 typedef struct {
@@ -23,7 +23,8 @@ typedef struct {
 } mp_cachelookup_result;
 
 /* Validate our inert split-cache fixture, then look up one exact absolute
- * install name. name_size counts readable bytes, excluding any final NUL.
+ * install name. Any advertised path trie must agree with all index rows.
+ * name_size counts readable bytes, excluding any final NUL.
  * Keep all input stable and separate from out for the call. Any failure
  * clears out. No I/O, host path resolution, byte ownership or execution. */
 mp_cachelookup_status mp_cachelookup_find(const mp_cachemeta_file *files, size_t count,

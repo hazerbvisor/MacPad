@@ -7,7 +7,7 @@ read, without elevated privileges.
 
 ```sh
 python3 -I -B tools/macpad_preflight.py --build 25G83 \
-  --image /usr/lib/dyld --image /sbin/launchd
+  --loader /usr/lib/dyld --image /sbin/launchd
 ```
 
 If available as a regular local file, append `--cache /explicit/path/to/cache`
@@ -17,8 +17,8 @@ specify a readable regular file directly. No image extraction is required.
 
 This is a header inventory, **not a compatibility or signature check**. A
 successful read does not imply the image can be mapped, linked or launched.
-Each element of `images` corresponds to one input in order; its list contains
-the declared ARM64 slices only. The following is an example using a synthetic
+Each element of `images` corresponds to one `--image` in order; its list
+contains declared ARM64 slices only. The following `--image` example uses a synthetic
 arm64e header with high subtype capability bits. An unsupported subtype still
 returns a metadata report and exits 0:
 
@@ -45,6 +45,31 @@ returns a metadata report and exits 0:
   dyld v1 cache headers. Invalid metadata, missing inputs, read limits and
   unavailable files fail without partial reports (exit 1; usage errors exit 2).
 
+## Bootstrap loader blockers
+
+Use `--loader PATH` once instead of or alongside `--image` (eight inputs
+total, excluding the optional cache). The tool reports `loader.status` as
+**`not-admitted` unconditionally** on every successful loader inventory.
+Each `loader.slices[]` record adds a sorted list of observed `blockers`.
+These are mismatches with [MacPad's fixture mapper](../image/mp_image.c),
+not errors in the supplied OS or instructions to modify its files.
+
+* `unsupported-arm64e` and `unsupported-subtype` refer to the raw guest ABI.
+  A universal file adds `requires-thin-image` even if one slice is plain ARM64.
+* `loader-lc-uuid-unsupported` and `loader-chained-fixups-unsupported`
+  specifically describe **loader** commands, not the app/dylib code path.
+  Other unrecognized commands yield `unsupported-load-command`.
+* `extra-segments` or `extra-sections` identify layouts beyond the original
+  loader's single `__TEXT,__text` section and sectionless `__LINKEDIT`.
+  Labels from the file are compared locally, not printed. Checks also cover
+  the expected role, header flags, command counts and selected required fields.
+
+An **empty list** means only that this limited scan found no known mismatch.
+It does not establish the build, validate mappings, thread state, fixup targets,
+signatures, cache membership or guest execution. No input is cleared to run.
+The optional cache UUID identifies that file, **not** the embedded dyld image.
+See the [separate guest loader prerequisites](../docs/guest-loader-checklist.md).
+
 ## Checks
 
 `sh tools/test.sh` uses only self-authored metadata. With previously built
@@ -53,6 +78,7 @@ MacPad fixtures, also run:
 ```sh
 sh tools/test.sh build/dynamic/mp-probe build/dynamic/libMacPadProbe.dylib \
   build/dyld-start/mp-dyld
+python3 -I -B tools/macpad_preflight.py --build fixture --loader build/dyld-start/mp-dyld
 ```
 
 Layout references: [Mach-O load commands](https://github.com/apple-oss-distributions/xnu/blob/main/EXTERNAL_HEADERS/mach-o/loader.h),

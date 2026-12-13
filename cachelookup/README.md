@@ -37,6 +37,32 @@ then a sectionless RX `__TEXT`, a unique nonzero `LC_UUID`, and an
 whose name exactly matches the row. These restrictions are fixture policy,
 not macOS format requirements. UUIDs are labels, not authentication.
 
-This bounded table scan does **not** implement Apple's modern path trie,
-aliases, old image tables, version selection, symbol lookup, mapping, slide,
-fixups, execution, or compatibility with real caches.
+## Optional path-trie agreement
+
+The main [header](https://github.com/apple-oss-distributions/dyld/blob/fd8d0c4d52320ebf64db34f3cb280310d905c5ae/include/mach-o/dyld_cache_format.h#L66-L78)
+describes the path trie with a 64-bit **unslid VA** at 264 and a 64-bit
+byte length at 272. Both zero means MacPad's original table-only fixture.
+Otherwise the entire trie must fit in one member's first R-labelled mapping,
+outside its metadata, image records and path strings. Neither value may be
+supplied by a child. Never fall back to a table result on trie failure.
+
+The test profile uses [edge labels and ULEB offsets](https://github.com/apple-oss-distributions/dyld/blob/fd8d0c4d52320ebf64db34f3cb280310d905c5ae/common/MachOFile.cpp#L1701-L1783)
+and one-byte terminal indexes. A bounded work queue checks **all** paths, not
+just the requested one. Each edge partitions the remaining canonical rows by
+prefix; each terminal must consume its exact row. This rejects missing rows,
+aliases, conflicting indexes, empty edges, reused nodes, cycles, overlapping
+nodes and unreachable bytes. At most 64 nodes and 16 KiB; no padding inside
+the trie span. These are fixture limits, not Apple limits.
+
+## Why a real cache must stop here
+
+1. Apple [selects a trie for mappingOffset >= 0x118](https://github.com/apple-oss-distributions/dyld/blob/fd8d0c4d52320ebf64db34f3cb280310d905c5ae/common/DyldSharedCache.cpp#L291-L340),
+   including aliases absent from the image rows. The table-only fixture and
+   strict one-to-one trie subset are not substitutes for that lookup policy.
+2. Apple [selects mapping and slide data by header extent](https://github.com/apple-oss-distributions/dyld/blob/fd8d0c4d52320ebf64db34f3cb280310d905c5ae/dyld/SharedCacheRuntime.cpp#L308-L360).
+   MacPad rejects those per-mapping slide tables. Recognizing an ARM64e
+   cache label is not support for [v3/v5 authenticated fixups](https://github.com/apple-oss-distributions/dyld/blob/fd8d0c4d52320ebf64db34f3cb280310d905c5ae/common/DyldSharedCache.cpp#L2492-L2566);
+   lookup and in-cache handoff require plain ARM64.
+
+These checks neither authenticate bytes nor establish compatible mappings,
+symbols, fixups or a working dyld restart. Only use self-authored fixtures.
