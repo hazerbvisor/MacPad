@@ -10,14 +10,17 @@ enum GuestCheck: Equatable, Sendable {
     }
 
     static func run() -> Self {
-        Self(exitCode: mp_guest_smoke())
+        let mailbox = mp_guest_smoke()
+        guard mailbox == 0 else { return Self(exitCode: mailbox) }
+        let memory = mp_guest_memory_smoke()
+        return Self(exitCode: memory == 0 ? 0 : memory + 100)
     }
 
     var summary: String {
         switch self {
         case .notRun: return "Not run"
         case .running: return "Running…"
-        case .passed: return "Passed · ping → pong"
+        case .passed: return "Passed · mailbox and guest memory"
         case let .failed(code): return "Failed (code \(code))"
         }
     }

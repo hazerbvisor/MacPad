@@ -131,10 +131,53 @@ static void invalid_words(void) {
     unchanged(&bus, OWNER, x, MP_IPC_EMPTY);
 }
 
+typedef struct {
+    unsigned calls;
+    int result;
+} source;
+
+static int fixture_read(void *ctx, uint64_t address, uint8_t *out, size_t length) {
+    source *src = ctx;
+    const uint8_t bytes[] = {0x80, 0x00, 0x42, 0x7f, 0xab, 0xcd, 0xef, 0xf1};
+    ++src->calls;
+    CHECK(address == UINT64_MAX - (length - 1));
+    CHECK(length > 0 && length <= sizeof bytes);
+    /* Even a failed callback may have modified the scratch buffer. */
+    memcpy(out, bytes, length);
+    return src->result;
+}
+
+static void guest_service_read(void) {
+    source src = {0, 1};
+    uint64_t out = UINT64_MAX;
+    CHECK(!mp_mailbox_read_guest_u64(NULL, &src, 0, 1, &out));
+    CHECK(!mp_mailbox_read_guest_u64(fixture_read, &src, 0, 1, NULL));
+    CHECK(!mp_mailbox_read_guest_u64(fixture_read, &src, 0, 0, &out));
+    CHECK(!mp_mailbox_read_guest_u64(fixture_read, &src, 0, 9, &out));
+    CHECK(!mp_mailbox_read_guest_u64(fixture_read, &src, 0, SIZE_MAX, &out));
+    CHECK(!mp_mailbox_read_guest_u64(fixture_read, &src, UINT64_MAX, 2, &out));
+    CHECK(src.calls == 0 && out == UINT64_MAX);
+    for (int result = -1; result <= 2; ++result) {
+        if (result == 1) continue;
+        src.result = result;
+        CHECK(!mp_mailbox_read_guest_u64(fixture_read, &src, UINT64_MAX - 7, 8, &out));
+        CHECK(out == UINT64_MAX);
+    }
+    CHECK(src.calls == 3);
+    src.result = 1;
+    const uint64_t expected = UINT64_C(0xf1efcdab7f420080);
+    for (size_t n = 1; n <= 8; ++n) {
+        CHECK(mp_mailbox_read_guest_u64(fixture_read, &src, UINT64_MAX - (n - 1), n, &out) == 1);
+        CHECK(out == (expected & (UINT64_MAX >> (8 * (8 - n)))));
+    }
+    CHECK(src.calls == 11);
+}
+
 int main(void) {
     retry_and_fifo();
     byte_order_and_bounds();
     invalid_words();
-    puts("mailbox: retry, FIFO, permissions, register ABI and bounds passed");
+    guest_service_read();
+    puts("mailbox: retry, FIFO, permissions, register ABI, bounds and guest reads passed");
     return EXIT_SUCCESS;
 }

@@ -21,12 +21,12 @@ In this design, each virtual task is a data structure, not a host process or a s
 
 ## Current runtime contracts
 
-The smoke test runs cooperative guest tasks and models block/wake over a synthetic service protocol. The [iPad diagnostic](../ipad/README.md) runs the linked test and checks host Metal separately. Neither consumes real macOS binaries.
+The smoke tests cover block/wake over a synthetic service protocol and private guest stacks that survive cooperative yields. The [iPad diagnostic](../ipad/README.md) runs both checks and tests host Metal separately. Neither consumes real macOS binaries.
 
 | Component | What to check | What it does not prove |
 | --- | --- | --- |
 | `loader/` | Validate a self-authored ARM64 Mach-O fixture's header, mapped ranges and entry point before use. Reject truncated input. | Dynamic linking or shared-cache support. |
-| `guestdata/` | Store private fixture data in bounded task-owned buffers with range and permission checks. | An ARM64 memory backend, shared mappings, or Darwin virtual memory. |
+| `guestdata/` | Fetch and transfer through bounded, task-owned mappings with explicit permissions. | Shared mappings or Darwin virtual memory. |
 | `cpu/` | Run a bounded ARM64 instruction subset. Hand control to the runtime on a guest service request; report unsupported instructions explicitly. | General ARM64 compatibility or JIT execution on the iPad. |
 | `scheduler/` | Round-robin guest callbacks have bounded dispatch, explicit blocking and safe wakeup. | Real guest thread or process APIs. |
 | `ipc/`, `mailbox/` | Deliver a bounded message only to a task with receive rights. Test a full queue and a denied sender. | Binary compatibility with Mach messages or system services. |
@@ -36,7 +36,7 @@ The smoke test runs cooperative guest tasks and models block/wake over a synthet
 
 ## Successive integration tests
 
-These are acceptance criteria; the synthetic roundtrip is exercised by `make test`. See [desktop bring-up gates](bringup.md) for the remaining milestones.
+These are acceptance criteria; `make test` exercises the synthetic roundtrip and the mapped stacks. See [desktop bring-up gates](bringup.md) for the remaining milestones.
 
 1. **Two-task round trip.** Two ARM64 fixtures share a protocol, not private memory. A sends `ping`; B replies `pong`. Check payloads, recipient and both exit states. Repeat with no send right, no receiver and an invalid address. Require a denial, timeout or fault, never a hang.
 2. **Dynamic loading.** Link a self-authored executable with one library. Verify a known return value, then remove the library and check that the failure names it. Separately verify the guest version's [dyld](https://github.com/apple-oss-distributions/dyld) and shared cache.

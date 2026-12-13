@@ -13,12 +13,15 @@ typedef enum {
     MP_GUESTDATA_RANGE,
     MP_GUESTDATA_READ_ONLY,
     MP_GUESTDATA_OVERLAP,
-    MP_GUESTDATA_FULL
+    MP_GUESTDATA_FULL,
+    MP_GUESTDATA_NOT_EXECUTABLE
 } mp_guestdata_status_t;
 
+/* Mutually exclusive guest permissions, not a bitmask. */
 typedef enum {
     MP_GUESTDATA_RO = 1,
-    MP_GUESTDATA_RW = 2
+    MP_GUESTDATA_RW = 2,
+    MP_GUESTDATA_RX = 4
 } mp_guestdata_mode_t;
 
 /* Host-owned, fixed-size storage. Only the implementation edits these fields. */
@@ -49,5 +52,16 @@ mp_guestdata_status_t mp_guestdata_read(const mp_guestdata_t *data,
                                         uint64_t offset, void *out, size_t length);
 mp_guestdata_status_t mp_guestdata_write(mp_guestdata_t *data,
                                          uint64_t offset, const void *src, size_t length);
+
+/* Validate an entire write without changing memory or reserving a region.
+ * Callers must keep the mapping stable until the subsequent write. */
+mp_guestdata_status_t mp_guestdata_check_write(const mp_guestdata_t *data,
+                                               uint64_t offset, size_t length);
+
+/* Copy guest instruction bytes from one RX region without executing them.
+ * RO and RW regions return MP_GUESTDATA_NOT_EXECUTABLE. Like read, fetch
+ * leaves out unchanged on failure; alignment is the guest CPU's concern. */
+mp_guestdata_status_t mp_guestdata_fetch(const mp_guestdata_t *data,
+                                         uint64_t address, void *out, size_t length);
 
 #endif

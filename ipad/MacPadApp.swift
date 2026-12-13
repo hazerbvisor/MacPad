@@ -74,7 +74,7 @@ private struct GuestDiagnostics: View {
         Section {
             Label("Guest self-test", systemImage: "cpu")
                 .font(.title2.weight(.semibold))
-            Text("Run two built-in ARM64 test programs in the interpreter and check that they exchange a message and exit.")
+            Text("Run built-in ARM64 programs to check message delivery, isolated stacks, and memory faults.")
                 .foregroundStyle(.secondary)
             Button {
                 runGuest()

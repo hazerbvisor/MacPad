@@ -8,7 +8,8 @@ _Static_assert(offsetof(mp_cpu, x) == 0 && offsetof(mp_cpu, sp) == 31 * 8,
 
 enum opcode {
     MOVE_WIDE, MOVE_REG, ARITH_IMM, ARITH_REG, NOP,
-    BRANCH, COMPARE_BRANCH, RETURN, SERVICE, UNKNOWN
+    BRANCH, COMPARE_BRANCH, RETURN, SERVICE, UNKNOWN,
+    TRANSFER, CALL, SUB_FLAGS, COND_BRANCH
 };
 enum { BLOCK_LIMIT = 64, ZERO = 31, TEMP = 9, RHS = 10 };
 
@@ -83,6 +84,12 @@ static uint64_t displacement(uint32_t imm, unsigned bits)
     return (((uint64_t)imm ^ sign) - sign) * 4;
 }
 
+static bool compare_branch_taken(const mp_cpu *cpu, uint32_t w)
+{
+    bool nonzero = narrowed(reg(cpu, w & 31), w) != 0;
+    return nonzero == ((w & (1u << 24)) != 0);
+}
+
 mp_cpu_stop mp_cpu_run_with_backend(mp_cpu *cpu, const uint8_t *text, size_t size,
                                     uint64_t guest_base, size_t budget,
                                     mp_cpu_backend backend, void *context)
@@ -107,6 +114,7 @@ mp_cpu_stop mp_cpu_run_with_backend(mp_cpu *cpu, const uint8_t *text, size_t siz
                 mp_cpu result = *cpu;
                 if (backend(context, &result, text + offset, count * 4) == 1) {
                     result.pc = cpu->pc + count * 4;
+                    result.nzcv = cpu->nzcv;
                     *cpu = result;
                     budget -= count;
                     continue;
@@ -133,9 +141,7 @@ mp_cpu_stop mp_cpu_run_with_backend(mp_cpu *cpu, const uint8_t *text, size_t siz
             cpu->pc += displacement(w & 0x03ffffffu, 26);
             break;
         case COMPARE_BRANCH: {
-            bool nonzero = narrowed(reg(cpu, w & 31), w) != 0;
-            bool cbnz = (w & (1u << 24)) != 0;
-            cpu->pc += nonzero == cbnz
+            cpu->pc += compare_branch_taken(cpu, w)
                        ? displacement((w >> 5) & 0x7ffffu, 19) : 4;
             break;
         }
@@ -150,6 +156,136 @@ mp_cpu_stop mp_cpu_run(mp_cpu *cpu, const uint8_t *text, size_t size,
                        uint64_t guest_base, size_t budget)
 {
     return mp_cpu_run_with_backend(cpu, text, size, guest_base, budget, NULL, NULL);
+}
+
+/* Mapped-only opcodes never reach the arithmetic backend or emitter. */
+static enum opcode decode_mapped(uint32_t w)
+{
+    if ((w & 0x3f800000u) == 0x39000000u) return TRANSFER;
+    if ((w & 0xfc000000u) == 0x94000000u) return CALL;
+    if ((w & 0xfffffc1fu) == 0xd65f0000u) return RETURN;
+    if ((w & 0x7f800000u) == 0x71000000u) return SUB_FLAGS;
+    if ((w & 0xff000010u) == 0x54000000u) return COND_BRANCH;
+    return decode(w);
+}
+
+static bool transfer(mp_cpu *cpu, uint32_t w, mp_cpu_access read,
+                     mp_cpu_access write, void *context)
+{
+    const unsigned t = w & 31, n = (w >> 5) & 31, scale = w >> 30;
+    const size_t size = 1u << scale;
+    const uint64_t base = n == ZERO ? cpu->sp : reg(cpu, n);
+    const uint64_t offset = (uint64_t)((w >> 10) & 4095) << scale;
+    if ((n == ZERO && (base & 15)) || offset > UINT64_MAX - base)
+        return false;
+    const uint64_t address = base + offset;
+    if (size - 1 > UINT64_MAX - address) return false;
+
+    /* The entire access is one transaction, even when it crosses a page. */
+    uint8_t bytes[8] = {0};
+    if (w & (1u << 22)) {
+        if (!read || read(context, address, bytes, size) != 1) return false;
+        uint64_t result = 0;
+        for (size_t i = 0; i < size; ++i)
+            result |= (uint64_t)bytes[i] << (8 * i);
+        if (t != ZERO) cpu->x[t] = result;
+        return true;
+    }
+    const uint64_t value = reg(cpu, t);
+    for (size_t i = 0; i < size; ++i) bytes[i] = (uint8_t)(value >> (8 * i));
+    return write && write(context, address, bytes, size) == 1;
+}
+
+static void subtract_flags(mp_cpu *cpu, uint32_t w)
+{
+    const unsigned d = w & 31, n = (w >> 5) & 31;
+    const unsigned shift = (w & (1u << 22)) ? 12 : 0;
+    const uint64_t a = narrowed(n == ZERO ? cpu->sp : reg(cpu, n), w);
+    const uint64_t b = (uint64_t)((w >> 10) & 4095) << shift;
+    const uint64_t result = narrowed(a - b, w);
+    const uint64_t sign = UINT64_C(1) << ((w >> 31) ? 63 : 31);
+    const bool overflow = ((a ^ b) & (a ^ result) & sign) != 0;
+    cpu->nzcv = ((result & sign) ? 0x80000000u : 0u) |
+                (result == 0 ? 0x40000000u : 0u) |
+                (a >= b ? 0x20000000u : 0u) |
+                (overflow ? 0x10000000u : 0u);
+    if (d != ZERO) cpu->x[d] = result; /* CMP discards the result, not SP. */
+}
+
+static bool condition_holds(uint32_t flags, unsigned cond)
+{
+    const bool n = (flags & 0x80000000u) != 0, z = (flags & 0x40000000u) != 0;
+    const bool c = (flags & 0x20000000u) != 0, v = (flags & 0x10000000u) != 0;
+    bool holds;
+    switch (cond >> 1) {
+    case 0: holds = z; break;           /* EQ / NE */
+    case 1: holds = c; break;           /* CS / CC */
+    case 2: holds = n; break;           /* MI / PL */
+    case 3: holds = v; break;           /* VS / VC */
+    case 4: holds = c && !z; break;     /* HI / LS */
+    case 5: holds = n == v; break;      /* GE / LT */
+    case 6: holds = !z && n == v; break; /* GT / LE */
+    default: return true;               /* AL and NV are unconditional in A64. */
+    }
+    return (cond & 1) ? !holds : holds;
+}
+
+mp_cpu_stop mp_cpu_run_mapped(mp_cpu *cpu, size_t budget, mp_cpu_access fetch,
+                              mp_cpu_access read, mp_cpu_access write,
+                              void *context)
+{
+    if (!cpu || !fetch) return MP_CPU_FAULT;
+    while (budget) {
+        const uint64_t pc = cpu->pc;
+        uint8_t bytes[4] = {0};
+        if ((pc & 3) || pc > UINT64_MAX - 4 ||
+            fetch(context, pc, bytes, sizeof bytes) != 1)
+            return MP_CPU_FAULT;
+        const uint32_t w = read_word(bytes);
+        const enum opcode op = decode_mapped(w);
+        uint64_t next = pc + 4;
+        if (arithmetic(op)) {
+            interpret(cpu, w, op);
+        } else {
+            switch (op) {
+            case TRANSFER:
+                if (!transfer(cpu, w, read, write, context)) return MP_CPU_FAULT;
+                break;
+            case SUB_FLAGS:
+                subtract_flags(cpu, w);
+                break;
+            case SERVICE:
+                cpu->pc = next;
+                return MP_CPU_SVC;
+            case RETURN:
+                next = reg(cpu, (w >> 5) & 31);
+                if (!next) return MP_CPU_EXIT;
+                if (next & 3) return MP_CPU_FAULT;
+                break;
+            case CALL:
+            case BRANCH:
+            case COMPARE_BRANCH:
+            case COND_BRANCH: {
+                const bool direct = op == CALL || op == BRANCH;
+                if (!direct && !(op == COMPARE_BRANCH ? compare_branch_taken(cpu, w)
+                                                       : condition_holds(cpu->nzcv, w & 15)))
+                    break;
+                const uint64_t delta = direct ? displacement(w & 0x03ffffffu, 26)
+                                               : displacement((w >> 5) & 0x7ffffu, 19);
+                next = pc + delta;
+                /* A negative displacement is represented modulo 2^64. */
+                if ((delta >> 63) ? next > pc : next < pc) return MP_CPU_FAULT;
+                if (op == CALL) cpu->x[30] = pc + 4;
+                break;
+            }
+            default:
+                return MP_CPU_UNSUPPORTED;
+            }
+        }
+        cpu->pc = next;
+        --budget;
+    }
+    return MP_CPU_LIMIT;
 }
 
 /* AArch64 code generator. The generated leaf receives the register bank in X0.

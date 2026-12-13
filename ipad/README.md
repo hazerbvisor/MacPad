@@ -4,7 +4,7 @@ Open **MacPad.xcodeproj** in Xcode, select the **MacPad** scheme and an iPad sim
 
 ## Run the checks
 
-- **Run guest self-test** calls `mp_guest_smoke()` in [the shared C runtime](../demo/mp_demo.c) via a Swift bridging header. The interpreter runs two built-in ARM64 programs. **Passed · ping → pong** means the fixture verified the exchange and both programs exited. Any nonzero return displays **Failed** and the code. The button is disabled while the check runs, and you can tap **Run guest again** afterwards.
+- **Run guest self-test** calls the shared C fixtures via the Swift bridging header. **Passed · mailbox and guest memory** means the synthetic ping/pong exchange completed and the private-stack and fault-isolation checks passed. Codes 101–107 identify guest-memory fixture failures. The button is disabled during the check; tap **Run guest again** to repeat it. This is not a macOS boot or an iPad JIT check.
 - **Check host** reads the CPU architecture and OS version, allocates a shared RGBA texture, clears it to magenta on the GPU, and verifies its bytes on the CPU. Failures show a specific diagnostic. **Share host report** shares only the host check, and only when you choose a destination.
 
 Both checks run off the UI thread and are independent. A Metal pass does not prove that the guest runs, and a guest pass does not demonstrate a desktop, JIT, Finder, or macOS boot. Simulator GPU results do not describe iPad hardware.

@@ -1,5 +1,6 @@
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 #include "mp_demo.h"
 #include "mp_cpu.h"
 #include "mp_fixture.h"
@@ -166,4 +167,134 @@ int mp_guest_smoke_trace(FILE *output) {
 
 int mp_guest_smoke(void) {
     return mp_guest_smoke_trace(NULL);
+}
+
+/* A second, independent smoke check. Do not weaken the existing mailbox trace. */
+#define STACK_BASE MP_FIXTURE_DATA
+#define STACK_TOP (STACK_BASE + UINT64_C(64))
+#define CROSS_PAGE (STACK_BASE + MP_MACHO_PAGE_SIZE)
+#define NOP 0xd503201fu
+#define LDR_X(reg, base, word) (0xf9400000u | ((word) << 10) | ((base) << 5) | (reg))
+#define STR_X(reg, base, word) (0xf9000000u | ((word) << 10) | ((base) << 5) | (reg))
+#define ADD_X(reg, base, imm) (0x91000000u | ((imm) << 10) | ((base) << 5) | (reg))
+#define SUB_X(reg, base, imm) (0xd1000000u | ((imm) << 10) | ((base) << 5) | (reg))
+
+typedef struct {
+    mp_guestdata_t memory;
+    mp_cpu cpu;
+    size_t yields;
+    mp_cpu_stop stop;
+    int service_fault;
+} memory_task;
+
+static int fetch_bytes(void *ctx, uint64_t va, uint8_t *bytes, size_t len) {
+    return mp_guestdata_fetch(ctx, va, bytes, len) == MP_GUESTDATA_OK;
+}
+
+static int read_bytes(void *ctx, uint64_t va, uint8_t *bytes, size_t len) {
+    return mp_guestdata_read(ctx, va, bytes, len) == MP_GUESTDATA_OK;
+}
+
+static int write_bytes(void *ctx, uint64_t va, uint8_t *bytes, size_t len) {
+    return mp_guestdata_write(ctx, va, bytes, len) == MP_GUESTDATA_OK;
+}
+
+static int init_memory_task(memory_task *m, const uint32_t *words, size_t n) {
+    task *image = calloc(1, sizeof *image);
+    if (!image) return 0;
+    mp_guestdata_init(&m->memory);
+    const int ok = init_task(image, words, n) &&
+        mp_guestdata_add(&m->memory, image->entry, image->code_size,
+                         MP_GUESTDATA_RX, image->code) == MP_GUESTDATA_OK &&
+        mp_guestdata_add(&m->memory, STACK_BASE, 64, MP_GUESTDATA_RW, NULL) == MP_GUESTDATA_OK;
+    m->cpu.pc = image->entry;
+    m->cpu.sp = STACK_TOP;
+    free(image);
+    return ok;
+}
+
+static mp_task_state memory_step(void *ctx, uint32_t id) {
+    memory_task *m = &((memory_task *)ctx)[id - 1];
+    m->stop = mp_cpu_run_mapped(&m->cpu, 1, fetch_bytes, read_bytes, write_bytes, &m->memory);
+    switch (m->stop) {
+    case MP_CPU_EXIT: return MP_TASK_EXITED;
+    case MP_CPU_LIMIT: ++m->yields; return MP_TASK_READY;
+    case MP_CPU_SVC:
+        /* Dedicated fixture service: validate an exact 8-byte argument before
+           reading it or changing guest registers. Not a system-call ABI. */
+        m->service_fault = !mp_mailbox_read_guest_u64(read_bytes, &m->memory, m->cpu.x[0], 8, &m->cpu.x[1]);
+        return m->service_fault ? MP_TASK_FAULTED : MP_TASK_READY;
+    default: return MP_TASK_FAULTED;
+    }
+}
+
+static int run_memory(memory_task *m) {
+    const uint32_t routine[] = {
+        SUB_X(31u, 31u, 16u), STR_X(30u, 31u, 1u), STR_X(0u, 31u, 0u),
+        MOVZ(0u, 0u), /* Force the nested load to recover the saved seed. */
+        0x94000007u, /* bl +28: enter the nested function */
+        LDR_X(30u, 31u, 1u), ADD_X(0u, 31u, 0u), SVC, /* Read the saved value. */
+        ADD_X(0u, 1u, 0u), ADD_X(31u, 31u, 16u), RET,
+        LDR_X(0u, 31u, 0u), ADD_X(0u, 0u, 7u), STR_X(0u, 31u, 0u), RET
+    };
+    const uint32_t cross_page[] = {STR_X(0u, 1u, 0u), RET};
+    const uint32_t unmapped[] = {NOP};
+    const uint32_t bad_service[] = {SVC, RET};
+    const uint8_t pattern[4] = {0x81, 0x5c, 0x72, 0xa0};
+    if (!init_memory_task(&m[0], routine, sizeof routine / sizeof *routine) ||
+        !init_memory_task(&m[1], routine, sizeof routine / sizeof *routine) ||
+        !init_memory_task(&m[2], cross_page, sizeof cross_page / sizeof *cross_page) ||
+        !init_memory_task(&m[3], unmapped, sizeof unmapped / sizeof *unmapped) ||
+        !init_memory_task(&m[4], bad_service, sizeof bad_service / sizeof *bad_service) ||
+        mp_guestdata_add(&m[2].memory, CROSS_PAGE - 4, 4, MP_GUESTDATA_RW, pattern) != MP_GUESTDATA_OK ||
+        mp_guestdata_add(&m[2].memory, CROSS_PAGE, 4, MP_GUESTDATA_RO, pattern) != MP_GUESTDATA_OK)
+        return 1;
+
+    m[0].cpu.x[0] = 9;
+    m[1].cpu.x[0] = 42;
+    m[2].cpu.x[0] = UINT64_C(0x1122334455667788);
+    m[2].cpu.x[1] = CROSS_PAGE - 4;
+    m[4].cpu.x[0] = STACK_TOP - 4; /* Starts inside the stack, ends outside it. */
+    m[4].cpu.x[1] = UINT64_C(0x1234567890abcdef);
+    mp_scheduler sched;
+    mp_sched_init(&sched);
+    for (uint32_t id = 1; id <= 5; ++id)
+        if (mp_sched_add(&sched, id) != MP_SCHED_OK) return 2;
+    mp_sched_result result = mp_sched_run(&sched, 40, memory_step, m);
+    if (result.status != MP_SCHED_DONE || result.faults != 3 || result.ticks != 34) return 3;
+
+    for (uint32_t id = 1; id <= 2; ++id) {
+        const uint8_t expected = id == 1 ? 16 : 49;
+        const uint8_t expected_stack[8] = {expected};
+        uint8_t stack[8];
+        memory_task *t = &m[id - 1];
+        if (mp_sched_state(&sched, id) != MP_TASK_EXITED ||
+            t->cpu.x[0] != expected || t->cpu.sp != STACK_TOP ||
+            t->cpu.x[30] != 0 || t->cpu.x[1] != expected || t->yields != 13 ||
+            !read_bytes(&t->memory, STACK_TOP - 16, stack, sizeof stack) ||
+            memcmp(stack, expected_stack, sizeof stack) != 0)
+            return 4;
+    }
+
+    for (uint32_t id = 3; id <= 5; ++id)
+        if (mp_sched_state(&sched, id) != MP_TASK_FAULTED) return 5;
+    if (m[2].stop != MP_CPU_FAULT || m[2].cpu.pc != MP_FIXTURE_ENTRY ||
+        m[3].stop != MP_CPU_FAULT || m[3].cpu.pc != MP_FIXTURE_ENTRY + 4 ||
+        !m[4].service_fault || m[4].cpu.x[1] != UINT64_C(0x1234567890abcdef))
+        return 6;
+    for (uint64_t va = CROSS_PAGE - 4; va <= CROSS_PAGE; va += 4) {
+        uint8_t bytes[4];
+        if (!read_bytes(&m[2].memory, va, bytes, sizeof bytes) ||
+            memcmp(bytes, pattern, sizeof bytes) != 0)
+            return 7;
+    }
+    return 0;
+}
+
+int mp_guest_memory_smoke(void) {
+    memory_task *tasks = calloc(5, sizeof *tasks);
+    if (!tasks) return 1;
+    const int rc = run_memory(tasks);
+    free(tasks);
+    return rc;
 }

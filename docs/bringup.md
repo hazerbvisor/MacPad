@@ -2,7 +2,7 @@
 
 The goal is a **local guest user session**: Apple's macOS processes draw their own desktop and respond to input inside one iPad app. This is not a kernel boot. A simulated UI, a remote Mac, individually ported apps or a successful CPU benchmark would not meet that goal.
 
-[Architecture](architecture.md) describes the design. The gates below describe what a test must observe. **Only the fixture harness is in scope for M1.** Later gates are requirements, not results or a claim that stock iPadOS can meet them.
+[Architecture](architecture.md) describes the design. The gates below describe what a test must observe. **Only self-authored fixtures are in scope for this milestone.** Later gates are requirements, not results or a claim that stock iPadOS can meet them.
 
 ## Reproduce the baseline
 
@@ -22,9 +22,9 @@ Keep this test small and deterministic. Add a separate test for each subsequent 
 
 ### 1. Guest code uses its own memory
 
-Today the [CPU](../cpu/README.md) fetches from a contiguous instruction buffer. The harness, not guest load/store instructions, writes the receipts. Connect instruction fetch, data access and service argument copies to the same per-task mapping model. Add stack operations, calls, flags and conditional branches. Preserve per-thread register and thread-local state across yields.
+The original mailbox trace still uses the contiguous interpreter path to keep its protocol test independent. The second smoke check uses the mapped interpreter and explicit RX and RW regions. It runs two synthetic programs at identical guest addresses with private stacks and a nested call that spans scheduler yields. Separate faulting tasks attempt a store across a writable/read-only region boundary, an unmapped instruction fetch, and a service read spanning the end of its stack. The test checks that neither side of the invalid write changes and that the healthy tasks still exit with their own results.
 
-**Prove it:** run two self-authored programs at the same virtual addresses with different stack contents. A nested function must load, modify and return each task's own value across a forced yield. Test a cross-page store into a read-only page, an unmapped fetch and a bad service buffer. Reject invalid accesses without corrupting either task or stopping the healthy peer. Never use a guest address as a host pointer.
+Run `make test` or the iPad **Run guest self-test** to exercise both paths. The region model is deliberately small and does not model the macOS VM subsystem. Before relying on it for normal process startup, add the necessary thread-local state and initial stack/argument layout; keep all guest addresses separate from host pointers.
 
 ### 2. Real executable startup and dynamic linking
 

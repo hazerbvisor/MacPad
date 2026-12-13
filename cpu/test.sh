@@ -5,6 +5,8 @@ build=$(mktemp -d)
 trap 'rm -rf "$build"' EXIT
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Wpedantic -O2 mp_cpu.c test_cpu.c -o "$build/test-cpu"
 "$build/test-cpu"
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Wpedantic -O2 mp_cpu.c test_mapped.c -o "$build/test-mapped"
+"$build/test-mapped"
 
 if [ "${1:-}" = "--arm64" ]; then
     "$build/test-cpu" --assembly >"$build/block.S"

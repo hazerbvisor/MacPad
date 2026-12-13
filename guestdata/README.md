@@ -15,9 +15,25 @@ if (mp_guestdata_read(&data, 100, message, sizeof message) != MP_GUESTDATA_OK)
     return 1;
 ```
 
+| Guest region | Read | Write | Fetch instruction bytes |
+| --- | --- | --- | --- |
+| `MP_GUESTDATA_RO` | Yes | No | No |
+| `MP_GUESTDATA_RW` | Yes | Yes | No |
+| `MP_GUESTDATA_RX` | Yes | No | Yes |
+
+`mp_guestdata_fetch` copies bytes from one RX region for interpretation only.
+It cannot execute them or change host permissions. The guest CPU handles
+instruction alignment and byte order. The modes are not combinable.
+
 Nonempty transfers must fit within one region, even if adjacent regions have
-identical permissions. A rejected transfer never partially writes. Reset with
-`mp_guestdata_init`; no heap allocation or external platform API is used.
+identical permissions. Unmapped or crossing transfers return `MP_GUESTDATA_RANGE`
+before checking permissions. A rejected transfer leaves the destination unchanged.
+
+Use `mp_guestdata_check_write` to check the destination before consuming a
+message. It does not reserve a region. Keep the task's mapping stable while
+checking and writing; `mp_guestdata_write` rechecks the destination.
+
+Reset with `mp_guestdata_init`; no heap allocation or external platform API is used.
 All host buffers must be valid and distinct from the state. Serialize access
 per task. This helper is not a VM, host security boundary, or executable store.
 

@@ -43,6 +43,7 @@ static int backend(void *ctx, mp_cpu *state, const uint8_t *text, size_t size)
     ++*calls;
     assert(size == 4 && text[0] == 0x20 && text[3] == 0xd2);
     state->pc = UINT64_MAX; /* PC is owned by the engine. */
+    state->nzcv = UINT32_MAX; /* The arithmetic backend cannot set flags. */
     if (*calls == 1) {
         state->x[1] = 42;  /* Discard partial writes on fallback. */
         return 0;
@@ -61,7 +62,7 @@ static void check_execution(void)
     for (int i = 0; i < 2; ++i) {
         c.pc = VA; c.x[0] = 0;
         assert(mp_cpu_run_with_backend(&c, text, sizeof text, VA, 3, backend, &calls) == MP_CPU_SVC);
-        assert(c.pc == VA + 8 && c.x[0] == 1 && c.x[1] == 0);
+        assert(c.pc == VA + 8 && c.x[0] == 1 && c.x[1] == 0 && !c.nzcv);
         assert(mp_cpu_run(&c, text, sizeof text, VA, 1) == MP_CPU_EXIT);
     }
     assert(calls == 2);
@@ -148,7 +149,7 @@ static void assembly_oracle(void)
          "  cmp x3, x4\n  b.ne fail\n  subs x2, x2, #1\n  b.ne 1b\n"
          "  mov x0, #0\n  b done\nfail: mov x0, #1\ndone: mov x8, #93\n  svc #0\nblock:");
     for (size_t i = 0; i < n; ++i) printf(".byte 0x%02x\n", (unsigned)generated[i]);
-    puts(".data\n.balign 8\nbank: .zero 264\nexpected:");
+    printf(".data\n.balign 8\nbank: .zero %zu\nexpected:\n", sizeof(mp_cpu));
     for (size_t i = 0; i < 31; ++i)
         printf(".quad 0x%llx\n", (unsigned long long)c.x[i]);
     printf(".quad 0x%llx\n", (unsigned long long)c.sp);

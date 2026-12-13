@@ -14,6 +14,14 @@ enum {
     MP_MAILBOX_MAX_BYTES = 8
 };
 
+/* Copy a 1..8 byte little-endian fixture argument before committing service
+ * side effects. The callback must validate the entire span in the caller's
+ * guest mapping, copy all requested bytes and return 1, or fail. It must not
+ * retain the scratch pointer. On failure return 0 without changing *out. */
+int mp_mailbox_read_guest_u64(int (*read)(void *, uint64_t, uint8_t *, size_t),
+                              void *ctx, uint64_t address, size_t length,
+                              uint64_t *out);
+
 /* Dispatch after an SVC stop with the host scheduler's task ID and cpu.x.
  * x16: operation, x1: port, x2: send length or receive capacity (0..8).
  * SEND copies x0, low byte first. RECEIVE returns a zero-extended x0,

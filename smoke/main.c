@@ -13,5 +13,11 @@ int main(int argc, char **argv) {
         return 1;
     }
     puts("PASS: synthetic ARM64 guests blocked, woke, exchanged ping/pong, and exited");
+    const int memory = mp_guest_memory_smoke();
+    if (memory) {
+        fprintf(stderr, "MacPad guest memory test failed (code %d)\n", memory);
+        return 1;
+    }
+    puts("PASS: private ARM64 stacks across yields; invalid memory and service buffers faulted");
     return 0;
 }

@@ -67,6 +67,56 @@ static void guards(void) {
     CHECK(memcmp(out, "abc!", 4) == 0);
 }
 
+static void fetch_permissions(void) {
+    mp_guestdata_t d;
+    char out[4];
+    mp_guestdata_init(&d);
+    CHECK(mp_guestdata_add(&d, 0, 4, MP_GUESTDATA_RW, "data") == MP_GUESTDATA_OK);
+    CHECK(mp_guestdata_add(&d, 4, 4, MP_GUESTDATA_RX, "code") == MP_GUESTDATA_OK);
+    CHECK(mp_guestdata_add(&d, 8, 4, MP_GUESTDATA_RX, "next") == MP_GUESTDATA_OK);
+    CHECK(mp_guestdata_add(&d, 12, 4, MP_GUESTDATA_RO, "text") == MP_GUESTDATA_OK);
+    CHECK(mp_guestdata_add(&d, UINT64_MAX - 3, 4, MP_GUESTDATA_RX, "last") == MP_GUESTDATA_OK);
+    CHECK(mp_guestdata_fetch(&d, 4, out, sizeof out) == MP_GUESTDATA_OK);
+    CHECK(memcmp(out, "code", sizeof out) == 0);
+    CHECK(mp_guestdata_write(&d, 4, "oops", 4) == MP_GUESTDATA_READ_ONLY);
+    CHECK(mp_guestdata_read(&d, 4, out, sizeof out) == MP_GUESTDATA_OK);
+    CHECK(memcmp(out, "code", sizeof out) == 0);
+    CHECK(mp_guestdata_fetch(&d, UINT64_MAX - 3, out, sizeof out) == MP_GUESTDATA_OK);
+    CHECK(memcmp(out, "last", sizeof out) == 0);
+    CHECK(mp_guestdata_fetch(&d, UINT64_MAX, out, 1) == MP_GUESTDATA_OK);
+    CHECK(out[0] == 't');
+
+    memset(out, '?', sizeof out);
+    CHECK(mp_guestdata_fetch(NULL, 4, out, 4) == MP_GUESTDATA_INVALID);
+    CHECK(mp_guestdata_fetch(&d, 4, NULL, 4) == MP_GUESTDATA_INVALID);
+    CHECK(mp_guestdata_fetch(&d, 4, out, 0) == MP_GUESTDATA_INVALID);
+    CHECK(mp_guestdata_fetch(&d, 0, out, 4) == MP_GUESTDATA_NOT_EXECUTABLE);
+    CHECK(mp_guestdata_fetch(&d, 12, out, 4) == MP_GUESTDATA_NOT_EXECUTABLE);
+    CHECK(mp_guestdata_fetch(&d, 3, out, 2) == MP_GUESTDATA_RANGE);
+    CHECK(mp_guestdata_fetch(&d, 6, out, 4) == MP_GUESTDATA_RANGE);
+    CHECK(mp_guestdata_fetch(&d, 10, out, 4) == MP_GUESTDATA_RANGE);
+    CHECK(mp_guestdata_fetch(&d, 16, out, 1) == MP_GUESTDATA_RANGE);
+    CHECK(mp_guestdata_fetch(&d, 4, out, SIZE_MAX) == MP_GUESTDATA_RANGE);
+    CHECK(mp_guestdata_fetch(&d, UINT64_MAX, out, 2) == MP_GUESTDATA_RANGE);
+    CHECK(memcmp(out, "????", sizeof out) == 0);
+
+    CHECK(mp_guestdata_check_write(NULL, 0, 1) == MP_GUESTDATA_INVALID);
+    CHECK(mp_guestdata_check_write(&d, 0, 0) == MP_GUESTDATA_INVALID);
+    CHECK(mp_guestdata_check_write(&d, 0, 4) == MP_GUESTDATA_OK);
+    CHECK(mp_guestdata_check_write(&d, 3, 1) == MP_GUESTDATA_OK);
+    CHECK(mp_guestdata_check_write(&d, 3, 2) == MP_GUESTDATA_RANGE);
+    CHECK(mp_guestdata_check_write(&d, 4, 4) == MP_GUESTDATA_READ_ONLY);
+    CHECK(mp_guestdata_check_write(&d, 12, 4) == MP_GUESTDATA_READ_ONLY);
+    CHECK(mp_guestdata_check_write(&d, 16, 4) == MP_GUESTDATA_RANGE);
+    CHECK(mp_guestdata_check_write(&d, 0, SIZE_MAX) == MP_GUESTDATA_RANGE);
+    CHECK(mp_guestdata_check_write(&d, UINT64_MAX, 2) == MP_GUESTDATA_RANGE);
+    CHECK(mp_guestdata_write(&d, 3, "!!", 2) == MP_GUESTDATA_RANGE);
+    CHECK(mp_guestdata_read(&d, 0, out, 4) == MP_GUESTDATA_OK);
+    CHECK(memcmp(out, "data", sizeof out) == 0);
+    CHECK(mp_guestdata_fetch(&d, 4, out, 4) == MP_GUESTDATA_OK);
+    CHECK(memcmp(out, "code", sizeof out) == 0);
+}
+
 static void limits(void) {
     mp_guestdata_t d;
     uint8_t byte = 3;
@@ -94,7 +144,8 @@ static void limits(void) {
 int main(void) {
     isolation();
     guards();
+    fetch_permissions();
     limits();
-    puts("guestdata: isolated buffers, permissions, atomic boundaries and limits passed");
+    puts("guestdata: isolated buffers, read/write/fetch permissions, atomic boundaries and limits passed");
     return 0;
 }
