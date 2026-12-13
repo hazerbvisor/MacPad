@@ -13,16 +13,24 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
+      - name: Clone and verify workflow commit
+        shell: bash
+        run: |
+          git clone --no-checkout --no-tags "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" .
+          git fetch --no-tags origin "$GITHUB_REF"
+          git checkout --detach "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - run: make test
       - run: make clean && make test CC=clang CFLAGS='-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer'
   ipad-build:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
+      - name: Clone and verify workflow commit
+        shell: bash
+        run: |
+          git clone --no-checkout --no-tags "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" .
+          git fetch --no-tags origin "$GITHUB_REF"
+          git checkout --detach "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - run: sh ipad/check.sh
       - run: xcodebuild -project ipad/MacPad.xcodeproj -scheme MacPad -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build
