@@ -1,0 +1,21 @@
+# From a private dylib to guest dyld
+
+`make test-linked` proves that MacPad's own linker can run [our probe](../fixtures/dynamic/README.md). The harness calls the initializer and entry. **No Apple guest build, dyld slice, or cache UUID is verified.** These are acceptance tests, not supported features.
+
+## Before running any Apple code
+
+- [ ] Pin one authorized macOS build locally. Record the OS build, dyld image UUID, platform, CPU type and raw subtype, cache flavor, main cache UUID and ordered member UUIDs. Do not commit guest bytes, private paths or device logs.
+- [ ] The [fixture mapper](../image/mp_image.c) accepts only thin ARM64, subtype **0** (`ARM64_ALL`). [XNU distinguishes](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/mach/machine.h#L359-L367) V8 (1) and arm64e (2 plus capability bits). Reject unsupported slices and authenticated fixups explicitly. An M4 host does not confer guest ABI support.
+- [ ] Match the main [cache header](https://github.com/apple-oss-distributions/dyld/blob/main/include/mach-o/dyld_cache_format.h#L28-L96) against that independent manifest, not the dyld image UUID. Match each [subcache](https://github.com/apple-oss-distributions/dyld/blob/main/include/mach-o/dyld_cache_format.h#L548-L558) by UUID and VM offset. Check ranges, protections, slide and fixup formats. Remove or swap one member: fail by identity **before executing**.
+
+## Entry and proof
+
+- [ ] Mirror [XNU's loader handoff](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/mach_loader.c) to the guest dynamic linker's entry, not the app's `LC_MAIN`. Validate executable mappings and distinguish bootstrap dyld from a later in-cache handoff.
+- [ ] At initial SP, pack guest words in [Darwin order](https://github.com/apple-oss-distributions/dyld/blob/main/dyld/dyldStartup.s#L23-L85): main header address, argc, argv, NULL, envp, NULL, apple, NULL. Strings are guest-owned and NUL-terminated. Use the build's [apple parameters](https://github.com/apple-oss-distributions/dyld/blob/main/dyld/DyldProcessConfig.cpp#L603-L638), including `executable_path`, not Linux auxv. ARM64 dyld saves SP into X0 then aligns SP to 16 bytes. [Calling main](https://github.com/apple-oss-distributions/dyld/blob/main/dyld/dyldMain.cpp#L1338-L1353) with argc/argv/envp/apple is later.
+- [ ] Trace guest dyld resolving a system dependency from the pinned cache into a self-authored program that actually imports it. Record the called image/offset, result and exit. No host symbol substitutions. Bound instructions and time; report the first unsupported operation and guest-relative PC.
+
+## Reusable tests
+
+- [ ] **Next independent test:** pair the [startup frame](../startup/README.md) with an original ARM64 stack reader. Start with only PC/SP, poison X0–X3, and validate the header, `argv[1]` and apple vector in guest code. Corrupt a terminator and supply an unmapped pointer separately. Require rejection or a bounded fault, not a host crash. This needs no Apple files.
+- [ ] Reuse one fresh token per run. Two threads must retain different TLS values across a yield. Read the token from a guest-only read-only mount; writes and path escapes must fail. Echo it through a named guest service; after shutdown, stale rights must fail within a deadline.
+- [ ] On a [signed physical iPad build](https://developer.apple.com/documentation/xcode/running-your-app-on-simulated-or-physical-devices), have guest input change the displayed token once per key event. Verify resize, resume, cancellation and a clean restart. Use the interpreter with ordinary app permissions. A host redraw or unsigned CI build does not satisfy [desktop acceptance](bringup.md).

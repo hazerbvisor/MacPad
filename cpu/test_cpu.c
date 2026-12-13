@@ -44,6 +44,7 @@ static int backend(void *ctx, mp_cpu *state, const uint8_t *text, size_t size)
     assert(size == 4 && text[0] == 0x20 && text[3] == 0xd2);
     state->pc = UINT64_MAX; /* PC is owned by the engine. */
     state->nzcv = UINT32_MAX; /* The arithmetic backend cannot set flags. */
+    state->tpidr_el0 = UINT64_MAX; /* Nor change guest thread state. */
     if (*calls == 1) {
         state->x[1] = 42;  /* Discard partial writes on fallback. */
         return 0;
@@ -57,12 +58,13 @@ static void check_execution(void)
     const uint8_t text[] = {
         LE(0xd2800020u), LE(0xd4001001u), LE(0xd65f03c0u)
     };
-    mp_cpu c = {.pc = VA};
+    mp_cpu c = {.pc = VA, .tpidr_el0 = 42};
     int calls = 0;
     for (int i = 0; i < 2; ++i) {
         c.pc = VA; c.x[0] = 0;
         assert(mp_cpu_run_with_backend(&c, text, sizeof text, VA, 3, backend, &calls) == MP_CPU_SVC);
         assert(c.pc == VA + 8 && c.x[0] == 1 && c.x[1] == 0 && !c.nzcv);
+        assert(c.tpidr_el0 == 42);
         assert(mp_cpu_run(&c, text, sizeof text, VA, 1) == MP_CPU_EXIT);
     }
     assert(calls == 2);

@@ -238,6 +238,168 @@ static void check_indirect(void)
     }
 }
 
+static void check_thread_pointer(void)
+{
+    const uint32_t program[] = {
+        0xd53bd045, /* mrs x5, tpidr_el0 */
+        0xd51bd040, /* msr tpidr_el0, x0 */
+        0xd4001001, /* svc #0x80: yield before using the pointer */
+        0xd53bd046, /* mrs x6, tpidr_el0 */
+        0xf94004c7, /* ldr x7, [x6,#8] */
+        0x910004e7, /* add x7,x7,#1 */
+        0xf90004c7, /* str x7,[x6,#8] */
+        0xd53bd05f, /* mrs xzr, tpidr_el0 */
+        0xd51bd05f, /* msr tpidr_el0, xzr */
+        RET,
+        0xd53bd062, /* mrs x2, tpidrro_el0 (different register) */
+        0xd518d083, /* msr tpidr_el1, x3 */
+        0xd538d084  /* mrs x4, tpidr_el1 */
+    };
+    memory m = fixture(program, WORDS(program));
+    m.data[8] = 14;
+    m.data[40] = 41;
+    /* Two threads sharing a guest address space, but not thread pointers. */
+    mp_cpu a = {.pc = TEXT, .sp = DATA + 64, .nzcv = 0x60000000, .x = { DATA }};
+    mp_cpu b = a;
+    b.tpidr_el0 = UINT64_MAX;
+    b.x[0] = DATA + 32;
+    assert(run(&a, &m, 3) == MP_CPU_SVC && !a.x[5] && a.tpidr_el0 == DATA);
+    assert(run(&b, &m, 3) == MP_CPU_SVC && b.x[5] == UINT64_MAX);
+    assert(b.tpidr_el0 == DATA + 32 && !m.reads && !m.writes);
+    assert(run(&a, &m, 5) == MP_CPU_LIMIT && a.tpidr_el0 == DATA);
+    assert(a.x[6] == DATA && a.x[7] == 15 && m.data[8] == 15 && m.data[40] == 41);
+    assert(run(&b, &m, 7) == MP_CPU_EXIT && !b.tpidr_el0 && b.x[7] == 42);
+    assert(m.data[40] == 42 && a.tpidr_el0 == DATA && m.reads == 2 && m.writes == 2);
+    assert(run(&a, &m, 2) == MP_CPU_EXIT && !a.tpidr_el0);
+    assert(a.sp == DATA + 64 && a.nzcv == 0x60000000);
+    /* The value is opaque. Only a later guest memory instruction can fault. */
+    a.pc = TEXT + 4;
+    a.x[0] = UINT64_MAX;
+    assert(run(&a, &m, 2) == MP_CPU_SVC && a.tpidr_el0 == UINT64_MAX);
+    assert(run(&a, &m, 2) == MP_CPU_FAULT && a.pc == TEXT + 16);
+    assert(a.x[6] == UINT64_MAX && a.x[7] == 15 && m.reads == 2);
+    for (size_t i = 10; i < WORDS(program); ++i) {
+        a.pc = TEXT + i * 4;
+        assert(run(&a, &m, 1) == MP_CPU_UNSUPPORTED && a.pc == TEXT + i * 4);
+        assert(a.tpidr_el0 == UINT64_MAX && !a.x[2] && !a.x[4]);
+    }
+}
+
+static void check_frames(void)
+{
+    const uint32_t program[] = {
+        0xa9bf7bfd, /* stp x29,x30,[sp,#-16]! */
+        0x910003fd, /* mov x29,sp */
+        0x94000003, /* bl function */
+        0xa8c17bfd, /* ldp x29,x30,[sp],#16 */
+        RET,
+        0x29be07e0, /* function: stp w0,w1,[sp,#-16]! */
+        0x28c20fe2, /* ldp w2,w3,[sp],#16 */
+        0x0b030040, /* add w0,w2,w3 */
+        RET
+    };
+    memory m = fixture(program, WORDS(program));
+    memset(m.data, 0xcc, sizeof m.data);
+    mp_cpu c = {.pc = TEXT, .sp = DATA + 64, .tpidr_el0 = 11, .nzcv = 0x20000000};
+    c.x[0] = UINT64_C(0xabcdef0100000012);
+    c.x[1] = 24;
+    c.x[2] = c.x[3] = UINT64_MAX;
+    c.x[29] = UINT64_C(0x1122334455667788);
+    assert(run(&c, &m, 4) == MP_CPU_LIMIT && c.pc == TEXT + 24);
+    assert(c.sp == DATA + 32 && c.x[29] == DATA + 48 && c.x[30] == TEXT + 12);
+    assert(m.data[32] == 18 && m.data[36] == 24 && m.data[40] == 0xcc);
+    assert(m.data[48] == 0x88 && m.data[55] == 0x11 && m.data[56] == 0);
+    assert(run(&c, &m, 5) == MP_CPU_EXIT && c.x[0] == 42 && c.sp == DATA + 64);
+    assert(c.x[2] == 18 && c.x[3] == 24 && !c.x[30]);
+    assert(c.x[29] == UINT64_C(0x1122334455667788) && c.tpidr_el0 == 11);
+    assert(c.nzcv == 0x20000000 && m.reads == 2 && m.writes == 2);
+}
+
+static void check_pairs(void)
+{
+    const uint32_t program[] = {
+        0xa93f7c80, /* stp x0,xzr,[x4,#-16] */
+        0xa97f149f, /* ldp xzr,x5,[x4,#-16] */
+        0x28bf9d06, /* stp w6,w7,[x8],#-4 */
+        0x29c0a909, /* ldp w9,w10,[x8,#4]! */
+        0xa9bf7fff  /* stp xzr,xzr,[sp,#-16]! */
+    };
+    memory m = fixture(program, WORDS(program));
+    memset(m.data, 0xcc, sizeof m.data);
+    mp_cpu c = {.pc = TEXT, .sp = DATA + 64};
+    c.x[0] = c.x[5] = UINT64_MAX;
+    c.x[4] = DATA + 16;
+    c.x[8] = DATA + 23;
+    c.x[6] = 17;
+    c.x[7] = 45;
+    assert(run(&c, &m, 3) == MP_CPU_LIMIT && c.x[4] == DATA + 16 && !c.x[5]);
+    assert(m.data[0] == 255 && m.data[8] == 0 && m.data[16] == 0xcc);
+    assert(c.x[8] == DATA + 19 && m.data[23] == 17 && m.data[27] == 45);
+    assert(run(&c, &m, 2) == MP_CPU_LIMIT && c.x[8] == DATA + 23 && c.sp == DATA + 48);
+    assert(c.x[9] == 17 && c.x[10] == 45);
+    for (size_t i = 48; i < sizeof m.data; ++i) assert(!m.data[i]);
+    const uint32_t limits[] = {
+        0xa9200480, /* stp x0,x1,[x4,#-512] */
+        0xa95f8c82, /* ldp x2,x3,[x4,#504] */
+        0x29200480, /* stp w0,w1,[x4,#-256] */
+        0x295f8c82  /* ldp w2,w3,[x4,#252] */
+    };
+    m = fixture(limits, WORDS(limits));
+    c.pc = TEXT;
+    c.x[1] = UINT64_C(0x0123456789abcdef);
+    c.x[4] = DATA + 512;
+    assert(run(&c, &m, 1) == MP_CPU_LIMIT && m.data[15] == 1);
+    c.x[4] = DATA - 504;
+    assert(run(&c, &m, 1) == MP_CPU_LIMIT && c.x[2] == c.x[0] && c.x[3] == c.x[1]);
+    c.x[4] = DATA + 256;
+    assert(run(&c, &m, 1) == MP_CPU_LIMIT && m.data[7] == 0x89);
+    c.x[4] = DATA - 252;
+    assert(run(&c, &m, 1) == MP_CPU_LIMIT && c.x[2] == UINT32_MAX && c.x[3] == 0x89abcdef);
+}
+
+static void check_pair_faults(void)
+{
+    const uint32_t program[] = {
+        0xa9bf7bfd, /* stp x29,x30,[sp,#-16]! */
+        0xa8c17bfd, /* ldp x29,x30,[sp],#16 */
+        0xa8810480, /* stp x0,x1,[x4],#16 */
+        0xa9400480, /* ldp x0,x1,[x4] */
+        0xa8400480, 0xa8000480, /* ldnp/stnp */
+        0xad400480, 0x69400480, /* SIMD ldp, ldpsw */
+        0xa9400080,             /* ldp x0,x0,[x4] */
+        0xa8810484,             /* stp x4,x1,[x4],#16 */
+        0xa9c01080              /* ldp x0,x4,[x4,#0]! */
+    };
+    memory m = fixture(program, WORDS(program));
+    m.writable = 56; /* First register fits, but not both. */
+    mp_cpu c = {.pc = TEXT, .sp = DATA + 64};
+    c.x[29] = c.x[30] = UINT64_MAX;
+    assert(run(&c, &m, 1) == MP_CPU_FAULT && c.pc == TEXT && c.sp == DATA + 64);
+    assert(m.writes == 1 && !m.reads);
+    for (size_t i = 0; i < sizeof m.data; ++i) assert(!m.data[i]);
+    c.sp = DATA + 24;
+    assert(run(&c, &m, 1) == MP_CPU_FAULT && c.sp == DATA + 24);
+    c.sp = 0;
+    assert(run(&c, &m, 1) == MP_CPU_FAULT && !c.sp && m.writes == 1);
+    c.pc += 4;
+    c.sp = DATA + 64;
+    assert(run(&c, &m, 1) == MP_CPU_FAULT && c.pc == TEXT + 4 && c.sp == DATA + 64);
+    assert(c.x[29] == UINT64_MAX && c.x[30] == UINT64_MAX && m.reads == 1);
+    c.pc += 4;
+    c.x[4] = UINT64_MAX - 15; /* Data fits, but post-index writeback wraps. */
+    assert(run(&c, &m, 1) == MP_CPU_FAULT && c.x[4] == UINT64_MAX - 15);
+    c.pc += 4;
+    c.x[4] = UINT64_MAX - 14; /* The final byte of the pair would wrap. */
+    assert(run(&c, &m, 1) == MP_CPU_FAULT && c.pc == TEXT + 12);
+    c.x[4] = DATA;
+    for (size_t i = 4; i < WORDS(program); ++i) {
+        c.pc = TEXT + 4 * i;
+        assert(run(&c, &m, 1) == MP_CPU_UNSUPPORTED && c.pc == TEXT + 4 * i);
+        assert(c.x[4] == DATA && !c.x[0] && !c.x[1]);
+    }
+    assert(m.writes == 1 && m.reads == 1);
+}
+
 static void check_faults(void)
 {
     const uint32_t program[] = {
@@ -302,7 +464,8 @@ static void check_legacy(void)
 {
     const uint32_t extended[] = {
         0xf9000081, 0xf9400081, 0x94000001, 0xd65f0080, 0x7100041f, 0x54000040,
-        0x10000070, 0xb0000010, 0xd61f0200, 0xd63f0200
+        0x10000070, 0xb0000010, 0xd61f0200, 0xd63f0200, 0xd53bd045, 0xd51bd040,
+        0xa9bf7bfd, 0xa8c17bfd, 0x29be07e0, 0x28c20fe2
     };
     mp_cpu c = {.pc = TEXT};
     for (size_t i = 0; i < WORDS(extended); ++i) {
@@ -313,6 +476,95 @@ static void check_legacy(void)
     }
 }
 
+typedef struct {
+    int accept;
+    size_t calls, words, longest;
+} block_stats;
+
+/* Use the contiguous interpreter as a portable stand-in, not as native JIT.
+   Corrupt scratch state deliberately to exercise both commit boundaries. */
+static int test_block(void *ctx, mp_cpu *state, const uint8_t *text, size_t size)
+{
+    block_stats *s = ctx;
+    assert(size && !(size & 3) && size <= 64 * 4);
+    assert(mp_cpu_emit_arm64(text, size, NULL, 0) != 0);
+    ++s->calls;
+    s->words += size / 4;
+    if (size / 4 > s->longest) s->longest = size / 4;
+    if (s->accept == 1) {
+        assert(mp_cpu_run(state, text, size, state->pc, size / 4) == MP_CPU_LIMIT);
+    } else {
+        state->x[0] = state->sp = UINT64_MAX;
+    }
+    state->pc = state->tpidr_el0 = UINT64_MAX;
+    state->nzcv = UINT32_MAX;
+    return s->accept;
+}
+
+static block_stats compare_backend(memory m, mp_cpu initial, size_t budget, int accept)
+{
+    mp_cpu a = initial, b = initial;
+    memory reference = m;
+    block_stats stats = {.accept = accept};
+    mp_cpu_stop expected = run(&a, &reference, budget);
+    mp_cpu_stop got = mp_cpu_run_mapped_with_backend(&b, budget, fetch, load, store,
+                                                    &m, test_block, &stats);
+    assert(got == expected && a.pc == b.pc && a.sp == b.sp && a.nzcv == b.nzcv);
+    assert(a.tpidr_el0 == b.tpidr_el0 && !memcmp(a.x, b.x, sizeof a.x));
+    assert(m.fetches == reference.fetches && m.reads == reference.reads);
+    assert(m.writes == reference.writes && !memcmp(m.data, reference.data, sizeof m.data));
+    return stats;
+}
+
+static void check_mapped_backend(void)
+{
+    const uint32_t tail[] = {
+        0xd10043ff, /* sub sp,sp,#16 */
+        0xf90003e0, /* str x0,[sp] */
+        0xd2800021, /* mov x1,#1 */
+        0xd53bd045, /* mrs x5,tpidr_el0 */
+        0x91000421, /* add x1,x1,#1 */
+        0xf94003e2, /* ldr x2,[sp] */
+        0x910043ff, /* add sp,sp,#16 */
+        0xf100083f, /* cmp x1,#2 */
+        0x54000040, /* b.eq +8 */
+        0,          /* skipped */
+        0x91000442, /* add x2,x2,#1 */
+        0xd4001001, /* svc #0x80 */
+        0x91000442, /* add x2,x2,#1 */
+        RET,
+        0xd503201f, /* nop */
+        0,          /* unsupported */
+        0xd503201f  /* nop then unmapped fetch */
+    };
+    uint32_t program[65 + WORDS(tail)];
+    for (size_t i = 0; i < 65; ++i) program[i] = 0x91000400; /* add x0,x0,#1 */
+    memcpy(program + 65, tail, sizeof tail);
+    const memory clean = fixture(program, WORDS(program));
+    const mp_cpu start = {.pc = TEXT, .sp = DATA + 64, .nzcv = 0x30000000, .tpidr_el0 = DATA};
+    for (int accept = -1; accept <= 1; ++accept) {
+        for (size_t n = 0; n <= WORDS(program); ++n) {
+            block_stats s = compare_backend(clean, start, n, accept);
+            if (n <= 66) assert(s.words == n && s.calls == (n + 63) / 64);
+            if (n >= 64) assert(s.longest == 64);
+            if (n >= 76) assert(s.words == 70 && s.calls == 6);
+        }
+        memory fail_store = clean;
+        fail_store.writable = 48;
+        assert(compare_backend(fail_store, start, 67, accept).words == 66);
+        /* Resume after service; also test unsupported and unmapped boundaries. */
+        for (size_t i = 12; i <= 16; i += 2) {
+            mp_cpu c = start;
+            c.pc = TEXT + (65 + i) * 4;
+            assert(compare_backend(clean, c, 3, accept).words == 1);
+        }
+        memory edge = clean;
+        mp_cpu c = start;
+        c.pc = edge.text = UINT64_MAX - 7;
+        assert(compare_backend(edge, c, 2, accept).words == 1);
+    }
+}
+
 int main(void)
 {
     check_nested();
@@ -320,8 +572,13 @@ int main(void)
     check_flags();
     check_addressing();
     check_indirect();
+    check_thread_pointer();
+    check_frames();
+    check_pairs();
+    check_pair_faults();
     check_faults();
     check_legacy();
-    puts("CPU mapped: nested calls, private stacks, widths, flags, addressing, indirect calls, faults, legacy passed");
+    check_mapped_backend();
+    puts("CPU mapped: calls, stacks, widths, flags, addressing, thread pointers, W/X pairs, faults, legacy, backend parity passed");
     return 0;
 }

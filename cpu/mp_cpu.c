@@ -9,7 +9,8 @@ _Static_assert(offsetof(mp_cpu, x) == 0 && offsetof(mp_cpu, sp) == 31 * 8,
 enum opcode {
     MOVE_WIDE, MOVE_REG, ARITH_IMM, ARITH_REG, NOP,
     BRANCH, COMPARE_BRANCH, RETURN, SERVICE, UNKNOWN,
-    TRANSFER, CALL, SUB_FLAGS, COND_BRANCH, PC_RELATIVE, BRANCH_REG, CALL_REG
+    TRANSFER, CALL, SUB_FLAGS, COND_BRANCH, PC_RELATIVE, BRANCH_REG, CALL_REG,
+    READ_TPIDR, WRITE_TPIDR, TRANSFER_PAIR
 };
 enum { BLOCK_LIMIT = 64, ZERO = 31, TEMP = 9, RHS = 10 };
 
@@ -95,6 +96,25 @@ static bool compare_branch_taken(const mp_cpu *cpu, uint32_t w)
     return nonzero == ((w & (1u << 24)) != 0);
 }
 
+/* The caller has already validated every instruction and bounded the block.
+   A declined block retires exactly once, under the reference interpreter. */
+static void run_block(mp_cpu *cpu, const uint8_t *text, size_t count,
+                      mp_cpu_backend backend, void *context)
+{
+    mp_cpu result = *cpu;
+    if (backend(context, &result, text, count * 4) == 1) {
+        /* Only the arithmetic register bank belongs to the backend. */
+        memcpy(cpu->x, result.x, sizeof cpu->x);
+        cpu->sp = result.sp;
+    } else {
+        for (size_t i = 0; i < count; ++i) {
+            const uint32_t w = read_word(text + i * 4);
+            interpret(cpu, w, decode(w));
+        }
+    }
+    cpu->pc += count * 4;
+}
+
 mp_cpu_stop mp_cpu_run_with_backend(mp_cpu *cpu, const uint8_t *text, size_t size,
                                     uint64_t guest_base, size_t budget,
                                     mp_cpu_backend backend, void *context)
@@ -116,20 +136,11 @@ mp_cpu_stop mp_cpu_run_with_backend(mp_cpu *cpu, const uint8_t *text, size_t siz
                        count < (size - offset) / 4 &&
                        arithmetic(decode(read_word(text + offset + count * 4))))
                     ++count;
-                mp_cpu result = *cpu;
-                if (backend(context, &result, text + offset, count * 4) == 1) {
-                    result.pc = cpu->pc + count * 4;
-                    result.nzcv = cpu->nzcv;
-                    *cpu = result;
-                    budget -= count;
-                    continue;
-                }
+                run_block(cpu, text + offset, count, backend, context);
+            } else {
+                interpret(cpu, w, op);
+                cpu->pc += 4;
             }
-            for (size_t i = 0; i < count; ++i) {
-                w = read_word(text + offset + i * 4);
-                interpret(cpu, w, decode(w));
-            }
-            cpu->pc += count * 4;
             budget -= count;
             continue;
         }
@@ -166,7 +177,17 @@ mp_cpu_stop mp_cpu_run(mp_cpu *cpu, const uint8_t *text, size_t size,
 /* Mapped-only opcodes never reach the arithmetic backend or emitter. */
 static enum opcode decode_mapped(uint32_t w)
 {
+    if ((w & 0xffffffe0u) == 0xd53bd040u) return READ_TPIDR;
+    if ((w & 0xffffffe0u) == 0xd51bd040u) return WRITE_TPIDR;
     if ((w & 0x3f800000u) == 0x39000000u) return TRANSFER;
+    /* Integer W/X pairs only: exclude non-temporal, signed or SIMD variants. */
+    if ((w & 0x7e000000u) == 0x28000000u && ((w >> 23) & 3)) {
+        const unsigned t = w & 31, t2 = (w >> 10) & 31, n = (w >> 5) & 31;
+        /* Don't guess the result of constrained-unpredictable overlaps. */
+        if ((w & (1u << 22)) && t == t2) return UNKNOWN;
+        if ((w & (1u << 23)) && n != ZERO && (n == t || n == t2)) return UNKNOWN;
+        return TRANSFER_PAIR;
+    }
     if ((w & 0xfc000000u) == 0x94000000u) return CALL;
     if ((w & 0x1f000000u) == 0x10000000u) return PC_RELATIVE;
     if ((w & 0xfffffc1fu) == 0xd61f0000u) return BRANCH_REG;
@@ -177,31 +198,46 @@ static enum opcode decode_mapped(uint32_t w)
     return decode(w);
 }
 
-static bool transfer(mp_cpu *cpu, uint32_t w, mp_cpu_access read,
+static bool transfer(mp_cpu *cpu, uint32_t w, bool pair, mp_cpu_access read,
                      mp_cpu_access write, void *context)
 {
-    const unsigned t = w & 31, n = (w >> 5) & 31, scale = w >> 30;
+    const unsigned data[] = {w & 31, (w >> 10) & 31};
+    const unsigned n = (w >> 5) & 31, scale = pair ? 2 + (w >> 31) : w >> 30;
     const size_t size = 1u << scale;
+    const size_t count = pair ? 2 : 1, length = count * size;
     const uint64_t base = n == ZERO ? cpu->sp : reg(cpu, n);
-    const uint64_t offset = (uint64_t)((w >> 10) & 4095) << scale;
-    if ((n == ZERO && (base & 15)) || offset > UINT64_MAX - base)
+    /* Pair mode 1 = post-indexed; 2 = offset; 3 = pre-indexed. */
+    const unsigned mode = pair ? (w >> 23) & 3 : 2;
+    const uint64_t units = pair ? sign_extend((w >> 15) & 127, 7) : (w >> 10) & 4095;
+    const uint64_t offset = units << scale, adjusted = base + offset;
+    if ((n == ZERO && (base & 15)) || ((offset >> 63) ? adjusted > base : adjusted < base))
         return false;
-    const uint64_t address = base + offset;
-    if (size - 1 > UINT64_MAX - address) return false;
+    const uint64_t address = mode == 1 ? base : adjusted;
+    if (length - 1 > UINT64_MAX - address) return false;
 
-    /* The entire access is one transaction, even when it crosses a page. */
-    uint8_t bytes[8] = {0};
+    /* Validate the entire pair, even across pages, before any writeback. */
+    uint8_t bytes[16] = {0};
     if (w & (1u << 22)) {
-        if (!read || read(context, address, bytes, size) != 1) return false;
-        uint64_t result = 0;
-        for (size_t i = 0; i < size; ++i)
-            result |= (uint64_t)bytes[i] << (8 * i);
-        if (t != ZERO) cpu->x[t] = result;
-        return true;
+        if (!read || read(context, address, bytes, length) != 1) return false;
+        for (size_t j = 0; j < count; ++j) {
+            uint64_t result = 0;
+            for (size_t i = 0; i < size; ++i)
+                result |= (uint64_t)bytes[j * size + i] << (8 * i);
+            if (data[j] != ZERO) cpu->x[data[j]] = result;
+        }
+    } else {
+        for (size_t j = 0; j < count; ++j) {
+            const uint64_t value = reg(cpu, data[j]);
+            for (size_t i = 0; i < size; ++i)
+                bytes[j * size + i] = (uint8_t)(value >> (8 * i));
+        }
+        if (!write || write(context, address, bytes, length) != 1) return false;
     }
-    const uint64_t value = reg(cpu, t);
-    for (size_t i = 0; i < size; ++i) bytes[i] = (uint8_t)(value >> (8 * i));
-    return write && write(context, address, bytes, size) == 1;
+    if (mode != 2) {
+        if (n == ZERO) cpu->sp = adjusted;
+        else cpu->x[n] = adjusted;
+    }
+    return true;
 }
 
 static void subtract_flags(mp_cpu *cpu, uint32_t w)
@@ -242,20 +278,61 @@ mp_cpu_stop mp_cpu_run_mapped(mp_cpu *cpu, size_t budget, mp_cpu_access fetch,
                               mp_cpu_access read, mp_cpu_access write,
                               void *context)
 {
+    return mp_cpu_run_mapped_with_backend(cpu, budget, fetch, read, write,
+                                          context, NULL, NULL);
+}
+
+static bool fetch_word(mp_cpu_access fetch, void *context, uint64_t pc, uint8_t bytes[4])
+{
+    return !(pc & 3) && pc <= UINT64_MAX - 4 &&
+           fetch(context, pc, bytes, 4) == 1;
+}
+
+mp_cpu_stop mp_cpu_run_mapped_with_backend(mp_cpu *cpu, size_t budget,
+                                          mp_cpu_access fetch, mp_cpu_access read,
+                                          mp_cpu_access write, void *context,
+                                          mp_cpu_backend backend, void *backend_context)
+{
     if (!cpu || !fetch) return MP_CPU_FAULT;
     while (budget) {
-        const uint64_t pc = cpu->pc;
         uint8_t bytes[4] = {0};
-        if ((pc & 3) || pc > UINT64_MAX - 4 ||
-            fetch(context, pc, bytes, sizeof bytes) != 1)
-            return MP_CPU_FAULT;
-        const uint32_t w = read_word(bytes);
-        const enum opcode op = decode_mapped(w);
+        if (!fetch_word(fetch, context, cpu->pc, bytes)) return MP_CPU_FAULT;
+        uint32_t w = read_word(bytes);
+        enum opcode op = decode_mapped(w);
+        if (backend && arithmetic(op)) {
+            uint8_t block[BLOCK_LIMIT * 4];
+            size_t count = 0;
+            bool fault = false;
+            do {
+                memcpy(block + 4 * count, bytes, 4);
+                ++count;
+                if (count == BLOCK_LIMIT || count == budget) break;
+                if (!fetch_word(fetch, context, cpu->pc + 4 * count, bytes)) {
+                    fault = true;
+                    break;
+                }
+                w = read_word(bytes);
+                op = decode_mapped(w);
+            } while (arithmetic(op));
+            run_block(cpu, block, count, backend, backend_context);
+            budget -= count;
+            /* The prefix retires before any pending fault. A non-arithmetic
+               boundary word is dispatched below without a second fetch. */
+            if (fault) return MP_CPU_FAULT;
+            if (arithmetic(op)) continue;
+        }
+        const uint64_t pc = cpu->pc;
         uint64_t next = pc + 4;
         if (arithmetic(op)) {
             interpret(cpu, w, op);
         } else {
             switch (op) {
+            case READ_TPIDR:
+                if ((w & 31) != ZERO) cpu->x[w & 31] = cpu->tpidr_el0;
+                break;
+            case WRITE_TPIDR:
+                cpu->tpidr_el0 = reg(cpu, w & 31);
+                break;
             case PC_RELATIVE: {
                 const unsigned d = w & 31;
                 const uint32_t imm = (((w >> 5) & 0x7ffffu) << 2) | ((w >> 29) & 3);
@@ -266,7 +343,9 @@ mp_cpu_stop mp_cpu_run_mapped(mp_cpu *cpu, size_t budget, mp_cpu_access fetch,
                 break;
             }
             case TRANSFER:
-                if (!transfer(cpu, w, read, write, context)) return MP_CPU_FAULT;
+            case TRANSFER_PAIR:
+                if (!transfer(cpu, w, op == TRANSFER_PAIR, read, write, context))
+                    return MP_CPU_FAULT;
                 break;
             case SUB_FLAGS:
                 subtract_flags(cpu, w);

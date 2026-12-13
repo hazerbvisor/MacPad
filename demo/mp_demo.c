@@ -230,10 +230,12 @@ static mp_task_state memory_step(void *ctx, uint32_t id) {
 
 static int run_memory(memory_task *m) {
     const uint32_t routine[] = {
+        0xd51bd042u, MOVZ(2u, 0u), /* MSR TPIDR_EL0, X2, then erase X2. */
         SUB_X(31u, 31u, 16u), STR_X(30u, 31u, 1u), STR_X(0u, 31u, 0u),
         MOVZ(0u, 0u), /* Force the nested load to recover the saved seed. */
-        0x94000007u, /* bl +28: enter the nested function */
+        0x94000008u, /* bl +32: enter the nested function */
         LDR_X(30u, 31u, 1u), ADD_X(0u, 31u, 0u), SVC, /* Read the saved value. */
+        0xd53bd042u, /* MRS X2, TPIDR_EL0 after yielding across SVC. */
         ADD_X(0u, 1u, 0u), ADD_X(31u, 31u, 16u), RET,
         LDR_X(0u, 31u, 0u), ADD_X(0u, 0u, 7u), STR_X(0u, 31u, 0u), RET
     };
@@ -252,6 +254,8 @@ static int run_memory(memory_task *m) {
 
     m[0].cpu.x[0] = 9;
     m[1].cpu.x[0] = 42;
+    m[0].cpu.x[2] = UINT64_C(0xa1234fed65432101);
+    m[1].cpu.x[2] = UINT64_C(0xb1234fed65432102);
     m[2].cpu.x[0] = UINT64_C(0x1122334455667788);
     m[2].cpu.x[1] = CROSS_PAGE - 4;
     m[4].cpu.x[0] = STACK_TOP - 4; /* Starts inside the stack, ends outside it. */
@@ -260,8 +264,8 @@ static int run_memory(memory_task *m) {
     mp_sched_init(&sched);
     for (uint32_t id = 1; id <= 5; ++id)
         if (mp_sched_add(&sched, id) != MP_SCHED_OK) return 2;
-    mp_sched_result result = mp_sched_run(&sched, 40, memory_step, m);
-    if (result.status != MP_SCHED_DONE || result.faults != 3 || result.ticks != 34) return 3;
+    mp_sched_result result = mp_sched_run(&sched, 48, memory_step, m);
+    if (result.status != MP_SCHED_DONE || result.faults != 3 || result.ticks != 40) return 3;
 
     for (uint32_t id = 1; id <= 2; ++id) {
         const uint8_t expected = id == 1 ? 16 : 49;
@@ -270,7 +274,8 @@ static int run_memory(memory_task *m) {
         memory_task *t = &m[id - 1];
         if (mp_sched_state(&sched, id) != MP_TASK_EXITED ||
             t->cpu.x[0] != expected || t->cpu.sp != STACK_TOP ||
-            t->cpu.x[30] != 0 || t->cpu.x[1] != expected || t->yields != 13 ||
+            t->cpu.x[30] != 0 || t->cpu.x[1] != expected || t->yields != 16 ||
+            t->cpu.x[2] != (id == 1 ? UINT64_C(0xa1234fed65432101) : UINT64_C(0xb1234fed65432102)) ||
             !read_bytes(&t->memory, STACK_TOP - 16, stack, sizeof stack) ||
             memcmp(stack, expected_stack, sizeof stack) != 0)
             return 4;

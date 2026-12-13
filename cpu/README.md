@@ -42,12 +42,21 @@ and retain the state and context on yields. The mapped interpreter adds:
 - Unsigned-offset integer LDR/STR (1, 2, 4 or 8 bytes, little-endian), with a
   scaled 12-bit offset. Register 31 means SP for the base and ZR for data.
   SP bases require 16-byte alignment. Ordinary bases may be unaligned.
+- Integer W/X STP and LDP with scaled signed offsets, pre-index and post-index
+  writeback. Each pair uses **one** 8- or 16-byte guest callback. A fault
+  updates neither destination nor base. Non-temporal and SIMD variants,
+  LDPSW, duplicate load destinations and writeback overlaps with X0–X30
+  are unsupported. These fixture transactions do not model memory ordering.
 - ADR and ADRP produce 64-bit guest addresses, not host pointers. ADRP uses
   4 KiB pages even with larger guest mappings. Both wrap modulo 2^64;
   forming a value does not dereference it.
 - BR, BL/BLR with X30 link, RET Xn (only RET to zero exits), SUBS/CMP
-  immediate and B.cond. Flags use `nzcv` bits 31:28. This extends the CPU
-  struct; rebuild callers. Existing register offsets are unchanged.
+  immediate and B.cond. Flags use `nzcv` bits 31:28.
+- MRS/MSR TPIDR_EL0 reads and writes the opaque `tpidr_el0` field of a
+  single guest thread's `mp_cpu`. The host thread pointer is never read or
+  written. The value is not dereferenced by either instruction. A guest
+  load/store using that value still requires the normal memory callbacks.
+  Rebuild callers for the extended struct; previous field offsets are unchanged.
 
 Each callback returns exactly 1 on success. Fetch is required and reads four
 bytes at an aligned PC. Missing read/write callbacks fault on use. Callbacks
@@ -57,8 +66,29 @@ address leaves registers and PC at the offending instruction. A mapped branch it
 an unmapped target faults on the next fetch. A PC without a representable
 four-byte successor is rejected. Unsupported encodings stop explicitly.
 
-These instructions are interpreted only. Thread-local system registers,
-floating point, Darwin services and true process startup are not implemented.
+These additional instructions are interpreted only. Other system registers
+(including TPIDRRO_EL0), TLS allocation and runtime initialization, floating
+point, Darwin services and true process startup are not implemented.
+
+### Optional arithmetic backend for mapped guests
+
+`mp_cpu_run_mapped_with_backend` accepts the usual mapped arguments followed
+by an optional `mp_cpu_backend` and its own context. Passing NULL uses the
+ordinary interpreter. With a backend each callback gets a temporary copy of
+the CPU state at block entry and 1–64 validated arithmetic instructions
+(including NOP, size in **bytes**), never a guest mapping. The backend may
+pass those bytes to `mp_cpu_emit_arm64`. Exactly 1 accepts X0–X30 and SP;
+any other return discards the scratch state and interprets that block instead.
+PC, NZCV and TPIDR_EL0 remain under the dispatcher’s control.
+
+In this opt-in mode the dispatcher can fetch ahead within the remaining
+budget. Supply stable code, serialize mapping changes, and do not inspect live
+CPU state in fetch callbacks. The dispatcher never fetches beyond the first
+non-arithmetic instruction or failed fetch and never refetches that boundary
+word. A valid prefix retires before the fault becomes visible. Memory accesses,
+branches and traps retain their interpreter checks. A backend must not modify
+guest memory or retain scratch pointers. The hook allocates no executable
+memory; the portable differential test uses a C backend, not a native JIT.
 
 ## Verification
 

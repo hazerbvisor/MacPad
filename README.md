@@ -11,6 +11,6 @@ make trace     # deterministic JSON Lines event log
 make test-linked  # requires Clang + LLVM LLD; no Apple SDK needed
 ```
 
-The iPad diagnostics project displays a 2×2 pattern written by interpreted guest instructions, separately from the host Metal check. The linked test app is a host harness, not a launcher for arbitrary Mac apps. This is not an iPad JIT, a WindowServer session, or a benchmark against Henge.
+The iPad diagnostics project displays a 2×2 pattern written by interpreted guest instructions, separately from the host Metal check. The linked test app is a host harness, not a launcher for arbitrary Mac apps. The optional [native JIT test](docs/jit-verification.md) targets authorized Apple Silicon Macs only; the iPad app still uses the interpreter. This is not a WindowServer session or a benchmark against Henge.
 
 See [the architecture notes](docs/architecture.md), [desktop bring-up gates](docs/bringup.md), and [the iPad project](ipad/). No Apple software is included. The prototype requires no jailbreak, entitlement changes, or platform protection changes.

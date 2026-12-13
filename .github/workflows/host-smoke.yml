@@ -39,6 +39,11 @@ jobs:
             done
           fi
           make test-linked CC=clang CFLAGS='-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer'
+      - name: Compare live ARM64 JIT with the reference interpreter
+        if: runner.os == 'macOS' && runner.arch == 'ARM64'
+        run: |
+          sh jitnative/test.sh --require
+          sh jitbench/test.sh
   ipad-build:
     runs-on: macos-latest
     steps:
