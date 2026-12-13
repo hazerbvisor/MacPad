@@ -1,9 +1,10 @@
 #!/bin/sh
 # Build a private file for the guest-only interpreter. Never launch it.
 set -eu
-if [ "$#" -lt 1 ] || [ "$#" -gt 2 ] || [ -z "$1" ] || [ "$1" = --transfer ] ||
-   { [ "$#" -eq 2 ] && [ "$2" != --transfer ]; }; then
-    echo "usage: $0 OUTPUT_DIRECTORY [--transfer]" >&2
+if [ "$#" -lt 1 ] || [ "$#" -gt 2 ] || [ -z "$1" ] ||
+   [ "$1" = --transfer ] || [ "$1" = --transfer-clock ] ||
+   { [ "$#" -eq 2 ] && [ "$2" != --transfer ] && [ "$2" != --transfer-clock ]; }; then
+    echo "usage: $0 OUTPUT_DIRECTORY [--transfer|--transfer-clock]" >&2
     exit 2
 fi
 cc=${CLANG:-clang}
@@ -17,10 +18,12 @@ out=$(CDPATH='' cd "$1" && pwd)
 tmp=$(mktemp -d "$out/.build.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 variant=$#
+profile=${2:-}
 set -- -target arm64-apple-macos12.0
 if [ "$variant" -eq 2 ]; then
     "$cc" "$@" -c "$src/app.s" -o "$tmp/app.o"
     set -- "$@" -Wa,-defsym,MP_TRANSFER=1
+    if [ "$profile" = --transfer-clock ]; then set -- "$@" -Wa,-defsym,MP_CLOCK=1; fi
 fi
 "$cc" "$@" -c "$src/start.s" -o "$tmp/start.o"
 set -- -arch arm64 -platform_version macos 12.0 12.0 -no_adhoc_codesign -no_fixup_chains -no_uuid

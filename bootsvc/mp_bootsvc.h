@@ -21,11 +21,17 @@ typedef struct {
     size_t count;
     uint32_t dropped;
     mp_bootsvc_event_t events[MP_BOOTSVC_CAPACITY];
+    int region_empty;
 } mp_bootsvc_t;
 
 int mp_bootsvc_init(mp_bootsvc_t *svc);
 /* Only the host scheduler sets time. Equal values are allowed, rollback is not. */
 int mp_bootsvc_set_time(mp_bootsvc_t *svc, uint64_t ticks);
+
+/* Opt in only while a guest cache region is reserved but empty. Revoke
+ * (0) before mapping or discarding it. Default (0) means unknown, not
+ * mapped; neither state returns a host or guest address. */
+int mp_bootsvc_set_empty_region(mp_bootsvc_t *svc, int empty);
 
 /* Handle a genuine mapped guest SVC stop once, with stable fetch and atomic
  * write callbacks as in mp_cpu_access. State, CPU, memory and trap must be

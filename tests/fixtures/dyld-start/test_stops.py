@@ -12,7 +12,7 @@ def words(*instructions):
     return struct.pack("<" + "I" * len(instructions), *instructions)
 
 
-def main(harness, directory):
+def main(harness, directory, clock_directory=None):
     directory = Path(directory)
     loader = (directory / "mp-dyld").read_bytes()
     verify(loader)
@@ -21,6 +21,8 @@ def main(harness, directory):
         app_path = Path(tmp) / "app"
         loader_path = Path(tmp) / "loader"
 
+        options = []
+
         def check(image, offset, patch, cause, *, delta=0, calls=0, outside=False):
             nonlocal cases
             a, d = bytearray(app), bytearray(loader)
@@ -28,7 +30,7 @@ def main(harness, directory):
             target[offset:offset + len(patch)] = patch
             app_path.write_bytes(a)
             loader_path.write_bytes(d)
-            result = subprocess.run([harness, app_path, loader_path],
+            result = subprocess.run([harness, *options, app_path, loader_path],
                                     capture_output=True, timeout=10)
             location = "outside" if outside else f"{image}+{offset+delta:#x}"
             expected = (f"loader transfer: {cause} at {location}, "
@@ -67,6 +69,34 @@ def main(harness, directory):
             check("app", first + 4, words(bad), "unsupported-instruction", calls=1)
             check("app", last - 4, words(0xD2800010), "unsupported-indirect",
                   delta=4, calls=1)
+        if clock_directory:
+            # Neither the stock loader nor the stock profile can satisfy
+            # the opt-in pre-entry handshake by itself.
+            options = ["--boot-clock"]
+            check("app", entry, b"", "missing-loader-trace")
+            loader = (Path(clock_directory) / "mp-dyld").read_bytes()
+            verify(loader)
+            sample = loader.index(words(0x12800050, svc), ENTRY)
+            marker = loader.index(words(0xD2801670, svc), sample)
+            gate = loader.index(words(0xB941012A), sample)
+            setup = loader.index(words(0xD2980009), ENTRY)
+            options = []
+            check("loader", setup + 12, b"", "read-fault")
+            options = ["--boot-clock"]
+            check("loader", sample, words(0x92800050), "unsupported-mach", delta=4)
+            check("loader", sample, words(0xD2800290), "unsupported-bsd", delta=4)
+            check("loader", gate, words(0xF940812A), "read-fault")  # wrong width
+            check("loader", gate, words(0xB901012A), "write-fault")
+            check("loader", gate, words(0x5280002A), "trace-mismatch",
+                  delta=marker+4-gate)  # replaced status read with constant
+            check("loader", gate - 4, words(0xD2800013), "clock-mismatch",
+                  delta=marker+8-gate)
+            check("loader", gate + 8, words(0x528006A0), "trace-mismatch",
+                  delta=marker-4-gate)  # wrong event within DBG_DYLD
+            check("loader", marker, words(0xD2801690), "unsupported-bsd", delta=4)
+            check("loader", marker+8, words(svc), "unsupported-bsd")  # twice
+            check("app", entry, words(0x12800050, svc), "unsupported-mach", delta=4)
+            check("app", entry, loader[setup:setup+16], "read-fault", delta=12)
     print(f"PASS: {cases} first stops reported at image-relative PCs or outside text")
 
 

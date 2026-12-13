@@ -98,6 +98,37 @@ static void bounds(void) {
     CHECK(!mp_clockpage_update(&page, 0, 0));
 }
 
+static void traced_bounds(void) {
+    mp_clockpage_t page = {42, 17};
+    const uint64_t status = BASE + 0x100;
+    uint8_t bytes[16], expected[16];
+    /* Preserve the strict clock-only policy. The opt-in callback adds
+     * exactly one span and must not write any prefix on rejection. */
+    for (unsigned i = 0; i < 16384; ++i) {
+        for (size_t n = 0; n <= sizeof bytes; ++n) {
+            memset(bytes, 0x5a, sizeof bytes);
+            memset(expected, 0x5a, sizeof expected);
+            int allowed = mp_clockpage_read(&page, BASE + i, expected, n);
+            if (BASE + i == status && n == 4) {
+                CHECK(!allowed);
+                expected[0] = 1;
+                expected[1] = expected[2] = expected[3] = 0;
+                allowed = 1;
+            }
+            CHECK(mp_clockpage_read_traced(&page, BASE + i, bytes, n) == allowed);
+            CHECK(!memcmp(bytes, expected, sizeof bytes));
+        }
+    }
+    CHECK(!mp_clockpage_read_traced(NULL, status, bytes, 4));
+    CHECK(!mp_clockpage_read_traced(&page, status, NULL, 4));
+    CHECK(!mp_clockpage_read_traced(&page, status, bytes, SIZE_MAX));
+    CHECK(!mp_clockpage_read_traced(&page, UINT64_MAX - 1, bytes, 4));
+    CHECK(page.absolute == 42 && page.sleep == 17);
+    page.absolute = UINT64_MAX;
+    CHECK(!mp_clockpage_read_traced(&page, status, bytes, 4));
+    CHECK(!memcmp(bytes, expected, sizeof bytes));
+}
+
 static void refusal(void) {
     mp_clockpage_t page = {37,5};
     mp_cpu cpu = {.pc = TEXT, .x = {9,8}};
@@ -140,7 +171,8 @@ int main(int argc, char **argv) {
     sample(0);
     sample(1);
     bounds();
+    traced_bounds();
     refusal();
-    puts("PASS: guest continuous-time fallback, changed-base retry (+42), exact fields and denied hardware access");
+    puts("PASS: guest continuous-time fallback, changed-base retry (+42), exact clock/trace fields and denied hardware access");
     return 0;
 }

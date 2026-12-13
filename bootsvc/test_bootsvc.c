@@ -23,7 +23,9 @@ static const uint32_t words[] = {
     0xd2800000,0xd2800001,0x910023e2,0xd4001001,
     0xb50000e0,0xf94007e6,0xd4001001,0xb5000080,
     0xf94007e7,0xcb0600e0,0xd65f03c0,0x52800800,
-    0xd65f03c0
+    0xd65f03c0,
+    0xd28024d0,0x910003e0,0xd4001001,0x54ffff63,
+    0x51003001,0x35ffff21,0xf94003e0,0xd65f03c0
 };
 static uint8_t code[sizeof words];
 
@@ -115,6 +117,46 @@ static void failures(void) {
     unchanged(&m, &s, c, MP_CPU_SVC, MP_DARWIN_INVALID);
 }
 
+static int no_copyout(void *ctx, uint64_t a, uint8_t *bytes, size_t n) {
+    (void)ctx; (void)a; (void)bytes; (void)n;
+    CHECK(0);
+    return 0;
+}
+
+static void cache_probe(void) {
+    mp_guestdata_t m;
+    mp_bootsvc_t s, other;
+    mp_darwin_trap trap;
+    setup(&m, &s);
+    CHECK(mp_bootsvc_init(&other));
+    uint8_t canary[8] = {0x34,0x12,0,0,0,0,0,0};
+    CHECK(write_data(&m, STACK, canary, sizeof canary));
+    mp_cpu c = {.pc = TEXT+0x74, .sp = STACK, .x = {0, 99, 42}, .nzcv = 0x90000000u};
+    CHECK(mp_cpu_run_mapped(&c, 3, fetch, read_data, no_copyout, &m) == MP_CPU_SVC);
+    CHECK(c.x[16] == 294 && c.x[0] == STACK && c.pc == TEXT+0x80);
+    unchanged(&m, &s, c, MP_CPU_SVC, MP_DARWIN_UNSUPPORTED);
+    CHECK(!mp_bootsvc_set_empty_region(NULL, 1));
+    CHECK(mp_bootsvc_set_empty_region(&s, 1));
+    CHECK(!mp_bootsvc_set_empty_region(&s, -1) && !mp_bootsvc_set_empty_region(&s, 2));
+    unchanged(&m, &other, c, MP_CPU_SVC, MP_DARWIN_UNSUPPORTED);
+    unchanged(&m, &s, c, MP_CPU_FAULT, MP_DARWIN_INVALID);
+    unchanged(&m, &s, stopped(&m, 294, 0, 0, 0), MP_CPU_SVC, MP_DARWIN_UNSUPPORTED);
+    unchanged(&m, &s, stopped(&m, 294, UINT64_MAX, 0, 0), MP_CPU_SVC, MP_DARWIN_UNSUPPORTED);
+    unchanged(&m, &s, stopped(&m, UINT64_C(0x100000126), STACK, 0, 0),
+              MP_CPU_SVC, MP_DARWIN_UNSUPPORTED);
+    CHECK(mp_bootsvc_handle(&s, &c, MP_CPU_SVC, fetch, no_copyout, &m, &trap) == MP_DARWIN_RESUME);
+    CHECK(trap.pc == TEXT+0x7c && trap.kind == MP_DARWIN_BSD && trap.number == 294);
+    CHECK(c.pc == TEXT+0x80 && c.nzcv == 0xb0000000u && c.x[0] == 12 && !c.x[1] && c.x[2] == 42);
+    CHECK(mp_cpu_run_mapped(&c, 5, fetch, read_data, no_copyout, &m) == MP_CPU_EXIT);
+    CHECK(c.x[0] == 0x1234 && c.pc == TEXT+0x90);
+    /* Even a non-writable output is untouched on the empty-region path. */
+    c = stopped(&m, 294, TEXT, 0, 0);
+    CHECK(mp_bootsvc_handle(&s, &c, MP_CPU_SVC, fetch, no_copyout, &m, &trap) == MP_DARWIN_RESUME);
+    CHECK(c.x[0] == 12 && !s.count && !s.dropped);
+    CHECK(mp_bootsvc_set_empty_region(&s, 0));
+    unchanged(&m, &s, stopped(&m, 294, STACK, 0, 0), MP_CPU_SVC, MP_DARWIN_UNSUPPORTED);
+}
+
 static void clock_edges(void) {
     mp_guestdata_t m;
     mp_bootsvc_t s;
@@ -171,9 +213,10 @@ int main(int argc, char **argv) {
         return fwrite(code, 1, sizeof code, stdout) != sizeof code;
     CHECK(argc == 1);
     run_guest();
+    cache_probe();
     failures();
     clock_edges();
     trace_bounds();
-    puts("PASS: interpreted boot marker, virtual timebase and delta 42; bounded trace and unsupported-stop checks");
+    puts("PASS: interpreted boot marker, virtual timebase and delta 42; empty shared region, bounded trace and unsupported-stop checks");
     return 0;
 }

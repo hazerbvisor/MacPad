@@ -7,6 +7,7 @@ trap 'rm -rf "$tmp"' EXIT
 if [ "$#" -eq 0 ]; then
     sh "$src/build.sh" "$tmp"
     sh "$root/guestprotect/test.sh"
+    sh "$root/guestinit/test.sh"
     set -- "$tmp"
 elif [ "$#" -ne 1 ]; then
     echo "usage: $0 [DIRECTORY_CONTAINING_BOTH_FIXTURES]" >&2

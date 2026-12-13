@@ -4,7 +4,9 @@ enum {
     BSD_GETTIMEOFDAY = 116,
     BSD_KDEBUG_TRACE64 = 179,
     BSD_KDEBUG_TRACE = 180,
+    BSD_SHARED_REGION_CHECK = 294,
     DYLD_CLASS = 31,
+    EMPTY_REGION = 12,
     BAD_ADDRESS = 14
 };
 #define CARRY UINT32_C(0x20000000)
@@ -19,6 +21,12 @@ int mp_bootsvc_init(mp_bootsvc_t *svc) {
 int mp_bootsvc_set_time(mp_bootsvc_t *svc, uint64_t ticks) {
     if (!svc || ticks < svc->ticks) return 0;
     svc->ticks = ticks;
+    return 1;
+}
+
+int mp_bootsvc_set_empty_region(mp_bootsvc_t *svc, int empty) {
+    if (!svc || (empty != 0 && empty != 1)) return 0;
+    svc->region_empty = empty;
     return 1;
 }
 
@@ -45,6 +53,12 @@ mp_darwin_result mp_bootsvc_handle(mp_bootsvc_t *svc, mp_cpu *cpu,
         return MP_DARWIN_INVALID;
 
     switch (trap->raw_x16) {
+    case BSD_SHARED_REGION_CHECK:
+        /* A reserved but empty region fails before copyout. Zero means
+         * unmap; -1 ends map-with-linking. Neither is an address query. */
+        if (svc->region_empty != 1 || !cpu->x[0] || cpu->x[0] == UINT64_MAX)
+            return MP_DARWIN_UNSUPPORTED;
+        return bsd_result(cpu, EMPTY_REGION);
     case BSD_GETTIMEOFDAY:
         /* Only the optional absolute-time copyout, never civil time. */
         if (cpu->x[0] || cpu->x[1] || !cpu->x[2]) return MP_DARWIN_UNSUPPORTED;

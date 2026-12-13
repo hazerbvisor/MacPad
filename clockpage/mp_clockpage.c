@@ -25,6 +25,17 @@ int mp_clockpage_read(void *context, uint64_t address, uint8_t *bytes, size_t si
     return 1;
 }
 
+int mp_clockpage_read_traced(void *context, uint64_t address, uint8_t *bytes, size_t size) {
+    if (address != MP_CLOCKPAGE_BASE + 0x100)
+        return mp_clockpage_read(context, address, bytes, size);
+    if (!valid(context) || !bytes || size != 4) return 0;
+    /* KDEBUG_COMMPAGE_ENABLE_TRACE only. No typefilter or host trace state.
+     * Timestamps in the guest event log are absolute, not continuous. */
+    bytes[0] = 1;
+    bytes[1] = bytes[2] = bytes[3] = 0;
+    return 1;
+}
+
 mp_darwin_result mp_clockpage_handle(const mp_clockpage_t *page, mp_cpu *cpu,
                                      mp_cpu_stop stop, mp_cpu_access fetch,
                                      void *context, mp_darwin_trap *trap) {

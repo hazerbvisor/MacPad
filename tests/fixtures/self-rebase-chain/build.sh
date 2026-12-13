@@ -2,10 +2,12 @@
 set -eu
 if [ "$#" -eq 2 ] && [ -n "$1" ] && [ "$2" = --protect ]; then
     variant=protect
+elif [ "$#" -eq 2 ] && [ -n "$1" ] && [ "$2" = --mach-init ]; then
+    variant=init
 elif [ "$#" -eq 1 ] && [ -n "$1" ]; then
     variant=normal
 else
-    echo "usage: $0 OUTPUT_DIRECTORY [--protect]" >&2
+    echo "usage: $0 OUTPUT_DIRECTORY [--protect|--mach-init]" >&2
     exit 2
 fi
 cc=${CLANG:-clang}
@@ -19,7 +21,8 @@ out=$(CDPATH='' cd "$1" && pwd)
 tmp=$(mktemp -d "$out/.chain.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 set -- -target arm64-apple-macos12.0 -c "$src/start.s"
-if [ "$variant" = protect ]; then set -- "$@" -Wa,-defsym,MP_PROTECT=1; fi
+if [ "$variant" != normal ]; then set -- "$@" -Wa,-defsym,MP_PROTECT=1; fi
+if [ "$variant" = init ]; then set -- "$@" -Wa,-defsym,MP_INIT=1; fi
 "$cc" "$@" -o "$tmp/compact.o"
 "$cc" "$@" -Wa,-defsym,MP_SPACED=1 -o "$tmp/spaced.o"
 set -- -arch arm64 -platform_version macos 12.0 12.0 -no_adhoc_codesign -fixup_chains

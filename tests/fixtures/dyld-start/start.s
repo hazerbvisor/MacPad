@@ -68,6 +68,36 @@ _mp_start:
     cbnz w11, Lbad
 
 .ifdef MP_TRANSFER
+.ifdef MP_CLOCK
+    // Opt-in fixture only. Sample the guest clock before scanning LC_MAIN.
+    movz x9, #0xc000
+    movk x9, #0xffff, lsl #16
+    movk x9, #0xf, lsl #32
+    ldrb w10, [x9, #0x91]
+    cbnz w10, Lbad
+    ldr x11, [x9, #0x98]
+    ldrb w10, [x9, #0x90]
+    cbnz w10, Lbad
+    mov w16, #-3
+    svc #0x80
+    ldr x12, [x9, #0x98]
+    eor x13, x11, x12
+    cbnz x13, Lbad            // this test freezes the clock for the transfer
+    add x19, x0, x11          // preserve virtual continuous ticks across trace
+    ldr w10, [x9, #0x100]     // guest marker gate
+    tbz w10, #0, Lbad
+    movz w0, #0x34            // DBG_DYLD_TIMING_BOOTSTRAP_START
+    movk w0, #0x1f07, lsl #16
+    movz x1, #0
+    movz x2, #0
+    movz x3, #0
+    movz x4, #0
+    ldr w10, [x9, #0x100]     // guest trace wrapper gate
+    tbz w10, #0, Lbad
+    movz x16, #179
+    svc #0x80
+    cbnz x0, Lbad
+.endif
     b Lscan
 .else
     movz w0, #42

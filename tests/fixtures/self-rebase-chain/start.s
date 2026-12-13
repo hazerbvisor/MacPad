@@ -211,6 +211,29 @@ Lpage:
     str x4, [x3]
 .ifdef MP_PROTECT
     mov x21, x1
+.ifdef MP_INIT
+    // The two cached guest names go into writable __data, not __const.
+    mov x16, #-28
+    svc #0x80
+    cbz w0, Lbad
+    mov w22, w0
+    str w0, [x2, #4]
+    mov x16, #-26
+    svc #0x80
+    cbz w0, Lbad
+    sub w23, w22, w0
+    cbz w23, Lbad
+    str w0, [x4, #4]
+    movz x24, #0x4000
+    movk x24, #0xffff, lsl #16
+    movk x24, #0xf, lsl #32
+    ldrb w25, [x24, #0x37]      // kernel page shift
+    ldrb w26, [x24, #0x25]      // user page shift (ARM64)
+    sub w27, w25, w26
+    cbnz w27, Lbad
+    cmp w26, #14                // fixture expects a 16 KiB guest
+    b.ne Lbad
+.endif
     mov x0, x19
     mov x1, x20
     movz w2, #1                 // PROT_READ

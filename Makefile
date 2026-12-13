@@ -82,14 +82,18 @@ test-loader-entry: build/test-loader-entry
 	sh image/test.sh build/dyld-start/mp-dyld
 
 .PHONY: test-loader-transfer
-build/test-loader-transfer: $(LOADER_ENTRY_SOURCES) $(LOADER_ENTRY_HEADERS) darwinabi/mp_darwin.c darwinabi/mp_darwin.h Makefile
+TRANSFER_ABI = darwinabi/mp_darwin.c clockpage/mp_clockpage.c bootsvc/mp_bootsvc.c
+build/test-loader-transfer: $(LOADER_ENTRY_SOURCES) $(LOADER_ENTRY_HEADERS) $(TRANSFER_ABI) $(TRANSFER_ABI:.c=.h) Makefile
 	mkdir -p build
-	$(CC) $(CFLAGS) $(WARNINGS) -DMP_TEST_LOADER_TRANSFER -Icpu -Iimage -Istartup -Iguestargs -Idarwinabi $(LOADER_ENTRY_SOURCES) darwinabi/mp_darwin.c -o $@
+	$(CC) $(CFLAGS) $(WARNINGS) -DMP_TEST_LOADER_TRANSFER -Icpu -Iimage -Istartup -Iguestargs -Idarwinabi -Iclockpage -Ibootsvc $(LOADER_ENTRY_SOURCES) $(TRANSFER_ABI) -o $@
 test-loader-transfer: build/test-loader-transfer
 	sh tests/fixtures/dyld-start/build.sh build/dyld-transfer --transfer
 	./build/test-loader-transfer build/dyld-transfer/mp-app build/dyld-transfer/mp-dyld
 	./build/test-loader-transfer build/dyld-transfer/mp-app-padded build/dyld-transfer/mp-dyld
-	python3 -B tests/fixtures/dyld-start/test_stops.py build/test-loader-transfer build/dyld-transfer
+	sh tests/fixtures/dyld-start/build.sh build/dyld-clock --transfer-clock
+	./build/test-loader-transfer --boot-clock build/dyld-clock/mp-app build/dyld-clock/mp-dyld
+	./build/test-loader-transfer --boot-clock build/dyld-clock/mp-app-padded build/dyld-clock/mp-dyld
+	python3 -B tests/fixtures/dyld-start/test_stops.py build/test-loader-transfer build/dyld-transfer build/dyld-clock
 	sh darwinabi/test.sh --linked
 
 .PHONY: test-service-bootstrap

@@ -24,6 +24,10 @@ int mp_clockpage_update(mp_clockpage_t *page, uint64_t absolute, uint64_t sleep)
  * Exact field loads only. No code, writes or hardware counter accesses. */
 int mp_clockpage_read(void *context, uint64_t address, uint8_t *bytes, size_t size);
 
+/* Opt in only for guests routed to a private startup event log. Same
+ * context and permissions as above, plus one 32-bit guest trace status. */
+int mp_clockpage_read_traced(void *context, uint64_t address, uint8_t *bytes, size_t size);
+
 /* Only a retired svc #0x80 with zero-extended W16=-3. On RESUME, X0 is
  * absolute time, not continuous time. PC is already advanced. Unsupported
  * changes trap only; invalid changes nothing. No other ABI dispatch. */

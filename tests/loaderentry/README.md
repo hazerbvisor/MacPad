@@ -43,7 +43,31 @@ for Apple's dyld.
 The transfer test reports the first failing operation by class and byte
 offset from the relevant image base (`loader+...` or `app+...`), or
 `outside` for a PC outside both text sections. A service failure identifies
-the trapping instruction, not the resume PC. No loader service is dispatched.
+the trapping instruction, not the resume PC. By default the test dispatches
+no loader service.
 If the instruction budget expires, the offset is for the last retired
 instruction. No absolute addresses, register values or guest strings are logged.
 The negative tests alter temporary copies of these original fixtures only.
+
+### Optional startup clock and trace
+
+`make test-loader-transfer` also runs an explicitly enabled
+`--boot-clock` variant of the same test at both app offsets. The guest
+samples the [virtual clock](../../clockpage/README.md) and submits one
+[private event](../../bootsvc/README.md) before it can enter app text.
+The handler reserves the guest clock page, permits only exact data reads,
+routes each SVC once and disables both loader services on handoff.
+Only W16 = −3, then X16 = 179 with event 0x1f070034 and four zero arguments,
+are allowed. Checks include the guest's continuous tick sum across a 32-bit
+rollover, two trace-enable reads, and an event timestamp in absolute ticks.
+The test observes the sum in X19 by convention of this fixture only.
+
+This models the ordering of [dyld startup][start], the [marker ID][marker]
+and the [two][first] [trace checks][second] for a fixed virtual clock with
+tracing enabled. The malformed-frame checks still fail before the clock
+path. It does not run Apple's loader or combine this path with self-rebasing.
+
+[start]: https://github.com/apple-oss-distributions/dyld/blob/fd8d0c4d52320ebf64db34f3cb280310d905c5ae/dyld/dyldMain.cpp
+[marker]: https://github.com/apple-oss-distributions/dyld/blob/fd8d0c4d52320ebf64db34f3cb280310d905c5ae/dyld/Tracing.h#L60-L77
+[first]: https://github.com/apple-oss-distributions/dyld/blob/fd8d0c4d52320ebf64db34f3cb280310d905c5ae/dyld/Tracing.cpp#L127-L133
+[second]: https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/libsyscall/wrappers/kdebug_trace.c#L156-L164

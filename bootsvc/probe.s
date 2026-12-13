@@ -35,3 +35,16 @@ _mp_startup_tick:
 Lbad:
     mov w0, #64
     ret
+
+// Only the normal query, not the unmap or end-of-linking control requests.
+// Return the original guest canary only on the expected empty-region error.
+.global _mp_empty_region
+_mp_empty_region:
+    mov x16, #294
+    mov x0, sp
+    svc #0x80
+    b.cc Lbad
+    sub w1, w0, #12
+    cbnz w1, Lbad
+    ldr x0, [sp]
+    ret

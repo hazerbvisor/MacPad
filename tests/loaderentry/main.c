@@ -16,7 +16,11 @@
 #define INSN_BUDGET 1024u
 
 #ifdef MP_TEST_LOADER_TRANSFER
+#include "mp_bootsvc.h"
+#include "mp_clockpage.h"
 #include "mp_darwin.h"
+#define CLOCK_SIZE UINT64_C(0x4000)
+typedef enum { CLOCK_OFF, CLOCK_READY, CLOCK_SAMPLED, CLOCK_TRACED } clock_phase;
 #endif
 
 typedef struct {
@@ -25,6 +29,10 @@ typedef struct {
 #ifdef MP_TEST_LOADER_TRANSFER
     unsigned entered_app;
     const char *access_fault;
+    clock_phase phase;
+    unsigned trace_reads;
+    mp_clockpage_t page;
+    mp_bootsvc_t trace;
 #endif
 } probe;
 
@@ -53,6 +61,10 @@ static int disjoint(const probe *p) {
             const mp_image_segment *a = &imgs[k]->segments[i];
             if (!a->bytes) continue;
             if (overlap(a->vmaddr, a->vmsize, STACK_BASE, STACK_SIZE)) return 0;
+#ifdef MP_TEST_LOADER_TRANSFER
+            if (p->phase != CLOCK_OFF &&
+                overlap(a->vmaddr, a->vmsize, MP_CLOCKPAGE_BASE, CLOCK_SIZE)) return 0;
+#endif
             if (k) continue;
             for (size_t j = 0; j < p->linker.segment_count; ++j) {
                 const mp_image_segment *b = &p->linker.segments[j];
@@ -68,6 +80,11 @@ static int fetch(void *opaque, uint64_t addr, uint8_t *out, size_t n) {
     probe *p = opaque;
     if (mp_image_fetch(&p->linker, addr, out, n)) return 1;
 #ifdef MP_TEST_LOADER_TRANSFER
+    if (!p->entered_app && addr == p->app.entry &&
+        p->phase != CLOCK_OFF && p->phase != CLOCK_TRACED) {
+        p->access_fault = "missing-loader-trace";
+        return 0;
+    }
     if ((!p->entered_app && addr != p->app.entry) ||
         !mp_image_fetch(&p->app, addr, out, n)) {
         p->access_fault = "fetch-fault";
@@ -87,6 +104,17 @@ static int stack_contains(uint64_t addr, size_t n) {
 
 static int read_guest(void *opaque, uint64_t addr, uint8_t *out, size_t n) {
     probe *p = opaque;
+#ifdef MP_TEST_LOADER_TRANSFER
+    if (p->phase != CLOCK_OFF && overlap(addr, n, MP_CLOCKPAGE_BASE, CLOCK_SIZE)) {
+        if (!p->entered_app && p->phase != CLOCK_TRACED &&
+            mp_clockpage_read_traced(&p->page, addr, out, n)) {
+            if (addr == MP_CLOCKPAGE_BASE + 0x100) ++p->trace_reads;
+            return 1;
+        }
+        p->access_fault = "read-fault";
+        return 0;
+    }
+#endif
     if (stack_contains(addr, n)) {
         memcpy(out, p->stack + (size_t)(addr - STACK_BASE), n);
         return 1;
@@ -144,6 +172,45 @@ static const char *unsupported_service(mp_darwin_kind kind) {
     return "unsupported-service";
 }
 
+/* Select at most one handler for this retired loader trap. Neither handler
+ * can write to guest memory here. A rejected request never reaches the app
+ * ABI, and entering app text permanently closes this loader-only route. */
+static const char *loader_service(probe *p, mp_cpu *cpu, uint64_t pc) {
+    mp_darwin_trap trap = {0};
+    mp_darwin_result result;
+    if (!in_text(&p->linker, pc) || p->entered_app) return "invalid-trap";
+    if (p->phase == CLOCK_READY && cpu->x[16] == MP_CLOCKPAGE_ABSTIME) {
+        result = mp_clockpage_handle(&p->page, cpu, MP_CPU_SVC, fetch, p, &trap);
+    } else if (p->phase == CLOCK_SAMPLED && cpu->x[16] == 179) {
+        /* X19 is a private observation point of this test, not a syscall argument. */
+        if (cpu->x[19] != p->page.absolute + p->page.sleep) return "clock-mismatch";
+        if (p->trace_reads != 2 || cpu->x[0] != UINT32_C(0x1f070034) ||
+            cpu->x[1] || cpu->x[2] || cpu->x[3] || cpu->x[4])
+            return "trace-mismatch";
+        result = mp_bootsvc_handle(&p->trace, cpu, MP_CPU_SVC, fetch, NULL, p, &trap);
+    } else {
+        if (!mp_darwin_decode(cpu, MP_CPU_SVC, fetch, p, &trap) || trap.pc != pc)
+            return "invalid-trap";
+        return unsupported_service(trap.kind);
+    }
+    if (result == MP_DARWIN_INVALID || trap.pc != pc || trap.resume_pc != pc + 4)
+        return "invalid-trap";
+    if (result == MP_DARWIN_UNSUPPORTED) return unsupported_service(trap.kind);
+    if (result != MP_DARWIN_RESUME) return "unexpected-service-result";
+    if (p->phase == CLOCK_READY) {
+        if (cpu->x[0] != p->page.absolute) return "clock-mismatch";
+        p->phase = CLOCK_SAMPLED;
+    } else {
+        if (p->trace.count != 1 || p->trace.dropped ||
+            p->trace.events[0].ticks != p->page.absolute ||
+            p->trace.events[0].code != UINT32_C(0x1f070034) ||
+            cpu->x[0] || cpu->x[1] || (cpu->nzcv & UINT32_C(0x20000000)))
+            return "trace-mismatch";
+        p->phase = CLOCK_TRACED;
+    }
+    return NULL;
+}
+
 static int run_transfer(probe *p, mp_cpu *cpu, uint64_t initial_sp) {
     mp_darwin_guest guest;
     if (!mp_darwin_init(&guest, 73)) return 0;
@@ -157,13 +224,12 @@ static int run_transfer(probe *p, mp_cpu *cpu, uint64_t initial_sp) {
                                                    write_guest, p);
         if (stop == MP_CPU_LIMIT) continue;
         if (stop == MP_CPU_SVC) {
-            mp_darwin_trap trap = {0};
             if (!p->entered_app || !in_text(&p->app, instruction_pc)) {
-                /* The loader has no services. Classify, never dispatch. */
-                if (!mp_darwin_decode(cpu, stop, fetch, p, &trap) || trap.pc != instruction_pc)
-                    return failed(p, instruction_pc, "invalid-trap", calls);
-                return failed(p, instruction_pc, unsupported_service(trap.kind), calls);
+                const char *reason = loader_service(p, cpu, instruction_pc);
+                if (reason) return failed(p, instruction_pc, reason, calls);
+                continue;
             }
+            mp_darwin_trap trap = {0};
             const mp_darwin_result result =
                 mp_darwin_handle(&guest, cpu, stop, fetch, read_guest, p, &trap);
             if (result == MP_DARWIN_INVALID || trap.pc != instruction_pc ||
@@ -253,11 +319,25 @@ static int check_entry(probe *p, int mode) {
 }
 
 int main(int argc, char **argv) {
+    probe p = {0};
+#ifdef MP_TEST_LOADER_TRANSFER
+    if (argc == 4 && !strcmp(argv[1], "--boot-clock")) {
+        --argc;
+        ++argv;
+        if (!mp_clockpage_update(&p.page, UINT64_C(0x1fffffff0), 64) ||
+            !mp_bootsvc_init(&p.trace) || !mp_bootsvc_set_time(&p.trace, p.page.absolute))
+            return 1;
+        p.phase = CLOCK_READY;
+    }
+#endif
     if (argc != 3) {
+#ifdef MP_TEST_LOADER_TRANSFER
+        fputs("usage: test-loader-transfer [--boot-clock] <original app> <original linker>\n", stderr);
+#else
         fputs("usage: test-loader-entry <original app> <original linker>\n", stderr);
+#endif
         return 2;
     }
-    probe p = {0};
     uint8_t *app = NULL, *linker = NULL, word[4];
     size_t a_len = 0, l_len = 0;
     int ok = load_file(argv[1], &app, &a_len) && load_file(argv[2], &linker, &l_len) &&
@@ -280,6 +360,8 @@ int main(int argc, char **argv) {
     free(app);
     if (!ok) return 1;
 #ifdef MP_TEST_LOADER_TRANSFER
+    if (p.phase == CLOCK_TRACED)
+        puts("PASS: guest sampled the virtual clock and submitted one checked marker before app entry");
     puts("PASS: original mapped loader transferred into LC_MAIN and the guest produced one byte and exited");
 #else
     puts("PASS: mapped original MH_DYLINKER used its entry and read its own stack; invalid frames rejected");

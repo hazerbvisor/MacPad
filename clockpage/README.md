@@ -30,7 +30,20 @@ advance time on reads, and dispatch each SVC once.
 | +0x98 | 8 | Little-endian cumulative virtual sleep offset |
 | +0x90 | 1 | 0: USER_TIMEBASE_NONE |
 
-All other offsets and widths fail with no copy. For a verified
+All other offsets and widths fail with no copy.
+
+For a guest with the [private event log](../bootsvc) wired up, use
+`mp_clockpage_read_traced` instead. This opt-in callback adds exactly one
+little-endian 32-bit read at [offset +0x100][status] returning
+[trace enabled][flags] (1). No typefilter or continuous-time bit is set;
+the private log uses absolute ticks. The [startup marker][start] checks
+[tracing status][marker] before preparing its arguments, and the
+[wrapper][emit] can [check again][enabled] before trapping. An advertised
+bit is not proof of event delivery: verify the recorded ID, absolute ticks
+and zero drops. The callback does not change or sample any host
+tracing state.
+
+For a verified
 `svc #0x80` with W16 = −3 and zero upper bits, the handler returns **only
 absolute ticks** in X0. It preserves flags, the already-advanced PC and
 every other register. This intentionally accepts only the selector encoding
@@ -56,10 +69,16 @@ Apple's published XNU [clock modes][modes], [ARM64 address][base] and
 offset plus absolute time. The [absolute-time wrapper][abs] supplies
 the [trap number][number], and the [ARM64 handler][return] sets X0.
 
-[modes]: https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/arm/cpu_capabilities.h#L37-L40
-[base]: https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/arm/cpu_capabilities.h#L153-L195
-[slots]: https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/arm/cpu_capabilities.h#L311-L323
-[cont]: https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/libsyscall/wrappers/mach_continuous_time.c#L58-L120
-[abs]: https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/libsyscall/wrappers/mach_absolute_time.s#L233-L268
-[number]: https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/mach/arm/traps.h#L34-L35
-[return]: https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/arm64/sleh.c#L2137-L2165
+[modes]: https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/arm/cpu_capabilities.h#L41-L44
+[base]: https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/arm/cpu_capabilities.h#L165-L210
+[slots]: https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/arm/cpu_capabilities.h#L344-L351
+[cont]: https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/libsyscall/wrappers/mach_continuous_time.c#L58-L129
+[abs]: https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/libsyscall/wrappers/mach_absolute_time.s#L250-L287
+[number]: https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/mach/arm/traps.h#L36-L37
+[return]: https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/arm64/sleh.c#L2313-L2342
+[status]: https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/arm/cpu_capabilities.h#L360
+[flags]: https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/sys/kdebug_private.h#L422-L425
+[start]: https://github.com/apple-oss-distributions/dyld/blob/fd8d0c4d52320ebf64db34f3cb280310d905c5ae/dyld/dyldMain.cpp#L1358-L1374
+[marker]: https://github.com/apple-oss-distributions/dyld/blob/fd8d0c4d52320ebf64db34f3cb280310d905c5ae/dyld/Tracing.cpp#L127-L133
+[enabled]: https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/libsyscall/wrappers/kdebug_trace.c#L86-L119
+[emit]: https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/libsyscall/wrappers/kdebug_trace.c#L155-L164
