@@ -8,7 +8,9 @@ ARM64 stub. The marker in the executable must never trigger a filesystem lookup.
 
 [mp_image_open](../image/mp_image.c) already requires one bounded
 `LC_LOAD_DYLINKER` string equal to `/usr/lib/dyld` in an executable, and none in
-a dylib. It rejects `MH_DYLINKER` and `LC_ID_DYLINKER`. The separate
+a dylib. A separate [mapped loader-entry test](../tests/loaderentry/README.md)
+admits an original, constrained `MH_DYLINKER` with `LC_ID_DYLINKER` and
+`LC_UNIXTHREAD`; this document covers the earlier ROM fixture instead. The separate
 [small synthetic reader](../loader/mp_macho.c) is not the linked-image parser.
 The [linked test](../tests/dynamic/main.c) prepares the argument frame,
 validates it with the original stack probe, links and seals both images, then

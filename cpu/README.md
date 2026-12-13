@@ -46,6 +46,11 @@ and retain the state and context on yields. The mapped interpreter adds:
 - Unsigned-offset integer LDR/STR (1, 2, 4 or 8 bytes, little-endian), with a
   scaled 12-bit offset. Register 31 means SP for the base and ZR for data.
   SP bases require 16-byte alignment. Ordinary bases may be unaligned.
+- Integer LDUR/STUR and pre/post-indexed LDR/STR with signed byte offsets
+  from −256 to +255, for 1-, 2-, 4- and 8-byte transfers. Loads zero-extend.
+  Writeback is committed only after successful access. Register writeback
+  overlapping a data register, unprivileged and sign-extending forms remain
+  unsupported. SP and ZR follow the unsigned-offset rules above.
 - Integer W/X STP and LDP with scaled signed offsets, pre-index and post-index
   writeback. Each pair uses **one** 8- or 16-byte guest callback. A fault
   updates neither destination nor base. Non-temporal and SIMD variants,
@@ -100,3 +105,11 @@ Run `sh cpu/test.sh` from the repository root. Only a C11 compiler is required.
 Optional: `sh cpu/test.sh --arm64` additionally requires Clang, LLD and
 qemu-aarch64. It statically links the translated arithmetic fixture into an
 ARM64 test executable and compares the entire register bank to the interpreter.
+
+`sh cpu/test.sh --compiled` uses Clang and llvm-objcopy (override with
+`CLANG` and `LLVM_OBJCOPY`) to compile the project's freestanding C vector
+copy to an arm64 macOS object and read its isolated `__TEXT,__text` section.
+The test requires the compiler to emit post-indexed LDR and STR. It checks
+the mapped interpreter and accepting/declining test backends against the
+expected checksum, data and access counts. It does not load macOS or
+execute the object on the host.

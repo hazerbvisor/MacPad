@@ -10,7 +10,7 @@ extern "C" {
 
 enum {
     MP_IMAGE_SEGMENTS = 16, MP_IMAGE_DEPENDENCIES = 8, MP_IMAGE_NAME = 256,
-    MP_IMAGE_EXECUTE = 2, MP_IMAGE_DYLIB = 6,
+    MP_IMAGE_EXECUTE = 2, MP_IMAGE_DYLIB = 6, MP_IMAGE_DYLINKER = 7,
     MP_IMAGE_R = 1, MP_IMAGE_W = 2, MP_IMAGE_X = 4
 };
 
@@ -29,9 +29,12 @@ typedef struct {
     const uint8_t *file;
     size_t size;
     uint32_t filetype;
+    /* entry is a slid guest PC: LC_MAIN for an executable, LC_UNIXTHREAD
+     * for the self-contained interpreter fixture, zero for a library. */
     uint64_t base, entry, slide;
     size_t segment_count, dependency_count;
     mp_image_segment segments[MP_IMAGE_SEGMENTS];
+    /* ID_DYLIB or ID_DYLINKER. Metadata only, never host paths. */
     char install_name[MP_IMAGE_NAME], dependencies[MP_IMAGE_DEPENDENCIES][MP_IMAGE_NAME];
     /* Classic streams OR the modern chained+exports pair, never both.
      * Opening validates span boundaries only; the linker checks contents. */
@@ -43,6 +46,7 @@ typedef struct {
     uint64_t text_addr, text_size; /* File-backed __TEXT,__text guest span. */
     int sealed;
     int linked; /* Set by the fixture linker only after applying all fixups. */
+    char interpreter[MP_IMAGE_NAME]; /* Executable LC_LOAD_DYLINKER, else empty. */
 } mp_image;
 
 /* Takes a fresh output object and borrows the immutable file until close.

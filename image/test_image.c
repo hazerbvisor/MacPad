@@ -14,6 +14,11 @@ static void put32(uint8_t *p, uint32_t value) {
     for (unsigned i = 0; i < 4; ++i) p[i] = (uint8_t)(value >> (i * 8));
 }
 
+static void put64(uint8_t *p, uint64_t value) {
+    put32(p, (uint32_t)value);
+    put32(p + 4, (uint32_t)(value >> 32));
+}
+
 static void cmd(uint8_t *p, uint32_t id, uint32_t n) {
     put32(p, id);
     put32(p + 4, n);
@@ -180,6 +185,99 @@ static void modern_metadata(const uint8_t *classic, uint64_t base) {
     puts("image: chained span provenance, offset initializer bounds and format conflicts passed");
 }
 
+/* Distinguish the raw PC from a file offset, the start of __text, and an
+ * already-slid address. This tiny original probe returns 42 only if the
+ * interpreter starts after the extra leading add. */
+static void dylinker_unit(void) {
+    enum { SEC = TEXT + 72, META = TEXT + 152, VER = META + 72, NAME = VER + 24,
+           TH = NAME + 32, PC = TH + 272, LAST = TH + 288, CODE = 1024, TOTAL = 4104 };
+    const uint64_t vm = UINT64_C(0x100000000), slide = UINT64_C(0x200000000);
+    uint8_t raw[TOTAL + 1] = {0}, *f = raw + 1;
+    put32(f, 0xfeedfacfu);
+    put32(f + 4, 0x0100000c);
+    put32(f + 12, MP_IMAGE_DYLINKER);
+    put32(f + 16, 5);
+    put32(f + 20, LAST - 32);
+    put32(f + 24, 1);
+    seg(f + TEXT, "__TEXT", 0, 0, 5);
+    put32(f + TEXT + 4, 152);
+    put64(f + TEXT + 24, vm);
+    put32(f + TEXT + 48, 4096);
+    put32(f + TEXT + 64, 1);
+    memcpy(f + SEC, "__text", 6);
+    memcpy(f + SEC + 16, "__TEXT", 6);
+    put64(f + SEC + 32, vm + CODE);
+    put32(f + SEC + 40, 12);
+    put32(f + SEC + 48, CODE);
+    put32(f + SEC + 52, 2);
+    seg(f + META, "__LINKEDIT", 0, 4096, 1);
+    put64(f + META + 24, vm + 4096);
+    cmd(f + VER, 0x32, 24);
+    put32(f + VER + 8, 1);
+    put32(f + VER + 12, 11u << 16);
+    cmd(f + NAME, 0x0f, 32);
+    put32(f + NAME + 8, 12);
+    memcpy(f + NAME + 12, "/usr/lib/dyld", 14);
+    cmd(f + TH, 0x05, 288);
+    put32(f + TH + 8, 6);
+    put32(f + TH + 12, 68);
+    put64(f + PC, vm + CODE + 4);
+    put32(f + CODE, 0x91000400u); /* add x0, x0, #1 */
+    put32(f + CODE + 4, 0x9100a800u); /* add x0, x0, #42 */
+    put32(f + CODE + 8, 0xd65f03c0u); /* ret */
+
+    mp_image im;
+    CHECK(mp_image_open(&im, f, TOTAL, slide));
+    CHECK(im.base == vm + slide && im.entry == vm + slide + CODE + 4);
+    CHECK(im.text_addr == im.entry - 4 && im.text_size == 12);
+    CHECK(!strcmp(im.install_name, "/usr/lib/dyld") && !im.interpreter[0]);
+    mp_cpu cpu = {.pc = im.entry};
+    CHECK(mp_cpu_run_mapped(&cpu, 2, mp_image_fetch, mp_image_read,
+                            mp_image_write, &im) == MP_CPU_FAULT);
+    mp_image_seal(&im);
+    CHECK(mp_cpu_run_mapped(&cpu, 2, mp_image_fetch, mp_image_read,
+                            mp_image_write, &im) == MP_CPU_EXIT && cpu.x[0] == 42);
+    mp_image_close(&im);
+
+    for (size_t n = 0; n < TOTAL; ++n) CHECK(!mp_image_open(&im, f, n, slide));
+    /* Every non-PC word must be zero, including SP, CPSR and reserved flags. */
+    for (size_t off = TH + 16; off < LAST; off += 4) {
+        if (off == PC || off == PC + 4) continue;
+        put32(f + off, 1);
+        CHECK(!mp_image_open(&im, f, TOTAL, slide));
+        put32(f + off, 0);
+    }
+    const struct { size_t off; uint32_t value; } bad[] = {
+        {12, MP_IMAGE_EXECUTE}, {12, MP_IMAGE_DYLIB}, {24, 0}, {24, UINT32_MAX},
+        {NAME, 0x0e}, {NAME, 0x0d}, {NAME + 4, 24}, {NAME + 8, 8},
+        {NAME + 12, 0}, {NAME + 24, UINT32_MAX}, {NAME + 28, 1},
+        {TH, 0x04}, {TH, 0x80000028u}, {TH + 4, 280}, {TH + 8, 1},
+        {TH + 12, 67}, {TH + 12, 69}, {PC, 0}, {PC, CODE + 1}, {PC, CODE - 4},
+        {PC, CODE + 12}, {PC, 4096}, {PC + 4, 0}, {PC + 4, 3}, {PC + 4, UINT32_MAX}
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; ++i) {
+        uint8_t *p = f + bad[i].off, old[4];
+        memcpy(old, p, 4);
+        put32(p, bad[i].value);
+        CHECK(!mp_image_open(&im, f, TOTAL, slide));
+        CHECK(!im.file && !im.entry && !im.segment_count && !im.install_name[0]);
+        memcpy(p, old, 4);
+    }
+    put32(f + 16, 6);
+    put32(f + 20, LAST + 288 - 32);
+    memcpy(f + LAST, f + TH, 288);
+    CHECK(!mp_image_open(&im, f, TOTAL, slide));
+    put32(f + 20, LAST + 32 - 32);
+    memcpy(f + LAST, f + NAME, 32);
+    CHECK(!mp_image_open(&im, f, TOTAL, slide));
+    put32(f + 20, LAST + 24 - 32);
+    cmd(f + LAST, 0x80000028u, 24);
+    put64(f + LAST + 8, CODE);
+    put64(f + LAST + 16, 0);
+    CHECK(!mp_image_open(&im, f, TOTAL, slide));
+    puts("image: ARM64 UNIXTHREAD slid PC, state, command roles and truncations passed");
+}
+
 /* The tiny metadata image deliberately leaves a large zero-fill tail. */
 static void unit(void) {
     uint8_t raw[SIZE + 1] = {0}, *f = raw + 1;
@@ -312,6 +410,7 @@ static void linked(const char *main_path, const char *lib_path) {
     uint8_t *exe = load(main_path, &size);
     CHECK(mp_image_open(&app, exe, size, 0));
     CHECK(app.filetype == MP_IMAGE_EXECUTE && app.entry && app.dependency_count == 1 &&
+          !strcmp(app.interpreter, "/usr/lib/dyld") &&
           app.got_size == 8 && !app.linked && !app.segments[0].bytes);
     const int chained = app.chained.size != 0;
     CHECK(chained ? (!app.bind.size && app.exports.size) : (app.bind.size != 0));
@@ -323,7 +422,8 @@ static void linked(const char *main_path, const char *lib_path) {
     CHECK(!memcmp(buf, exe + (app.entry - app.base), 4));
     uint8_t *dylib = load(lib_path, &size);
     CHECK(mp_image_open(&lib, dylib, size, UINT64_C(0x200000000)));
-    CHECK(lib.filetype == MP_IMAGE_DYLIB && !lib.entry && lib.init_count == 1 &&
+    CHECK(lib.filetype == MP_IMAGE_DYLIB && !lib.interpreter[0] && !lib.entry &&
+          lib.init_count == 1 &&
           !strcmp(lib.install_name, app.dependencies[0]) && !lib.linked && lib.exports.size);
     CHECK(chained == (lib.chained.size != 0) && lib.data_size >= 8);
     CHECK(chained ? !lib.rebase.size : (lib.rebase.size != 0));
@@ -350,9 +450,37 @@ static void linked(const char *main_path, const char *lib_path) {
            chained ? "chained" : "classic");
 }
 
+/* Read only the project fixture. This parser test never runs file contents. */
+static void dylinker_file(const char *path) {
+    size_t size;
+    uint8_t *file = load(path, &size), word[4];
+    const uint64_t slides[] = {0, UINT64_C(0x300000000)};
+    for (size_t i = 0; i < sizeof slides / sizeof *slides; ++i) {
+        mp_image im;
+        CHECK(mp_image_open(&im, file, size, slides[i]));
+        CHECK(im.filetype == MP_IMAGE_DYLINKER && im.segment_count == 2 &&
+              !strcmp(im.install_name, "/usr/lib/dyld") && !im.interpreter[0]);
+        CHECK(!im.dependency_count && !im.init_count && !im.linked && !im.sealed);
+        CHECK(im.base == slides[i] && im.entry == im.base + 0x400);
+        CHECK(!mp_image_fetch(&im, im.entry, word, 4));
+        mp_image_seal(&im);
+        check_permissions(&im);
+        CHECK(mp_image_fetch(&im, im.entry, word, 4) && !memcmp(word, file + 0x400, 4));
+        CHECK(!mp_image_write(&im, im.entry, word, 4));
+        CHECK(!mp_image_fetch(&im, im.base, word, 4));
+        CHECK(!mp_image_fetch(&im, im.text_addr + im.text_size, word, 4));
+        CHECK(!mp_image_fetch(&im, im.base + 0x4000, word, 4));
+        mp_image_close(&im);
+    }
+    free(file);
+    puts("image: standalone MH_DYLINKER entry and sealed text at two slides passed");
+}
+
 int main(int argc, char **argv) {
-    CHECK(argc == 1 || argc == 3);
+    CHECK(argc >= 1 && argc <= 3);
     unit();
+    dylinker_unit();
+    if (argc == 2) dylinker_file(argv[1]);
     if (argc == 3) linked(argv[1], argv[2]);
     return 0;
 }

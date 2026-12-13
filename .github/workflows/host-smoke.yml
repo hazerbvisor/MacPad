@@ -56,7 +56,7 @@ jobs:
               if test -x "$d/ld64.lld"; then export PATH="$d:$PATH"; break; fi
             done
           fi
-          make test-linked test-linked-chained CC=clang CFLAGS='-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer'
+          make test-linked test-linked-chained test-loader-entry CC=clang CFLAGS='-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer'
       - name: Verify the full native test refuses a non-native host
         shell: bash
         run: |

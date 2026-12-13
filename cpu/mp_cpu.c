@@ -10,7 +10,7 @@ enum opcode {
     MOVE_WIDE, MOVE_REG, ARITH_IMM, ARITH_REG, LOGICAL_REG, NOP,
     BRANCH, COMPARE_BRANCH, RETURN, SERVICE, UNKNOWN,
     TRANSFER, CALL, SUB_FLAGS, COND_BRANCH, PC_RELATIVE, BRANCH_REG, CALL_REG,
-    READ_TPIDR, WRITE_TPIDR, TRANSFER_PAIR
+    READ_TPIDR, WRITE_TPIDR, TRANSFER_PAIR, TRANSFER_IMM9
 };
 enum { BLOCK_LIMIT = 64, ZERO = 31, TEMP = 9, RHS = 10 };
 
@@ -195,6 +195,13 @@ static enum opcode decode_mapped(uint32_t w)
     if ((w & 0xffffffe0u) == 0xd53bd040u) return READ_TPIDR;
     if ((w & 0xffffffe0u) == 0xd51bd040u) return WRITE_TPIDR;
     if ((w & 0x3f800000u) == 0x39000000u) return TRANSFER;
+    /* Scalar unsigned data, signed byte offset. Bit 21 excludes register
+       offsets and atomics; mode 2 is the separate unprivileged family. */
+    if ((w & 0x3fa00000u) == 0x38000000u) {
+        const unsigned mode = (w >> 10) & 3, n = (w >> 5) & 31;
+        if (mode == 2 || (mode && n != ZERO && n == (w & 31))) return UNKNOWN;
+        return TRANSFER_IMM9;
+    }
     /* Integer W/X pairs only: exclude non-temporal, signed or SIMD variants. */
     if ((w & 0x7e000000u) == 0x28000000u && ((w >> 23) & 3)) {
         const unsigned t = w & 31, t2 = (w >> 10) & 31, n = (w >> 5) & 31;
@@ -213,24 +220,34 @@ static enum opcode decode_mapped(uint32_t w)
     return decode(w);
 }
 
-static bool transfer(mp_cpu *cpu, uint32_t w, bool pair, mp_cpu_access read,
+static bool transfer(mp_cpu *cpu, uint32_t w, enum opcode op, mp_cpu_access read,
                      mp_cpu_access write, void *context)
 {
+    const bool pair = op == TRANSFER_PAIR;
     const unsigned data[] = {w & 31, (w >> 10) & 31};
     const unsigned n = (w >> 5) & 31, scale = pair ? 2 + (w >> 31) : w >> 30;
     const size_t size = 1u << scale;
     const size_t count = pair ? 2 : 1, length = count * size;
     const uint64_t base = n == ZERO ? cpu->sp : reg(cpu, n);
-    /* Pair mode 1 = post-indexed; 2 = offset; 3 = pre-indexed. */
-    const unsigned mode = pair ? (w >> 23) & 3 : 2;
-    const uint64_t units = pair ? sign_extend((w >> 15) & 127, 7) : (w >> 10) & 4095;
-    const uint64_t offset = units << scale, adjusted = base + offset;
+    /* Mode 1 = post-indexed, 3 = pre-indexed. Both even modes are
+       offset-only. The scalar imm9 is in bytes, not register-sized units. */
+    unsigned mode;
+    uint64_t offset;
+    if (op == TRANSFER_IMM9) {
+        mode = (w >> 10) & 3;
+        offset = sign_extend((w >> 12) & 511, 9);
+    } else {
+        mode = pair ? (w >> 23) & 3 : 2;
+        const uint64_t units = pair ? sign_extend((w >> 15) & 127, 7) : (w >> 10) & 4095;
+        offset = units << scale;
+    }
+    const uint64_t adjusted = base + offset;
     if ((n == ZERO && (base & 15)) || ((offset >> 63) ? adjusted > base : adjusted < base))
         return false;
     const uint64_t address = mode == 1 ? base : adjusted;
     if (length - 1 > UINT64_MAX - address) return false;
 
-    /* Validate the entire pair, even across pages, before any writeback. */
+    /* Validate the entire span, even across pages, before any writeback. */
     uint8_t bytes[16] = {0};
     if (w & (1u << 22)) {
         if (!read || read(context, address, bytes, length) != 1) return false;
@@ -248,7 +265,7 @@ static bool transfer(mp_cpu *cpu, uint32_t w, bool pair, mp_cpu_access read,
         }
         if (!write || write(context, address, bytes, length) != 1) return false;
     }
-    if (mode != 2) {
+    if (mode & 1) {
         if (n == ZERO) cpu->sp = adjusted;
         else cpu->x[n] = adjusted;
     }
@@ -362,7 +379,8 @@ mp_cpu_stop mp_cpu_run_mapped_with_backend(mp_cpu *cpu, size_t budget,
             }
             case TRANSFER:
             case TRANSFER_PAIR:
-                if (!transfer(cpu, w, op == TRANSFER_PAIR, read, write, context))
+            case TRANSFER_IMM9:
+                if (!transfer(cpu, w, op, read, write, context))
                     return MP_CPU_FAULT;
                 break;
             case SUB_FLAGS:

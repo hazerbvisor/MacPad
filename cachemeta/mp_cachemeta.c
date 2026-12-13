@@ -100,7 +100,7 @@ static mp_cachemeta_status inspect(const mp_cachemeta_file *files, size_t count,
                 if (len < HEADER + maps * MAP || (subs && !span(len, off, subs * CHILD)))
                     return MP_CACHEMETA_MAPPING;
             }
-            r->mappings[r->mapping_count++] = (mp_cachemeta_mapping){addr, len, start, i};
+            r->mappings[r->mapping_count++] = (mp_cachemeta_mapping){addr, len, start, i, init};
             file_end = start + len;
             previous_end = addr + len;
         }
@@ -119,16 +119,128 @@ mp_cachemeta_status mp_cachemeta_check(const mp_cachemeta_file *files, size_t co
     return status;
 }
 
-int mp_cachemeta_locate(const mp_cachemeta_report *r, uint64_t address, uint64_t length,
-                        size_t *file_index, uint64_t *offset) {
-    if (!r || !file_index || !offset || !length || r->file_count > MP_CACHEMETA_FILES ||
-        r->mapping_count > r->file_count * MP_CACHEMETA_MAPS_PER_FILE) return 0;
+static const mp_cachemeta_mapping *mapping_for(const mp_cachemeta_report *r,
+                                              uint64_t address, uint64_t length) {
+    if (!r || !length || r->file_count > MP_CACHEMETA_FILES ||
+        r->mapping_count > r->file_count * MP_CACHEMETA_MAPS_PER_FILE) return NULL;
     for (size_t i = 0; i < r->mapping_count; ++i) {
         const mp_cachemeta_mapping *m = &r->mappings[i];
-        if (address < m->address || !span(m->size, address - m->address, length)) continue;
-        *file_index = m->file_index;
-        *offset = m->file_offset + (address - m->address);
-        return 1;
+        if (address >= m->address && span(m->size, address - m->address, length))
+            return m;
     }
-    return 0;
+    return NULL;
+}
+
+int mp_cachemeta_locate(const mp_cachemeta_report *r, uint64_t address, uint64_t length,
+                        size_t *file_index, uint64_t *offset) {
+    if (!file_index || !offset) return 0;
+    const mp_cachemeta_mapping *m = mapping_for(r, address, length);
+    if (!m) return 0;
+    *file_index = m->file_index;
+    *offset = m->file_offset + (address - m->address);
+    return 1;
+}
+
+/* Narrow, self-authored in-cache image profile. The complete command area
+ * must fit one immutable RX mapping before we read even the first command. */
+enum {
+    IN_CACHE_MH = 120, IN_CACHE_ENTRY = 128, MAX_SLIDE = 240, PAGE = 4096,
+    MH_SIZE = 32, ID_SIZE = 32, UUID_SIZE = 24, SEG_SIZE = 72 + 80,
+    COMMAND_BYTES = ID_SIZE + UUID_SIZE + SEG_SIZE, RX = 5
+};
+
+static mp_cachemeta_status dyld_commands(const uint8_t *h, const uint8_t *expected_uuid,
+                                        const uint8_t **segment) {
+    if (le32(h) != 0xfeedfacfu || le32(h + 12) != 7 || le32(h + 16) != 3 ||
+        le32(h + 20) != COMMAND_BYTES || le32(h + 24) || le32(h + 28))
+        return MP_CACHEMETA_DYLD_IMAGE;
+    if (le32(h + 4) != 0x0100000cu || le32(h + 8)) return MP_CACHEMETA_CPU;
+    const uint8_t nil[16] = {0};
+    int uuid_seen = 0, id_seen = 0;
+    for (size_t off = MH_SIZE; off < MH_SIZE + COMMAND_BYTES; ) {
+        const uint8_t *p = h + off;
+        const size_t left = MH_SIZE + COMMAND_BYTES - off;
+        if (left < 8) return MP_CACHEMETA_DYLD_IMAGE;
+        const uint32_t n = le32(p + 4);
+        if (n > left) return MP_CACHEMETA_DYLD_IMAGE;
+        switch (le32(p)) {
+        case 0x19: /* LC_SEGMENT_64 with a single section */
+            if (n != SEG_SIZE || *segment) return MP_CACHEMETA_DYLD_IMAGE;
+            *segment = p;
+            break;
+        case 0x1b: /* LC_UUID */
+            if (n != UUID_SIZE || uuid_seen) return MP_CACHEMETA_DYLD_IMAGE;
+            if (!memcmp(p + 8, nil, 16) || memcmp(p + 8, expected_uuid, 16))
+                return MP_CACHEMETA_DYLD_UUID;
+            uuid_seen = 1;
+            break;
+        case 0x0f: /* LC_ID_DYLINKER; inert label, never opened */
+            if (n != ID_SIZE || id_seen || le32(p + 8) != 12 ||
+                memcmp(p + 12, "/usr/lib/dyld", sizeof "/usr/lib/dyld"))
+                return MP_CACHEMETA_DYLD_IMAGE;
+            id_seen = 1;
+            break;
+        default:
+            return MP_CACHEMETA_DYLD_IMAGE;
+        }
+        off += n; /* All accepted command sizes are positive multiples of 8. */
+    }
+    return *segment && uuid_seen && id_seen ? MP_CACHEMETA_OK : MP_CACHEMETA_DYLD_IMAGE;
+}
+
+mp_cachemeta_status mp_cachemeta_check_dyld(const mp_cachemeta_file *files, size_t count,
+                                           const mp_cachemeta_target *target,
+                                           const mp_cachemeta_bootstrap *bootstrap,
+                                           mp_cachemeta_handoff *out) {
+    if (!out) return MP_CACHEMETA_ARGUMENT;
+    *out = (mp_cachemeta_handoff){0};
+    if (!bootstrap) return MP_CACHEMETA_ARGUMENT;
+    mp_cachemeta_report r;
+    mp_cachemeta_status status = mp_cachemeta_check(files, count, target, &r);
+    if (status != MP_CACHEMETA_OK) return status;
+    if (target->cpu != MP_CACHEMETA_ARM64) return MP_CACHEMETA_CPU;
+    const uint8_t *p = files[0].bytes;
+    const uint64_t base = le64(p + REGION), size = le64(p + REGION_SIZE);
+    const uint64_t slide = bootstrap->slide, limit = le64(p + MAX_SLIDE);
+    if (base != bootstrap->region_base || (base % PAGE)) return MP_CACHEMETA_MAPPING;
+    /* inspect() already proved base + size fits. Cover all mappings, not
+     * just the chosen instruction, across the entire declared slide range. */
+    if (limit > MP_CACHEMETA_REGION || slide > limit || (slide % PAGE) ||
+        (limit % PAGE) || limit > UINT64_MAX - (base + size))
+        return MP_CACHEMETA_SLIDE;
+
+    const uint64_t mh = le64(p + IN_CACHE_MH), entry = le64(p + IN_CACHE_ENTRY);
+    if (!mh && !entry) return MP_CACHEMETA_NO_DYLD;
+    const mp_cachemeta_mapping *m = mapping_for(&r, mh, MH_SIZE + COMMAND_BYTES);
+    if (!m || (mh % PAGE) || m->init_prot != RX) return MP_CACHEMETA_DYLD_IMAGE;
+    const uint64_t file_off = m->file_offset + (mh - m->address);
+    const uint8_t *member = files[m->file_index].bytes;
+    const uint64_t meta_end = le32(member + CHILD_COUNT)
+        ? (uint64_t)le32(member + CHILD_OFF) + le32(member + CHILD_COUNT) * CHILD
+        : HEADER + le32(member + MAP_COUNT) * MAP;
+    if (file_off < meta_end) return MP_CACHEMETA_DYLD_IMAGE;
+    const uint8_t *seg = NULL;
+    status = dyld_commands(member + file_off, bootstrap->image_uuid, &seg);
+    if (status != MP_CACHEMETA_OK) return status;
+
+    const uint64_t len = le64(seg + 32);
+    static const char text[16] = "__TEXT", code[16] = "__text";
+    if (memcmp(seg + 8, text, 16) || le64(seg + 24) != mh || le64(seg + 40) != file_off ||
+        len != le64(seg + 48) || mapping_for(&r, mh, len) != m ||
+        le32(seg + 56) != RX || le32(seg + 60) != RX || le32(seg + 64) != 1 ||
+        le32(seg + 68)) return MP_CACHEMETA_DYLD_IMAGE;
+
+    const uint8_t *s = seg + 72;
+    const uint64_t addr = le64(s + 32), n = le64(s + 40);
+    if (memcmp(s, code, 16) || memcmp(s + 16, text, 16) ||
+        addr < mh + MH_SIZE + COMMAND_BYTES || (addr & 3) || !n || (n & 3) ||
+        !span(len, addr - mh, n) || le32(s + 48) != file_off + (addr - mh) ||
+        le32(s + 52) != 2 || le64(s + 56) || le32(s + 64) != 0x80000400u ||
+        le64(s + 68) || le32(s + 76)) return MP_CACHEMETA_DYLD_IMAGE;
+    if ((entry & 3) || entry < addr || !span(n, entry - addr, 4))
+        return MP_CACHEMETA_DYLD_ENTRY;
+
+    *out = (mp_cachemeta_handoff){m->file_index, file_off, file_off + (entry - mh),
+                                  mh + slide, entry + slide};
+    return MP_CACHEMETA_OK;
 }

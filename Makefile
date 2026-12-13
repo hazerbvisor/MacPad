@@ -1,7 +1,7 @@
 CC ?= cc
 CFLAGS ?= -O2
 WARNINGS = -std=c11 -Wall -Wextra -Werror -pedantic
-COMPONENTS = cpu loader ipc scheduler mailbox guestdata instrumentation startup surfaces image linking jitcache jitverify jitreplay guestfs services cachemeta guestinput jitnative guestcall guestfault guestargs
+COMPONENTS = cpu loader ipc scheduler mailbox guestdata instrumentation startup surfaces image linking jitcache jitverify jitreplay guestfs services cachemeta guestinput jitnative guestcall guestfault guestargs guestdisplay
 INCLUDES = $(addprefix -I,$(COMPONENTS) demo)
 SOURCES = smoke/main.c demo/mp_demo.c cpu/mp_cpu.c loader/mp_macho.c loader/mp_fixture.c ipc/mp_ipc.c scheduler/mp_scheduler.c mailbox/mp_mailbox.c guestdata/mp_guestdata.c instrumentation/mp_trace.c
 HEADERS = $(foreach dir,$(COMPONENTS) demo,$(wildcard $(dir)/*.h))
@@ -17,7 +17,7 @@ trace: build/macpad-smoke
 test: demo test-guest-launch
 	@set -e; for dir in $(COMPONENTS); do sh "$$dir/test.sh"; done
 clean:
-	rm -f build/macpad-smoke build/test-linked build/test-linked-native build/test-guest-launch
+	rm -f build/macpad-smoke build/test-linked build/test-linked-native build/test-guest-launch build/test-loader-entry
 
 LINKED_INCLUDES = -Icpu -Iimage -Ilinking -Istartup -Iguestargs
 LINKED_SOURCES = tests/dynamic/main.c cpu/mp_cpu.c image/mp_image.c linking/mp_link.c startup/mp_startup.c guestargs/mp_guestargs.c
@@ -67,3 +67,16 @@ build/test-guest-launch: $(GUEST_LAUNCH_SOURCES) $(GUEST_LAUNCH_HEADERS) Makefil
 	$(CC) $(CFLAGS) $(WARNINGS) -Icpu -Iguestdata -Iguestfs -Iguestcall -Iguestfault -Iipc -Ischeduler -Iservices -Isurfaces $(GUEST_LAUNCH_SOURCES) -o $@
 test-guest-launch: build/test-guest-launch
 	./build/test-guest-launch
+
+LOADER_ENTRY_SOURCES = tests/loaderentry/main.c cpu/mp_cpu.c image/mp_image.c startup/mp_startup.c guestargs/mp_entry.c
+LOADER_ENTRY_HEADERS = $(wildcard cpu/*.h image/*.h startup/*.h guestargs/*.h)
+.PHONY: test-loader-entry
+build/test-loader-entry: $(LOADER_ENTRY_SOURCES) $(LOADER_ENTRY_HEADERS) Makefile
+	mkdir -p build
+	$(CC) $(CFLAGS) $(WARNINGS) -Icpu -Iimage -Istartup -Iguestargs $(LOADER_ENTRY_SOURCES) -o $@
+test-loader-entry: build/test-loader-entry
+	sh fixtures/dynamic/build.sh build/dyld-start-app
+	sh tests/fixtures/dyld-start/build.sh build/dyld-start
+	python3 tests/fixtures/dyld-start/fixture.py --check-rejections build/dyld-start/mp-dyld
+	./build/test-loader-entry build/dyld-start-app/mp-probe build/dyld-start/mp-dyld
+	sh image/test.sh build/dyld-start/mp-dyld

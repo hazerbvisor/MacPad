@@ -32,10 +32,10 @@ static int named(const uint8_t *field, const char *name) {
 }
 
 typedef struct {
-    uint64_t text_off, text_size, entry_off;
+    uint64_t text_off, text_size, entry_off, thread_pc;
     const mp_image_segment *linkedit;
     size_t total, header_end;
-    int main, dyld_info, build, interpreter;
+    int main, dyld_info, build;
 } parse_state;
 
 static int section(mp_image *image, parse_state *st, const mp_image_segment *seg,
@@ -95,6 +95,11 @@ static int segment(mp_image *image, parse_state *st, const uint8_t *p, uint32_t 
     if (n < 72 || image->segment_count == MP_IMAGE_SEGMENTS) return 0;
     const uint32_t count = u32(p + 64), flags = u32(p + 68);
     if (count > SECTION_LIMIT || n != 72 + 80 * count) return 0;
+    /* Our standalone interpreter has no mutable segments, relocations,
+     * extra sections or dependencies. Reuse the ordinary range/RX checks. */
+    if (image->filetype == MP_IMAGE_DYLINKER &&
+        !((named(p + 8, "__TEXT") && count == 1) ||
+          (named(p + 8, "__LINKEDIT") && !count))) return 0;
     mp_image_segment *s = &image->segments[image->segment_count];
     memcpy(s->name, p + 8, 16);
     s->vmaddr = u64(p + 24);
@@ -153,8 +158,34 @@ static int copy_name(char *out, const uint8_t *p, uint32_t n, uint32_t min) {
     return 1;
 }
 
+/* XNU mach/arm/{thread_status,_structs}.h: ARM_THREAD_STATE64 is 68
+ * little-endian u32 words. After 29 GPRs, FP, LR and SP comes the unslid PC.
+ * The harness creates SP and the register file; never silently ignore a
+ * request to initialize additional state or consume a second flavor. */
+static int unixthread(parse_state *st, const uint8_t *p, uint32_t n) {
+    enum { STATE = 16, PC = STATE + 32 * 8, WORDS = 68 };
+    if (st->thread_pc || n != STATE + WORDS * 4 || u32(p + 8) != 6 ||
+        u32(p + 12) != WORDS || u64(p + PC + 8)) return 0;
+    for (size_t i = STATE; i < PC; i += 8)
+        if (u64(p + i)) return 0;
+    st->thread_pc = u64(p + PC);
+    return st->thread_pc && !(st->thread_pc & 3);
+}
+
 static int command(mp_image *image, parse_state *st, const uint8_t *p, uint32_t n) {
-    switch (u32(p)) {
+    const uint32_t cmd = u32(p);
+    if (image->filetype == MP_IMAGE_DYLINKER) {
+        if (cmd == 0x05) return unixthread(st, p, n); /* LC_UNIXTHREAD */
+        if (cmd == 0x0f) { /* LC_ID_DYLINKER: canonical, NUL-padded guest ID. */
+            static const char id[20] = "/usr/lib/dyld";
+            if (image->install_name[0] || n != 32 || u32(p + 8) != 12 ||
+                memcmp(p + 12, id, sizeof id)) return 0;
+            memcpy(image->install_name, id, sizeof id);
+            return 1;
+        }
+        if (cmd != 0x19 && cmd != 0x32) return 0;
+    }
+    switch (cmd) {
     case 0x19: return segment(image, st, p, n); /* LC_SEGMENT_64 */
     case 0x80000028u: /* LC_MAIN */
         if (n != 24 || st->main || u64(p + 16)) return 0;
@@ -189,13 +220,10 @@ static int command(mp_image *image, parse_state *st, const uint8_t *p, uint32_t 
         return copy_name(image->dependencies[image->dependency_count++], p, n, 24);
     case 0x0d: /* LC_ID_DYLIB */
         return !image->install_name[0] && copy_name(image->install_name, p, n, 24);
-    case 0x0e: { /* LC_LOAD_DYLINKER: metadata, never a path to open. */
-        char name[MP_IMAGE_NAME];
-        if (st->interpreter || !copy_name(name, p, n, 12) || strcmp(name, "/usr/lib/dyld"))
-            return 0;
-        st->interpreter = 1;
-        return 1;
-    }
+    case 0x0e: /* LC_LOAD_DYLINKER: metadata, never a path to open. */
+        return image->filetype == MP_IMAGE_EXECUTE && !image->interpreter[0] &&
+               copy_name(image->interpreter, p, n, 12) &&
+               !strcmp(image->interpreter, "/usr/lib/dyld");
     case 0x32: /* LC_BUILD_VERSION */
         if (n < 24 || st->build || u32(p + 8) != 1 || !u32(p + 12) ||
             u32(p + 20) != (n - 24) / 8) return 0;
@@ -232,7 +260,10 @@ static int parse(mp_image *image) {
         u32(file) != 0xfeedfacfu || u32(file + 4) != 0x0100000cu ||
         u32(file + 8) != 0 || u32(file + 28) != 0) return 0;
     image->filetype = u32(file + 12);
-    if (image->filetype != MP_IMAGE_EXECUTE && image->filetype != MP_IMAGE_DYLIB) return 0;
+    if (image->filetype == MP_IMAGE_DYLINKER) {
+        if (u32(file + 24) != 1) return 0; /* MH_NOUNDEFS only. */
+    } else if (image->filetype != MP_IMAGE_EXECUTE && image->filetype != MP_IMAGE_DYLIB)
+        return 0;
     const uint32_t count = u32(file + 16), span = u32(file + 20);
     if (!count || count > COMMAND_LIMIT || span > image->size - 32) return 0;
     parse_state st = {0};
@@ -246,11 +277,21 @@ static int parse(mp_image *image) {
         off += n;
     }
     if (off != st.header_end || !st.text_size || !st.linkedit || !st.build ||
-        (!st.dyld_info && (!image->chained.size || !image->exports.size)) ||
         !valid_spans(image, st.linkedit)) return 0;
     /* __TEXT has file offset zero and validated bounds, so this cannot wrap. */
     image->text_addr = image->base + st.text_off;
     image->text_size = st.text_size;
+    if (image->filetype == MP_IMAGE_DYLINKER) {
+        /* LC_UNIXTHREAD carries a preferred virtual address, not an LC_MAIN
+         * file offset. Add the slide once, even for a nonzero preferred VM. */
+        if (!image->install_name[0] || !st.thread_pc ||
+            st.thread_pc > UINT64_MAX - image->slide ||
+            !contains(image->text_addr, image->text_size, st.thread_pc + image->slide, 4))
+            return 0;
+        image->entry = st.thread_pc + image->slide;
+        return 1;
+    }
+    if (!st.dyld_info && (!image->chained.size || !image->exports.size)) return 0;
     if (image->init_is_offset) {
         if (!image->chained.size) return 0;
         /* section() proved this entire table is file-backed in __TEXT.
@@ -262,8 +303,8 @@ static int parse(mp_image *image) {
         }
     }
     if (image->filetype == MP_IMAGE_DYLIB)
-        return image->install_name[0] && !st.main && !st.interpreter;
-    if (!st.main || !st.interpreter || image->install_name[0] || (st.entry_off & 3) ||
+        return image->install_name[0] && !st.main;
+    if (!st.main || !image->interpreter[0] || image->install_name[0] || (st.entry_off & 3) ||
         !contains(st.text_off, st.text_size, st.entry_off, 4)) return 0;
     image->entry = image->base + st.entry_off;
     return 1;

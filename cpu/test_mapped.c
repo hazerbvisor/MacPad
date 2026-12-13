@@ -118,6 +118,102 @@ static void check_widths(void)
     assert(m.reads == 5 && m.writes == 5);
 }
 
+static void check_imm9(void)
+{
+    /* Every signed displacement, access width, direction and mode. Hold
+       the effective address fixed to catch incorrectly scaled offsets. */
+    const uint64_t address = DATA + 17, value = UINT64_C(0x8123456789abcdef);
+    for (unsigned scale = 0; scale < 4; ++scale) {
+        const unsigned width = 1u << scale;
+        const uint64_t mask = UINT64_MAX >> ((8 - width) * 8);
+        for (unsigned mode = 0; mode < 4; ++mode) {
+            for (int delta = -256; delta < 256; ++delta) {
+                const uint64_t base = mode == 1 ? address : address - delta;
+                for (unsigned load_bit = 0; load_bit < 2; ++load_bit) {
+                    const uint32_t w = 0x38000081u | ((uint32_t)scale << 30) | (load_bit << 22)
+                                     | (((uint32_t)delta & 511) << 12) | (mode << 10);
+                    memory m = fixture(&w, 1);
+                    memset(m.data, 0xa5, sizeof m.data);
+                    for (unsigned i = 0; i < 8; ++i) m.data[17 + i] = (uint8_t)(0x80 + i);
+                    uint8_t expected[sizeof m.data];
+                    memcpy(expected, m.data, sizeof expected);
+                    mp_cpu c = {.pc = TEXT, .nzcv = 0x90000000, .sp = DATA + 64};
+                    c.x[4] = base;
+                    c.x[1] = value;
+                    const int valid = mode != 2;
+                    assert(run(&c, &m, 1) == (valid ? MP_CPU_LIMIT : MP_CPU_UNSUPPORTED));
+                    assert(c.pc == TEXT + (valid ? 4 : 0) && c.nzcv == 0x90000000);
+                    assert(c.x[4] == ((mode & 1) ? base + delta : base));
+                    assert(m.reads == (valid && load_bit) && m.writes == (valid && !load_bit));
+                    assert(c.x[1] == (m.reads ? UINT64_C(0x8786858483828180) & mask : value));
+                    if (m.writes)
+                        for (unsigned i = 0; i < width; ++i)
+                            expected[17 + i] = (uint8_t)(value >> (8 * i));
+                    assert(!memcmp(m.data, expected, sizeof expected));
+                }
+            }
+        }
+    }
+
+    const uint32_t code[] = {
+        0xf81f0ffe, 0xf84107fe, /* str x30,[sp,#-16]!; ldr x30,[sp],#16 */
+        0xf85f0fff, 0xf80107ff, /* ldr xzr,[sp,#-16]!; str xzr,[sp],#16 */
+        0xf8000084, 0xf8400084  /* stur x4,[x4]; ldur x4,[x4] (no writeback) */
+    };
+    memory m = fixture(code, WORDS(code));
+    mp_cpu c = {.pc = TEXT, .sp = DATA + 64};
+    c.x[30] = value;
+    c.x[4] = DATA;
+    assert(run(&c, &m, 1) == MP_CPU_LIMIT && c.sp == DATA + 48 && m.data[48] == 0xef);
+    c.x[30] = 0;
+    assert(run(&c, &m, 1) == MP_CPU_LIMIT && c.sp == DATA + 64 && c.x[30] == value);
+    assert(run(&c, &m, 2) == MP_CPU_LIMIT && c.sp == DATA + 64 && !m.data[48]);
+    assert(run(&c, &m, 1) == MP_CPU_LIMIT && c.x[4] == DATA && m.data[4] == 2);
+    m.data[0] = 42;
+    assert(run(&c, &m, 1) == MP_CPU_LIMIT && c.x[4] == DATA + 42);
+}
+
+static void check_imm9_faults(void)
+{
+    const uint32_t code[] = {
+        0xf81f0ffe, 0xf84107fe, /* str x30,[sp,#-16]!; ldr x30,[sp],#16 */
+        0xf8008481, 0xf85f8c82, /* str x1,[x4],#8; ldr x2,[x4,#-8]! */
+        0xf8400084,             /* ldur x4,[x4] */
+        0xf8008484, 0xf85f8c84, /* constrained writeback overlaps */
+        0xb8800082, 0x78800082, /* LDURSW, LDURSH */
+        0xf8800080, 0x3cc00082, /* PRFUM, SIMD */
+        0xf8656882, 0xb8210082  /* register offset, atomic */
+    };
+    memory m = fixture(code, WORDS(code));
+    m.writable = 55;
+    mp_cpu c = {.pc = TEXT, .sp = DATA + 64};
+    c.x[30] = UINT64_MAX;
+    assert(run(&c, &m, 1) == MP_CPU_FAULT && c.pc == TEXT && c.sp == DATA + 64);
+    for (size_t i = 0; i < sizeof m.data; ++i) assert(!m.data[i]);
+    c.sp -= 8; /* Misaligned SP, even if the span fits. */
+    assert(run(&c, &m, 1) == MP_CPU_FAULT && c.sp == DATA + 56);
+    c.sp = DATA + 64;
+    c.pc += 4;
+    assert(run(&c, &m, 1) == MP_CPU_FAULT && c.pc == TEXT + 4 && c.sp == DATA + 64);
+    assert(c.x[30] == UINT64_MAX && m.writes == 1 && m.reads == 1);
+    c.pc += 4;
+    c.x[4] = UINT64_MAX - 7; /* Post-index writeback would wrap. */
+    assert(run(&c, &m, 1) == MP_CPU_FAULT && c.x[4] == UINT64_MAX - 7);
+    c.pc += 4;
+    c.x[4] = 4;
+    assert(run(&c, &m, 1) == MP_CPU_FAULT && c.x[4] == 4);
+    c.pc += 4;
+    c.x[4] = UINT64_MAX - 6;
+    assert(run(&c, &m, 1) == MP_CPU_FAULT && c.x[4] == UINT64_MAX - 6);
+    c.x[4] = DATA + 8;
+    for (size_t i = 5; i < WORDS(code); ++i) {
+        c.pc = TEXT + i * 4;
+        assert(run(&c, &m, 1) == MP_CPU_UNSUPPORTED && c.pc == TEXT + i * 4);
+        assert(c.x[4] == DATA + 8);
+    }
+    assert(m.writes == 1 && m.reads == 1);
+}
+
 static void check_flags(void)
 {
     const uint32_t loop[] = {
@@ -465,7 +561,8 @@ static void check_legacy(void)
     const uint32_t extended[] = {
         0xf9000081, 0xf9400081, 0x94000001, 0xd65f0080, 0x7100041f, 0x54000040,
         0x10000070, 0xb0000010, 0xd61f0200, 0xd63f0200, 0xd53bd045, 0xd51bd040,
-        0xa9bf7bfd, 0xa8c17bfd, 0x29be07e0, 0x28c20fe2
+        0xa9bf7bfd, 0xa8c17bfd, 0x29be07e0, 0x28c20fe2,
+        0xf81f0ffe, 0xf84107fe, 0xf8000084, 0xf8400084
     };
     mp_cpu c = {.pc = TEXT};
     for (size_t i = 0; i < WORDS(extended); ++i) {
@@ -644,6 +741,7 @@ static void check_lookahead(void)
     const uint32_t boundaries[] = {
         0xd53bd045, 0xd51bd040, 0xf9000081, 0xf9400081, /* TPIDR, STR, LDR */
         0xa9bf07e0, 0xa8c10fe2, 0xa9400080, /* STP, LDP, duplicate destination */
+        0xf81f0ffe, 0xf84107fe, 0xf8000084, 0xf8400084, /* STR!, LDR post, STUR, LDUR */
         0x94000003, 0x10000070, 0xb0000010, /* BL, ADR, ADRP */
         0xd61f0080, 0xd63f0080, 0xd65f0080, /* BR, BLR, RET X4 */
         0x7100041f, 0x54000040, 0xd4001001, RET, 0x52c00000 /* invalid MOVZ */
@@ -699,9 +797,53 @@ static void check_lookahead(void)
     assert(m[1].data[48] == 5 && m[1].data[56] == 1);
 }
 
-int main(void)
+/* Only read the isolated __text bytes of the local, freestanding C fixture. */
+static void check_compiled_vector(const char *path)
 {
+    FILE *file = fopen(path, "rb");
+    uint8_t bytes[256];
+    uint32_t code[sizeof bytes / 4];
+    assert(file);
+    size_t n = fread(bytes, 1, sizeof bytes, file);
+    assert(n && !(n & 3) && feof(file) && !ferror(file));
+    fclose(file);
+    unsigned seen = 0;
+    for (size_t i = 0; i < n; i += 4) {
+        uint32_t w = 0;
+        for (unsigned j = 0; j < 4; ++j) w |= (uint32_t)bytes[i + j] << (8 * j);
+        code[i / 4] = w;
+        if ((w & 0xffbffc00u) == 0xf8008400u) seen |= 1u << ((w >> 22) & 1);
+    }
+    assert(seen == 3); /* Found both post-index loads and stores with +8. */
+    for (unsigned count = 0; count <= 4; ++count) {
+        memory m = fixture(code, n / 4);
+        memset(m.data, 0xcc, sizeof m.data);
+        uint64_t expected = 0;
+        for (unsigned i = 0; i < 32; ++i) {
+            m.data[i] = (uint8_t)(17 * i + 5);
+            if (i < 8 * count) expected ^= (uint64_t)m.data[i] << (8 * (i % 8));
+        }
+        const mp_cpu start = {.pc = TEXT, .sp = DATA + 64, .x = {DATA + 32, DATA, count}};
+        for (int accept = -1; accept <= 1; ++accept)
+            assert(compare_backend(m, start, 128, accept).calls > 0);
+        mp_cpu c = start;
+        assert(run(&c, &m, 128) == MP_CPU_EXIT && c.x[0] == expected && c.sp == start.sp);
+        assert(m.reads == count && m.writes == count);
+        assert(!memcmp(m.data, m.data + 32, 8 * count));
+        for (size_t i = 32 + 8 * count; i < sizeof m.data; ++i) assert(m.data[i] == 0xcc);
+    }
+    puts("CPU: compiled ARM64 Mach-O vector loop passed with 0–4 entries and backend parity");
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 2) {
+        check_compiled_vector(argv[1]);
+        return 0;
+    }
     check_nested();
+    check_imm9();
+    check_imm9_faults();
     check_widths();
     check_flags();
     check_addressing();
@@ -715,6 +857,6 @@ int main(void)
     check_logical_backend();
     check_mapped_backend();
     check_lookahead();
-    puts("CPU mapped: calls, stacks, widths, flags, addressing, thread pointers, W/X pairs, faults, legacy, backend parity passed");
+    puts("CPU mapped: calls, stacks, widths, signed offsets and writeback, flags, addressing, thread pointers, W/X pairs, faults, legacy, backend parity passed");
     return 0;
 }

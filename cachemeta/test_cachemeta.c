@@ -67,7 +67,157 @@ static void *reader(void *opaque) {
     return NULL;
 }
 
+/* The last mapping of the second member is the only RX mapping. The
+ * section is zero-filled inert test data, not a binary to execute. */
+static void handoff_tests(void) {
+    enum { SEG = 32, SEC = SEG + 72, ID = SEC + 80, IMAGE_ID = ID + 32,
+           CODE = 256, META = 120, ENTRY = 128, LIMIT = 240, LAST = M + 32 };
+    const uint64_t mh = BASE + 3 * PAGE, entry = mh + CODE + 4;
+    uint8_t bytes[3 * PAGE + 1] = {0}, original[sizeof bytes];
+    uint8_t *p = bytes + 1, *child = p + PAGE, *h = child + PAGE;
+    header(p, 0);
+    header(child, 1);
+    mp_cachemeta_file files[] = {{p, PAGE}, {child, 2 * PAGE}};
+    mp_cachemeta_target cache = {{1}, MP_CACHEMETA_ARM64, 2, 1};
+    cache.uuid[15] = 0x81;
+    mp_cachemeta_bootstrap boot = {{3}, BASE, 0};
+    boot.image_uuid[15] = 0xcd;
+    mp_cachemeta_handoff out;
+    CHECK(mp_cachemeta_check_dyld(files, 2, &cache, &boot, &out) == MP_CACHEMETA_NO_DYLD);
+
+    put(p + META, mh, 8);
+    put(p + ENTRY, entry, 8);
+    put(p + LIMIT, 2 * PAGE, 8);
+    put(child + LAST + 24, 5, 4);
+    put(child + LAST + 28, 5, 4);
+    put(h, 0xfeedfacf, 4);
+    put(h + 4, 0x0100000c, 4);
+    put(h + 12, 7, 4);
+    put(h + 16, 3, 4);
+    put(h + 20, 208, 4);
+    put(h + SEG, 0x19, 4);
+    put(h + SEG + 4, 152, 4);
+    memcpy(h + SEG + 8, "__TEXT", 6);
+    put(h + SEG + 24, mh, 8);
+    put(h + SEG + 32, PAGE, 8);
+    put(h + SEG + 40, PAGE, 8);
+    put(h + SEG + 48, PAGE, 8);
+    put(h + SEG + 56, 5, 4);
+    put(h + SEG + 60, 5, 4);
+    put(h + SEG + 64, 1, 4);
+    memcpy(h + SEC, "__text", 6);
+    memcpy(h + SEC + 16, "__TEXT", 6);
+    put(h + SEC + 32, mh + CODE, 8);
+    put(h + SEC + 40, 8, 8);
+    put(h + SEC + 48, PAGE + CODE, 4);
+    put(h + SEC + 52, 2, 4);
+    put(h + SEC + 64, 0x80000400, 4);
+    put(h + ID, 15, 4);
+    put(h + ID + 4, 32, 4);
+    put(h + ID + 8, 12, 4);
+    memcpy(h + ID + 12, "/usr/lib/dyld", 14);
+    put(h + IMAGE_ID, 0x1b, 4);
+    put(h + IMAGE_ID + 4, 24, 4);
+    memcpy(h + IMAGE_ID + 8, boot.image_uuid, 16);
+    memcpy(original, bytes, sizeof bytes);
+    for (unsigned i = 0; i <= 2; ++i) {
+        boot.slide = i * PAGE;
+        CHECK(mp_cachemeta_check_dyld(files, 2, &cache, &boot, &out) == MP_CACHEMETA_OK);
+        CHECK(out.file_index == 1 && out.header_offset == PAGE && out.entry_offset == PAGE + CODE + 4);
+        CHECK(out.header_va == mh + boot.slide && out.entry_va == entry + boot.slide);
+    }
+    CHECK(!memcmp(bytes, original, sizeof bytes));
+    /* A snapshot, not references into either member. */
+    memset(bytes, 0, sizeof bytes);
+    CHECK(out.entry_va == entry + 2 * PAGE && out.header_offset == PAGE);
+    memcpy(bytes, original, sizeof bytes);
+    boot.slide = 3 * PAGE;
+    CHECK(mp_cachemeta_check_dyld(files, 2, &cache, &boot, &out) == MP_CACHEMETA_SLIDE);
+    boot.slide = 1;
+    CHECK(mp_cachemeta_check_dyld(files, 2, &cache, &boot, &out) == MP_CACHEMETA_SLIDE);
+    boot.slide = PAGE;
+    boot.region_base += PAGE;
+    CHECK(mp_cachemeta_check_dyld(files, 2, &cache, &boot, &out) == MP_CACHEMETA_MAPPING);
+    boot.region_base = BASE;
+    CHECK(mp_cachemeta_check_dyld(files, 2, &cache, NULL, &out) == MP_CACHEMETA_ARGUMENT);
+    CHECK(mp_cachemeta_check_dyld(files, 2, &cache, &boot, NULL) == MP_CACHEMETA_ARGUMENT);
+    CHECK(mp_cachemeta_check_dyld(files, 1, &cache, &boot, &out) == MP_CACHEMETA_SPLIT);
+
+    const struct {
+        uint8_t *p;
+        unsigned width;
+        uint64_t value;
+        mp_cachemeta_status status;
+    } bad[] = {
+        {child + UUID, 1, 4, MP_CACHEMETA_UUID},
+        {p + LIMIT, 8, UINT64_MAX, MP_CACHEMETA_SLIDE},
+        {p + LIMIT, 8, PAGE + 1, MP_CACHEMETA_SLIDE},
+        {p + META, 8, BASE + PAGE, MP_CACHEMETA_DYLD_IMAGE}, /* gap */
+        {p + META, 8, mh + 8, MP_CACHEMETA_DYLD_IMAGE},
+        {p + META, 8, 0, MP_CACHEMETA_DYLD_IMAGE},
+        {p + ENTRY, 8, 0, MP_CACHEMETA_DYLD_ENTRY},
+        {p + ENTRY, 8, entry + 1, MP_CACHEMETA_DYLD_ENTRY},
+        {p + ENTRY, 8, entry + 4, MP_CACHEMETA_DYLD_ENTRY}, /* RX padding */
+        {p + ENTRY, 8, BASE + 2 * PAGE, MP_CACHEMETA_DYLD_ENTRY},
+        {p + ENTRY, 8, UINT64_MAX - 3, MP_CACHEMETA_DYLD_ENTRY},
+        {p + ENTRY, 8, mh + ID, MP_CACHEMETA_DYLD_ENTRY},
+        {child + LAST + 28, 4, 1, MP_CACHEMETA_DYLD_IMAGE}, /* max RX, initial R */
+        {child + LAST + 8, 8, 239, MP_CACHEMETA_DYLD_IMAGE},
+        {h, 4, 0, MP_CACHEMETA_DYLD_IMAGE},
+        {h + 4, 4, 0x01000007, MP_CACHEMETA_CPU},
+        {h + 8, 4, 0x80000002, MP_CACHEMETA_CPU},
+        {h + 12, 4, 2, MP_CACHEMETA_DYLD_IMAGE},
+        {h + 16, 4, UINT32_MAX, MP_CACHEMETA_DYLD_IMAGE},
+        {h + 20, 4, 0, MP_CACHEMETA_DYLD_IMAGE},
+        {h + ID + 4, 4, 0, MP_CACHEMETA_DYLD_IMAGE},
+        {h + ID + 8, 4, 13, MP_CACHEMETA_DYLD_IMAGE},
+        {h + ID + 25, 1, 9, MP_CACHEMETA_DYLD_IMAGE},
+        {h + IMAGE_ID + 4, 4, UINT32_MAX, MP_CACHEMETA_DYLD_IMAGE},
+        {h + IMAGE_ID + 23, 1, 1, MP_CACHEMETA_DYLD_UUID},
+        {h + SEG + 24, 8, mh + 4, MP_CACHEMETA_DYLD_IMAGE},
+        {h + SEG + 40, 8, 0, MP_CACHEMETA_DYLD_IMAGE},
+        {h + SEG + 60, 4, 3, MP_CACHEMETA_DYLD_IMAGE},
+        {h + SEC + 32, 8, mh + 236, MP_CACHEMETA_DYLD_IMAGE},
+        {h + SEC + 40, 8, UINT64_MAX, MP_CACHEMETA_DYLD_IMAGE},
+        {h + SEC + 48, 4, CODE, MP_CACHEMETA_DYLD_IMAGE},
+        {h + SEC + 64, 4, 0, MP_CACHEMETA_DYLD_IMAGE}
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; ++i) {
+        put(bad[i].p, bad[i].value, bad[i].width);
+        memset(&out, 0xa5, sizeof out);
+        CHECK(mp_cachemeta_check_dyld(files, 2, &cache, &boot, &out) == bad[i].status);
+        CHECK(!out.file_index && !out.header_offset && !out.entry_offset &&
+              !out.header_va && !out.entry_va);
+        memcpy(bytes, original, sizeof bytes);
+    }
+    /* The unslid set fits; adding the declared slide would wrap. */
+    const uint64_t high = UINT64_MAX - 5 * PAGE + 1;
+    put(p + 224, high, 8);
+    put(child + 224, high, 8);
+    put(p + M, high, 8);
+    put(child + M, high + 2 * PAGE, 8);
+    put(child + LAST, high + 3 * PAGE, 8);
+    boot.region_base = high;
+    CHECK(mp_cachemeta_check_dyld(files, 2, &cache, &boot, &out) == MP_CACHEMETA_SLIDE);
+    memcpy(bytes, original, sizeof bytes);
+    boot.region_base = BASE;
+    /* Metadata can describe arm64e, but the entry profile cannot. */
+    cache.cpu = MP_CACHEMETA_ARM64E;
+    memcpy(p, "dyld_v1  arm64e", 16);
+    memcpy(child, "dyld_v1  arm64e", 16);
+    CHECK(mp_cachemeta_check_dyld(files, 2, &cache, &boot, &out) == MP_CACHEMETA_CPU);
+    cache.cpu = MP_CACHEMETA_ARM64;
+    memcpy(bytes, original, sizeof bytes);
+    memcpy(boot.image_uuid, cache.uuid, 16);
+    CHECK(mp_cachemeta_check_dyld(files, 2, &cache, &boot, &out) == MP_CACHEMETA_DYLD_UUID);
+    memset(boot.image_uuid, 0, 16);
+    memset(h + IMAGE_ID + 8, 0, 16);
+    CHECK(mp_cachemeta_check_dyld(files, 2, &cache, &boot, &out) == MP_CACHEMETA_DYLD_UUID);
+    puts("cachemeta: synthetic in-cache dyld UUID, RX entry and slide provenance passed");
+}
+
 int main(void) {
+    handoff_tests();
     /* Intentionally unaligned, self-authored metadata and zero padding only. */
     uint8_t bytes[3 * PAGE + 1] = {0};
     uint8_t *main_file = bytes + 1, *child = main_file + PAGE;
