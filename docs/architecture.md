@@ -1,6 +1,6 @@
 # MacPad: running the macOS desktop in user space
 
-**Goal:** run a local macOS session, including Finder, Dock and Terminal, inside one iPad app. Phase zero tests small, self-authored fixtures. It does not boot macOS or establish iPad performance.
+**Goal:** run a local macOS session, including Finder, Dock and Terminal, inside one iPad app. The current milestone tests small, self-authored fixtures. It does not boot macOS or establish iPad performance.
 
 ## The boundary
 
@@ -19,23 +19,24 @@ iPadOS app
 
 In this design, each virtual task is a data structure, not a host process or a security boundary for untrusted code. A task yields when its instruction budget runs out or a receive blocks. Message delivery wakes the receiver. A guest fault should stop that task, not the entire app.
 
-## Phase-zero contracts
+## Current runtime contracts
 
-The host smoke test uses fixed task ordering and a synthetic service protocol. It is not yet a general scheduler. The [iPad diagnostic](../ipad/README.md) tests host Metal, not guest graphics.
+The smoke test runs cooperative guest tasks and models block/wake over a synthetic service protocol. The [iPad diagnostic](../ipad/README.md) runs the linked test and checks host Metal separately. Neither consumes real macOS binaries.
 
 | Component | What to check | What it does not prove |
 | --- | --- | --- |
 | `loader/` | Validate a self-authored ARM64 Mach-O fixture's header, mapped ranges and entry point before use. Reject truncated input. | Dynamic linking or shared-cache support. |
-| `memory/` | Map the same guest address in two tasks. Writes remain private unless a page was explicitly shared. Check permissions and bounds on each access. | Complete Darwin virtual memory semantics. |
+| `guestdata/` | Store private fixture data in bounded task-owned buffers with range and permission checks. | An ARM64 memory backend, shared mappings, or Darwin virtual memory. |
 | `cpu/` | Run a bounded ARM64 instruction subset. Hand control to the runtime on a guest service request; report unsupported instructions explicitly. | General ARM64 compatibility or JIT execution on the iPad. |
-| `ipc/` | Deliver a bounded message only to a task with receive rights. Test a full queue and a denied sender. | Binary compatibility with Mach messages or system services. |
+| `scheduler/` | Round-robin guest callbacks have bounded dispatch, explicit blocking and safe wakeup. | Real guest thread or process APIs. |
+| `ipc/`, `mailbox/` | Deliver a bounded message only to a task with receive rights. Test a full queue and a denied sender. | Binary compatibility with Mach messages or system services. |
 | `ipad/` | Clear an RGBA texture on the host GPU and verify the pixel bytes. | A working desktop or a device benchmark. |
 
 **Execution strategy.** Keep the interpreter as the reference. Use an ARM64-to-ARM64 JIT only where the host already permits it. Compare registers, memory changes and stop reasons at block boundaries, including faults and budget limits. Key cached blocks by address space and code generation; invalidate them on remapping. Emission alone does not establish execution.
 
 ## Successive integration tests
 
-These are acceptance criteria, not test results.
+These are acceptance criteria; the synthetic roundtrip is exercised by `make test`. See [desktop bring-up gates](bringup.md) for the remaining milestones.
 
 1. **Two-task round trip.** Two ARM64 fixtures share a protocol, not private memory. A sends `ping`; B replies `pong`. Check payloads, recipient and both exit states. Repeat with no send right, no receiver and an invalid address. Require a denial, timeout or fault, never a hang.
 2. **Dynamic loading.** Link a self-authored executable with one library. Verify a known return value, then remove the library and check that the failure names it. Separately verify the guest version's [dyld](https://github.com/apple-oss-distributions/dyld) and shared cache.

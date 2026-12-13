@@ -4,18 +4,20 @@ import SwiftUI
 struct MacPadApp: App {
     var body: some Scene {
         WindowGroup {
-            HostDiagnostics()
+            Diagnostics()
         }
     }
 }
 
-private struct HostDiagnostics: View {
+private struct Diagnostics: View {
     @State private var report: HostReport?
     @State private var running = false
 
     var body: some View {
         NavigationStack {
             Form {
+                GuestDiagnostics()
+
                 Section {
                     Label("Host diagnostics", systemImage: "ipad")
                         .font(.title2.weight(.semibold))
@@ -42,16 +44,9 @@ private struct HostDiagnostics: View {
                         LabeledContent("CPU", value: report.architecture)
                         LabeledContent("Metal readback", value: report.graphics.summary)
                         ShareLink(item: report.description) {
-                            Label("Share diagnostic report", systemImage: "square.and.arrow.up")
+                            Label("Share host report", systemImage: "square.and.arrow.up")
                         }
                     }
-                }
-
-                Section("macOS guest") {
-                    Text("Not connected")
-                        .font(.headline)
-                    Text("This app does not boot macOS. The first runtime test runs separately and checks whether two guest tasks can exchange messages. Host diagnostics don’t test the guest, JIT or desktop graphics.")
-                        .foregroundStyle(.secondary)
                 }
             }
             .navigationTitle("MacPad")
@@ -68,6 +63,46 @@ private struct HostDiagnostics: View {
             }.value
             report = result
             running = false
+        }
+    }
+}
+
+private struct GuestDiagnostics: View {
+    @State private var check: GuestCheck = .notRun
+
+    var body: some View {
+        Section {
+            Label("Guest self-test", systemImage: "cpu")
+                .font(.title2.weight(.semibold))
+            Text("Run two built-in ARM64 test programs in the interpreter and check that they exchange a message and exit.")
+                .foregroundStyle(.secondary)
+            Button {
+                runGuest()
+            } label: {
+                if check == .running {
+                    ProgressView("Running guest…")
+                } else {
+                    Label(check == .notRun ? "Run guest self-test" : "Run guest again",
+                          systemImage: "play.fill")
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(check == .running)
+            LabeledContent("Result", value: check.summary)
+        } footer: {
+            Text("This is a synthetic test. It does not boot macOS or use JIT.")
+        }
+    }
+
+    @MainActor
+    private func runGuest() {
+        guard check != .running else { return }
+        check = .running
+        Task {
+            let result = await Task.detached(priority: .userInitiated) {
+                GuestCheck.run()
+            }.value
+            check = result
         }
     }
 }

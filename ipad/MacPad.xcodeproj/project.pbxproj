@@ -26,6 +26,9 @@
             children = (
                 0A0000000000000000000005 /* MacPadApp.swift */,
                 0A0000000000000000000006 /* HostReport.swift */,
+                0B0000000000000000000001 /* GuestCheck.swift */,
+                0B000000000000000000000B /* MacPad-Bridging-Header.h */,
+                0B0000000000000000000000 /* Guest runtime */,
                 0A0000000000000000000003 /* Products */,
             );
             sourceTree = "<group>";
@@ -56,10 +59,62 @@
         0A0000000000000000000007 = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = MacPad.app; sourceTree = BUILT_PRODUCTS_DIR; };
         0A0000000000000000000008 = {isa = PBXBuildFile; fileRef = 0A0000000000000000000005; };
         0A0000000000000000000009 = {isa = PBXBuildFile; fileRef = 0A0000000000000000000006; };
+        0B0000000000000000000000 /* Guest runtime */ = {
+            isa = PBXGroup;
+            children = (
+                0B0000000000000000000002 /* mp_demo.c */,
+                0B0000000000000000000003 /* mp_cpu.c */,
+                0B0000000000000000000004 /* mp_ipc.c */,
+                0B0000000000000000000005 /* mp_fixture.c */,
+                0B0000000000000000000006 /* mp_macho.c */,
+                0B0000000000000000000007 /* mp_scheduler.c */,
+                0B0000000000000000000008 /* mp_mailbox.c */,
+                0B0000000000000000000009 /* mp_guestdata.c */,
+                0B000000000000000000000A /* mp_trace.c */,
+                0B000000000000000000000C /* mp_demo.h */,
+            );
+            name = "Guest runtime";
+            sourceTree = "<group>";
+        };
+        0B0000000000000000000001 /* GuestCheck.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "GuestCheck.swift"; sourceTree = "<group>"; };
+        0B0000000000000000000002 /* mp_demo.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "../demo/mp_demo.c"; sourceTree = "<group>"; };
+        0B0000000000000000000003 /* mp_cpu.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "../cpu/mp_cpu.c"; sourceTree = "<group>"; };
+        0B0000000000000000000004 /* mp_ipc.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "../ipc/mp_ipc.c"; sourceTree = "<group>"; };
+        0B0000000000000000000005 /* mp_fixture.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "../loader/mp_fixture.c"; sourceTree = "<group>"; };
+        0B0000000000000000000006 /* mp_macho.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "../loader/mp_macho.c"; sourceTree = "<group>"; };
+        0B0000000000000000000007 /* mp_scheduler.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "../scheduler/mp_scheduler.c"; sourceTree = "<group>"; };
+        0B0000000000000000000008 /* mp_mailbox.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "../mailbox/mp_mailbox.c"; sourceTree = "<group>"; };
+        0B0000000000000000000009 /* mp_guestdata.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "../guestdata/mp_guestdata.c"; sourceTree = "<group>"; };
+        0B000000000000000000000A /* mp_trace.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "../instrumentation/mp_trace.c"; sourceTree = "<group>"; };
+        0B000000000000000000000B /* MacPad-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "MacPad-Bridging-Header.h"; sourceTree = "<group>"; };
+        0B000000000000000000000C /* mp_demo.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "../demo/mp_demo.h"; sourceTree = "<group>"; };
+        0C0000000000000000000001 /* GuestCheck.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0B0000000000000000000001; };
+        0C0000000000000000000002 /* mp_demo.c in Sources */ = {isa = PBXBuildFile; fileRef = 0B0000000000000000000002; };
+        0C0000000000000000000003 /* mp_cpu.c in Sources */ = {isa = PBXBuildFile; fileRef = 0B0000000000000000000003; };
+        0C0000000000000000000004 /* mp_ipc.c in Sources */ = {isa = PBXBuildFile; fileRef = 0B0000000000000000000004; };
+        0C0000000000000000000005 /* mp_fixture.c in Sources */ = {isa = PBXBuildFile; fileRef = 0B0000000000000000000005; };
+        0C0000000000000000000006 /* mp_macho.c in Sources */ = {isa = PBXBuildFile; fileRef = 0B0000000000000000000006; };
+        0C0000000000000000000007 /* mp_scheduler.c in Sources */ = {isa = PBXBuildFile; fileRef = 0B0000000000000000000007; };
+        0C0000000000000000000008 /* mp_mailbox.c in Sources */ = {isa = PBXBuildFile; fileRef = 0B0000000000000000000008; };
+        0C0000000000000000000009 /* mp_guestdata.c in Sources */ = {isa = PBXBuildFile; fileRef = 0B0000000000000000000009; };
+        0C000000000000000000000A /* mp_trace.c in Sources */ = {isa = PBXBuildFile; fileRef = 0B000000000000000000000A; };
         0A000000000000000000000A = {
             isa = PBXSourcesBuildPhase;
             buildActionMask = 2147483647;
-            files = (0A0000000000000000000008, 0A0000000000000000000009);
+            files = (
+                0A0000000000000000000008 /* MacPadApp.swift in Sources */,
+                0A0000000000000000000009 /* HostReport.swift in Sources */,
+                0C0000000000000000000001 /* GuestCheck.swift in Sources */,
+                0C0000000000000000000002 /* mp_demo.c in Sources */,
+                0C0000000000000000000003 /* mp_cpu.c in Sources */,
+                0C0000000000000000000004 /* mp_ipc.c in Sources */,
+                0C0000000000000000000005 /* mp_fixture.c in Sources */,
+                0C0000000000000000000006 /* mp_macho.c in Sources */,
+                0C0000000000000000000007 /* mp_scheduler.c in Sources */,
+                0C0000000000000000000008 /* mp_mailbox.c in Sources */,
+                0C0000000000000000000009 /* mp_guestdata.c in Sources */,
+                0C000000000000000000000A /* mp_trace.c in Sources */,
+            );
             runOnlyForDeploymentPostprocessing = 0;
         };
         0A000000000000000000000B = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
@@ -94,7 +149,19 @@
             buildSettings = {
                 CODE_SIGN_STYLE = Automatic;
                 CURRENT_PROJECT_VERSION = 1;
+                GCC_C_LANGUAGE_STANDARD = c11;
                 GENERATE_INFOPLIST_FILE = YES;
+                HEADER_SEARCH_PATHS = (
+                    "$(inherited)",
+                    "$(SRCROOT)/../demo",
+                    "$(SRCROOT)/../cpu",
+                    "$(SRCROOT)/../ipc",
+                    "$(SRCROOT)/../loader",
+                    "$(SRCROOT)/../scheduler",
+                    "$(SRCROOT)/../mailbox",
+                    "$(SRCROOT)/../guestdata",
+                    "$(SRCROOT)/../instrumentation",
+                );
                 INFOPLIST_KEY_CFBundleDisplayName = MacPad;
                 INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
                 INFOPLIST_KEY_UILaunchScreen_Generation = YES;
@@ -104,6 +171,7 @@
                 PRODUCT_NAME = "$(TARGET_NAME)";
                 SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
                 SUPPORTS_MACCATALYST = NO;
+                SWIFT_OBJC_BRIDGING_HEADER = "MacPad-Bridging-Header.h";
                 SWIFT_VERSION = 5.0;
                 TARGETED_DEVICE_FAMILY = 2;
             };
@@ -114,7 +182,19 @@
             buildSettings = {
                 CODE_SIGN_STYLE = Automatic;
                 CURRENT_PROJECT_VERSION = 1;
+                GCC_C_LANGUAGE_STANDARD = c11;
                 GENERATE_INFOPLIST_FILE = YES;
+                HEADER_SEARCH_PATHS = (
+                    "$(inherited)",
+                    "$(SRCROOT)/../demo",
+                    "$(SRCROOT)/../cpu",
+                    "$(SRCROOT)/../ipc",
+                    "$(SRCROOT)/../loader",
+                    "$(SRCROOT)/../scheduler",
+                    "$(SRCROOT)/../mailbox",
+                    "$(SRCROOT)/../guestdata",
+                    "$(SRCROOT)/../instrumentation",
+                );
                 INFOPLIST_KEY_CFBundleDisplayName = MacPad;
                 INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
                 INFOPLIST_KEY_UILaunchScreen_Generation = YES;
@@ -124,6 +204,7 @@
                 PRODUCT_NAME = "$(TARGET_NAME)";
                 SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
                 SUPPORTS_MACCATALYST = NO;
+                SWIFT_OBJC_BRIDGING_HEADER = "MacPad-Bridging-Header.h";
                 SWIFT_VERSION = 5.0;
                 TARGETED_DEVICE_FAMILY = 2;
             };

@@ -1,9 +1,19 @@
 #!/bin/sh
-# Portable smoke test; this is NOT an Xcode build, iPad test, or Metal test on Linux.
+# Host-side Swift and bridge checks. This does not build SwiftUI or test an iPad.
 set -eu
-cd "$(dirname "$0")"
+cd "$(dirname "$0")/.."
 temp=$(mktemp -d)
 trap 'rm -rf "$temp"' EXIT
-swiftc -frontend -parse MacPadApp.swift HostReport.swift
-swiftc -warnings-as-errors HostReport.swift Tests/CheckHostReport.swift -o "$temp/check"
-"$temp/check"
+swiftc -frontend -parse ipad/MacPadApp.swift ipad/HostReport.swift ipad/GuestCheck.swift
+swiftc -warnings-as-errors ipad/HostReport.swift ipad/Tests/CheckHostReport.swift -o "$temp/host"
+"$temp/host"
+
+# Compile the same C translation units as the app. The CLI's main() is not linked.
+set -- -Idemo -Icpu -Iipc -Iloader -Ischeduler -Imailbox -Iguestdata -Iinstrumentation
+for src in demo/mp_demo.c cpu/mp_cpu.c ipc/mp_ipc.c loader/mp_fixture.c loader/mp_macho.c \
+           scheduler/mp_scheduler.c mailbox/mp_mailbox.c guestdata/mp_guestdata.c instrumentation/mp_trace.c; do
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -pedantic "$@" -c "$src" -o "$temp/${src##*/}.o"
+done
+swiftc -warnings-as-errors "$@" -import-objc-header ipad/MacPad-Bridging-Header.h \
+    ipad/GuestCheck.swift ipad/Tests/CheckGuest.swift "$temp"/*.o -o "$temp/guest"
+"$temp/guest"

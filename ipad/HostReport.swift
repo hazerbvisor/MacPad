@@ -31,7 +31,6 @@ struct HostReport: Sendable {
         System: \(osVersion)
         CPU: \(architecture)
         Metal readback: \(graphics.summary)
-        Guest runtime: not connected to this app
         """
     }
 
