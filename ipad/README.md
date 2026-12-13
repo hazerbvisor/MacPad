@@ -2,6 +2,23 @@
 
 Open **MacPad.xcodeproj** in Xcode, select the **MacPad** scheme and an iPad simulator, then run. Keep the rest of the repository beside this directory: the app compiles the same C sources as the command-line demo. The target uses SwiftUI and Metal from the iOS SDK (iPad only, deployment target 17.0). No generator, third-party dependency, special entitlement, or firmware is required. For a physical iPad, select your development team and an available bundle ID in Signing & Capabilities. The project contains neither a signing team nor signing credentials.
 
+## Inspect a local loader (optional)
+
+**Inspect dyld in Files** reads a single standalone Mach-O file you already have
+permission to inspect, not a disk image, installer, archive, shared cache or
+guest folder. Choose an already-downloaded file; an external Files provider
+may fetch its own copy before allowing a read. MacPad uses a temporary
+[Files grant](https://developer.apple.com/documentation/swiftui/view/fileimporter(ispresented:allowedcontenttypes:oncompletion:))
+and [coordinates the read](https://developer.apple.com/documentation/foundation/nsfilecoordinator)
+off the main actor. It does not keep a bookmark, copy the file into the app,
+execute it, upload it or include the result in **Share host report**.
+
+The [metadata reader](../bootloader/) reads at most 64 KiB across slices.
+The result shows each ARM64-family slice's declared UUID, subtype, entry
+file offset when known, pointer formats and known blockers. It is not a
+signature or build verification. Even an original fixture with no layout
+issues says **not admitted for execution**. Canceling clears the old report.
+
 ## Run the checks
 
 - **Run guest self-test** calls the shared C fixtures via the Swift bridging header. **Passed · mailbox and guest memory** means the synthetic ping/pong exchange completed and the private-stack and fault-isolation checks passed. A 2×2 color grid shows the pixel bytes written by interpreted guest instructions. Codes 101–107 identify guest-memory fixture failures, and code 201 identifies a failed pixel probe. The button is disabled during the check; tap **Run guest again** to repeat it. This is not a macOS boot or an iPad JIT check.
@@ -19,7 +36,7 @@ From the repository root with a C compiler and Swift installed:
 sh ipad/check.sh
 ```
 
-This parses the UI source, runs host-report tests, and compiles and runs the Swift-to-C guest check twice, checking every BGRA upload pixel in both orientations of the top row. It does not build SwiftUI, run the drawable check or exercise a physical device. To compile the app on a Mac with Xcode and the iOS SDK:
+This parses the UI source, runs host-report tests, and compiles and runs the Swift-to-C guest check twice, checking every BGRA upload pixel in both orientations of the top row. It also checks ARM64 and ARM64e metadata through the same Swift-to-C loader reader using original headers only, including rejection of symlinks, directories and incomplete files. It does not build SwiftUI, run the Files picker or drawable check, or exercise a physical device. To compile the app on a Mac with Xcode and the iOS SDK:
 
 ```sh
 xcodebuild -project ipad/MacPad.xcodeproj -scheme MacPad \
@@ -34,6 +51,7 @@ xcodebuild -project ipad/MacPad.xcodeproj -scheme MacPad \
 3. Tap **Run guest self-test**, then **Run guest again**. Observe a fresh result each time and confirm the host report stays unchanged. Repeat after backgrounding. Verify that no macOS boot or JIT capability is reported.
 4. Share the host report into a private note if desired and verify it contains no device identifier or file paths.
 5. Tap **Check guest display** and inspect all four corners: red and green above blue and white. Expect **Texture verified**. Tap **Redraw guest display**: only red and green should trade places. Rotate, then background and resume without tapping. Check that the latest pattern returns and no delayed result replaces it. Test with Metal API validation enabled. Record device and OS separately from simulator results.
+6. Optionally choose **Inspect dyld in Files** and select an authorized local loader file. Confirm that only metadata or an error appears, then cancel a second selection and check that no previous result remains. A regular text file must show an error. This inspection is independent of all synthetic checks.
 
 ## Later: compare the actual runtimes
 

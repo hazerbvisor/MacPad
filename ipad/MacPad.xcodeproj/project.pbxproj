@@ -28,6 +28,7 @@
                 0A0000000000000000000006 /* HostReport.swift */,
                 0B0000000000000000000001 /* GuestCheck.swift */,
                 0D0000000000000000000001 /* GuestDisplayCheck.swift */,
+                0F0000000000000000000001 /* LoaderInspection.swift */,
                 0B000000000000000000000B /* MacPad-Bridging-Header.h */,
                 0B0000000000000000000000 /* Guest runtime */,
                 0A0000000000000000000003 /* Products */,
@@ -79,6 +80,9 @@
                 0D0000000000000000000003 /* mp_input.c */,
                 0D0000000000000000000004 /* mp_ipad_display.c */,
                 0D0000000000000000000005 /* mp_ipad_display.h */,
+                0F0000000000000000000004 /* mp_bootloader.h */,
+                0F0000000000000000000003 /* mp_bootloader_fd.c */,
+                0F0000000000000000000002 /* mp_bootloader.c */,
             );
             name = "Guest runtime";
             sourceTree = "<group>";
@@ -118,6 +122,13 @@
         0C0000000000000000000008 /* mp_mailbox.c in Sources */ = {isa = PBXBuildFile; fileRef = 0B0000000000000000000008; };
         0C0000000000000000000009 /* mp_guestdata.c in Sources */ = {isa = PBXBuildFile; fileRef = 0B0000000000000000000009; };
         0C000000000000000000000A /* mp_trace.c in Sources */ = {isa = PBXBuildFile; fileRef = 0B000000000000000000000A; };
+        0F0000000000000000000001 /* LoaderInspection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "LoaderInspection.swift"; sourceTree = "<group>"; };
+        100000000000000000000001 /* LoaderInspection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0F0000000000000000000001; };
+        0F0000000000000000000002 /* mp_bootloader.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "../bootloader/mp_bootloader.c"; sourceTree = "<group>"; };
+        100000000000000000000002 /* mp_bootloader.c in Sources */ = {isa = PBXBuildFile; fileRef = 0F0000000000000000000002; };
+        0F0000000000000000000003 /* mp_bootloader_fd.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "../bootloader/mp_bootloader_fd.c"; sourceTree = "<group>"; };
+        100000000000000000000003 /* mp_bootloader_fd.c in Sources */ = {isa = PBXBuildFile; fileRef = 0F0000000000000000000003; };
+        0F0000000000000000000004 /* mp_bootloader.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "../bootloader/mp_bootloader.h"; sourceTree = "<group>"; };
         0A000000000000000000000A = {
             isa = PBXSourcesBuildPhase;
             buildActionMask = 2147483647;
@@ -140,6 +151,9 @@
                 0E0000000000000000000002 /* mp_display.c in Sources */,
                 0E0000000000000000000003 /* mp_input.c in Sources */,
                 0E0000000000000000000004 /* mp_ipad_display.c in Sources */,
+                100000000000000000000003 /* mp_bootloader_fd.c in Sources */,
+                100000000000000000000002 /* mp_bootloader.c in Sources */,
+                100000000000000000000001 /* LoaderInspection.swift in Sources */,
             );
             runOnlyForDeploymentPostprocessing = 0;
         };

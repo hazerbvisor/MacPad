@@ -27,6 +27,13 @@ llvm-objdump --macho --disassemble build/self-rebase/mp-rebase
 This is a purpose-built, single-slot loader. It does not run Apple's dyld,
 test a complete relocation phase or demonstrate a guest-requested seal.
 
+## Guest-requested protection (separate original fixture)
+
+Run `make test-rebase-chain`. For the [protection variant](../guestprotect/),
+check both guest stores, the loader's SVC PC and exact read-only segment
+range, and the denied guest STR after successful reads. A passing test does
+not establish that Apple's loader reached or requested protection.
+
 ## Evidence still needed for real dyld
 
 - [ ] On an authorized source Mac only, inventory a readable regular file:
@@ -56,4 +63,4 @@ test a complete relocation phase or demonstrate a guest-requested seal.
   its presented drawable and a subsequent guest-input-driven frame. Neither
   the color test nor an unsigned CI build demonstrates this.
 
-[cache]: https://github.com/apple-oss-distributions/dyld/blob/fd8d0c4d52320ebf64db34f3cb280310d905c5ae/dyld/dyldMain.cpp#L1266-L1274
+[cache]: https://github.com/apple-oss-distributions/dyld/blob/fd8d0c4d52320ebf64db34f3cb280310d905c5ae/dyld/dyldMain.cpp#L1370-L1379

@@ -6,3 +6,4 @@ if [ "$#" -ne 0 ] && [ "$#" -ne 3 ]; then
     exit 2
 fi
 python3 -I -B "$dir/test_preflight.py" "$@"
+python3 -I -B "$dir/test_cache_inventory.py"

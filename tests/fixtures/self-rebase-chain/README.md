@@ -50,8 +50,9 @@ zero, one 80-byte table, one page and exactly two plain format-2 records
 targeting two known data markers. The mapper validates segment bounds.
 The guest rejects premature termination, misaligned or out-of-section
 steps, extra hops, binds, tags and reserved fields. It does not implement
-general dyld, authenticated pointers, imports, real application launch or
-guest-requested memory protection. The host controls the test seal. Only
-use the self-authored inputs above.
+general dyld, authenticated pointers, imports or real application launch.
+The host controls the seal in this control run. The no-argument test also
+builds a separate [guest-requested protection variant](../../../guestprotect/).
+Only use the self-authored inputs above.
 
 [format]: https://github.com/apple-oss-distributions/dyld/blob/fd8d0c4d52320ebf64db34f3cb280310d905c5ae/include/mach-o/fixup-chains.h#L31-L69

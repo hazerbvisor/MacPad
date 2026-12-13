@@ -86,3 +86,7 @@ Layout references: [Mach-O load commands](https://github.com/apple-oss-distribut
 [ARM64 thread state](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/mach/arm/_structs.h),
 [fat tables](https://github.com/llvm/llvm-project/blob/main/llvm/include/llvm/BinaryFormat/MachO.h)
 and [cache header](https://github.com/apple-oss-distributions/dyld/blob/main/include/mach-o/dyld_cache_format.h).
+
+For split shared-cache installations, see [shared-cache inventory](cache-inventory.md).
+It checks explicitly provided members and loader metadata without mapping or running
+them.

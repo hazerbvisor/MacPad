@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 @main
 struct MacPadApp: App {
@@ -16,6 +17,7 @@ private struct Diagnostics: View {
     var body: some View {
         NavigationStack {
             Form {
+                LoaderDiagnostics()
                 GuestDiagnostics()
                 GuestDisplayCheck()
 
@@ -64,6 +66,46 @@ private struct Diagnostics: View {
             }.value
             report = result
             running = false
+        }
+    }
+}
+
+private struct LoaderDiagnostics: View {
+    @State private var choosing = false
+    @State private var inspecting = false
+    @State private var result: LoaderInspection?
+
+    var body: some View {
+        Section {
+            Label("macOS loader", systemImage: "doc.text.magnifyingglass")
+                .font(.title2.weight(.semibold))
+            Button("Inspect dyld in Files") {
+                result = nil
+                choosing = true
+            }
+            .buttonStyle(.bordered)
+            .disabled(inspecting || choosing)
+            if inspecting {
+                ProgressView("Reading metadata…")
+            } else if let result {
+                Text(verbatim: result.summary)
+                    .textSelection(.enabled)
+            }
+        } footer: {
+            Text("For a standalone dyld file you already have permission to read. This checks metadata locally. It does not install or boot macOS.")
+        }
+        .fileImporter(isPresented: $choosing, allowedContentTypes: [.data]) { selection in
+            Task { @MainActor in
+                guard case let .success(url) = selection else {
+                    result = .unreadable
+                    return
+                }
+                inspecting = true
+                result = await Task.detached(priority: .userInitiated) {
+                    LoaderInspection.inspectSelection(url)
+                }.value
+                inspecting = false
+            }
         }
     }
 }

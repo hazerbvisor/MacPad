@@ -59,6 +59,18 @@ Lscan:
     cmp w0, #0x19
     b.ne Lother
     add w13, w13, #1
+.ifdef MP_PROTECT
+    cmp w13, #2
+    b.ne LnotConst
+    cmp w1, #152
+    b.ne Lbad
+    ldr w8, [x10, #68]          // SG_READ_ONLY
+    cmp w8, #16
+    b.ne Lbad
+    ldp x19, x20, [x10, #24]    // segment vmaddr, vmsize
+    add x19, x19, x9            // preferred base zero, x9 is slide
+LnotConst:
+.endif
     cmp w13, #4                 // profile pins __LINKEDIT as fourth segment
     b.ne Ladvance
     cmp w1, #72
@@ -197,11 +209,27 @@ Lpage:
 
     str x2, [x1]
     str x4, [x3]
+.ifdef MP_PROTECT
+    mov x21, x1
+    mov x0, x19
+    mov x1, x20
+    movz w2, #1                 // PROT_READ
+    movz x16, #74               // guest BSD mprotect
+    cmp x0, #0                  // prime carry, require success to clear it
+    svc #0x80
+    b.cs Lbad
+    cbnz x0, Lbad
+    cbnz x1, Lbad
+    mov x1, x21
+.endif
     ldr x5, [x1]
     ldr x6, [x3]
     ldr w0, [x5]
     ldr w7, [x6]
     add w0, w0, w7
+.ifdef MP_PROTECT
+    str xzr, [x1]               // negative control: must now fault
+.endif
     ret
 Lbad:
     movz w0, #64
