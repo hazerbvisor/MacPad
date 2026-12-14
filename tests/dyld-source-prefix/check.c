@@ -13,7 +13,7 @@ enum {
     STACK_SIZE = 16384, FIRST_INSN = 5, MAX_EVENTS = 8, CPU_BUDGET = 2048,
     KDEBUG_TRAP = 179, SOURCE_STOP = 0x4d50, SOURCE_REBASE = 0x4d52,
     HEADER_FLAGS = 24, HEADER_FLAGS_SIZE = 4, COMMAND_LIMIT = 128,
-    SOURCE_BLOCK_DISPOSE = 0x4d64
+    SOURCE_BLOCK_DISPOSE = 0x4d64, SOURCE_GET_SLIDE = 0x4d66
 };
 #define STACK_BASE UINT64_C(0x200000000)
 #define APP_HEADER UINT64_C(0x300000000)
@@ -33,6 +33,7 @@ typedef struct {
     unsigned nsamples, markers, status_reads, flags_reads;
     int cache_bit, deny_flags;
     size_t header_bytes, command_reads, command_count;
+    size_t closure_calls, chain_index;
     size_t command_offset[COMMAND_LIMIT];
     uint8_t command_seen[COMMAND_LIMIT];
 } harness;
@@ -102,9 +103,44 @@ static uint32_t u32(const uint8_t *raw)
 }
 #endif
 
+#ifdef MP_SOURCE_BLOCKS_STACK
+static int stack_byref(const uint8_t stack[STACK_SIZE], uint64_t address, uint64_t kind)
+{
+    /* The compatible public runtime only reads the common 24-byte header.
+     * Permit the one observed non-escaping 32-byte stack record, not heap
+     * reference counts, pointer chains, weak, GC or Objective-C objects. */
+    if (kind != 8 || (address & 7) || !in_stack(address, 32)) return 0;
+    const uint8_t *byref = stack + (size_t)(address - STACK_BASE);
+    const uint64_t forwarding = (uint64_t)u32(byref + 8) |
+                                (uint64_t)u32(byref + 12) << 32;
+    return forwarding == address && !u32(byref + 16) && u32(byref + 20) == 32;
+}
+
+static int guard_controls(void)
+{
+    uint8_t stack[STACK_SIZE] = {0};
+    const uint64_t address = STACK_BASE + 128;
+    uint8_t *obj = stack + (size_t)(address - STACK_BASE);
+    for (unsigned i = 0; i < 8; ++i) obj[8 + i] = (uint8_t)(address >> (8 * i));
+    obj[20] = 32;
+    if (!stack_byref(stack, address, 8) || stack_byref(stack, address, 7) ||
+        stack_byref(stack, address + 1, 8) ||
+        stack_byref(stack, STACK_BASE + STACK_SIZE - 24, 8)) return 0;
+    obj[8] ^= 8;
+    if (stack_byref(stack, address, 8)) return 0;
+    obj[8] ^= 8;
+    obj[19] = 1; /* BLOCK_NEEDS_FREE, bit 24. */
+    if (stack_byref(stack, address, 8)) return 0;
+    obj[19] = 0;
+    obj[20] = 24;
+    return !stack_byref(stack, address, 8);
+}
+#endif
+
 static int check(uint64_t slide, uint64_t supplied_timestamp, unsigned skew,
                  trace_mode mode, int clock_changes, int cache_bit, int deny_flags) {
-    harness h = {.mode = mode, .cache_bit = cache_bit, .deny_flags = deny_flags};
+    harness h = {.mode = mode, .cache_bit = cache_bit, .deny_flags = deny_flags,
+                 .chain_index = SIZE_MAX};
     uint8_t *controlled = NULL;
     const uint8_t *file = source_image;
     mp_startup_t args;
@@ -128,8 +164,13 @@ static int check(uint64_t slide, uint64_t supplied_timestamp, unsigned skew,
     }
     EXPECT(mp_image_open(&h.image, file, sizeof(source_image), slide));
     EXPECT(h.image.filetype == MP_IMAGE_EXECUTE && !h.image.dependency_count &&
-           !h.image.chained.size && !h.image.bind.size &&
+           !h.image.bind.size &&
            h.image.text_addr == h.image.entry && h.image.text_size >= 4 * FIRST_INSN);
+#ifdef MP_SOURCE_CHAIN_PROBE
+    EXPECT(h.image.chained.size >= 28 && h.image.exports.size);
+#else
+    EXPECT(!h.image.chained.size);
+#endif
     /* All chosen virtual domains are well outside the bounded __TEXT mapping. */
     EXPECT(h.image.base < STACK_BASE && h.image.text_addr < STACK_BASE &&
            h.image.text_size < STACK_BASE - h.image.text_addr);
@@ -145,11 +186,20 @@ static int check(uint64_t slide, uint64_t supplied_timestamp, unsigned skew,
         for (size_t i = 0; i < h.command_count; ++i) {
             EXPECT(h.header_bytes - offset >= 8);
             h.command_offset[i] = offset;
+            if (u32(file + offset) == UINT32_C(0x80000034)) {
+                EXPECT(h.chain_index == SIZE_MAX);
+                h.chain_index = i;
+            }
             const uint32_t size = u32(file + offset + 4);
             EXPECT(size >= 8 && size <= h.header_bytes - offset);
             offset += size;
         }
         EXPECT(offset == h.header_bytes);
+#ifdef MP_SOURCE_CHAIN_PROBE
+        EXPECT(h.chain_index < h.command_count);
+#else
+        EXPECT(h.chain_index == SIZE_MAX);
+#endif
     }
 #else
     EXPECT(!h.image.rebase.size);
@@ -223,7 +273,21 @@ static int check(uint64_t slide, uint64_t supplied_timestamp, unsigned skew,
             EXPECT(h.header_bytes && cache_bit == 0 && in_stack(c.x[0], 16) &&
                    c.x[1] == 8 && h.command_reads >= h.command_count);
             for (size_t i = 0; i < h.command_count; ++i)
-                EXPECT(h.command_seen[i]);
+                EXPECT(h.command_seen[i] == (i <= h.chain_index));
+#ifdef MP_SOURCE_BLOCKS_STACK
+            EXPECT(!h.closure_calls && stack_byref(h.stack, c.x[0], c.x[1]));
+            ++h.closure_calls;
+            break; /* Resume into the original public runtime using guest data. */
+#ifdef MP_SOURCE_CHAIN_PROBE
+        case SOURCE_GET_SLIDE: /* Actual chained-command assertion passed. */
+            EXPECT(h.header_bytes && cache_bit == 0 && h.closure_calls == 1 &&
+                   h.chain_index < h.command_count && c.x[0] == h.image.base);
+#else
+        case 0x4d60: /* Original assertion rejected an image without fixups. */
+            EXPECT(h.header_bytes && cache_bit == 0 && h.closure_calls == 1 &&
+                   h.chain_index == SIZE_MAX);
+#endif
+#endif
             goto stopped;
         case SOURCE_REBASE: /* Actual cache check chose the on-disk path. */
             EXPECT(!h.header_bytes && cache_bit == 0 && c.x[0] == h.image.base);
@@ -262,6 +326,12 @@ int main(void) {
     const int first = -1, last = -1;
 #endif
     unsigned cases = 0, refusals = 0;
+#ifdef MP_SOURCE_BLOCKS_STACK
+    if (!guard_controls()) {
+        fputs("FAIL: isolated stack-byref gate\n", stderr);
+        return 1;
+    }
+#endif
     for (unsigned i = 0; i < 2; ++i) {
         const uint64_t slide = i ? UINT64_C(0x22540000) : UINT64_C(0x12600000);
         for (int cache = first; cache <= last; ++cache) {
@@ -278,7 +348,15 @@ int main(void) {
                 }
         }
     }
-#ifdef MP_SOURCE_REBASE_STOP
+#ifdef MP_SOURCE_CHAIN_PROBE
+    printf("PASS: %u public chained-header assertions passed and stopped at getSlide; "
+           "%u cache-flag controls, %u flags-read faults, 6 rejected byref forms. "
+           "No chained slot was read or written.\n", cases / 2, cases / 2, refusals);
+#elif defined(MP_SOURCE_BLOCKS_STACK)
+    printf("PASS: %u real chain-free assertions after public Blocks stack return; "
+           "%u cache-flag controls, %u flags-read faults, 6 rejected byref forms. "
+           "No fixups or shipping image.\n", cases / 2, cases / 2, refusals);
+#elif defined(MP_SOURCE_REBASE_STOP)
     printf("BLOCKED: public rebaseSelf walked every load command; %u Blocks-runtime stops, "
            "%u cache-flag controls and %u refused header reads. No assertion or relocation reached.\n",
            cases / 2, cases / 2, refusals);

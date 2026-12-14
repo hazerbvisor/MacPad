@@ -18,6 +18,12 @@ _macpad_missing_dependency:
     svc #0x80
     .inst 0
 
+.globl _macpad_source_slide_boundary
+_macpad_source_slide_boundary:
+    mov w16, #0x4d66
+    svc #0x80
+    .inst 0
+
 .globl _mach_task_self
 _mach_task_self:
 .globl _vm_deallocate
@@ -36,4 +42,16 @@ __Block_object_assign:
 __Block_object_dispose:
     mov w16, #0x4d64
     svc #0x80
+.ifdef MP_SOURCE_BLOCKS_STACK
+    b _macpad_public_block_dispose
+.else
     .inst 0
+.endif
+
+.ifdef MP_SOURCE_BLOCKS_STACK
+.globl _macpad_block_unimplemented
+_macpad_block_unimplemented:
+    mov w16, #0x4d65
+    svc #0x80
+    .inst 0
+.endif

@@ -104,7 +104,42 @@ Block_object_dispose call. Its arguments are a private guest stack
 address and the byref disposition value 8. No runtime disposal,
 assertion or relocation is credited.
 
-Neither variant tests relocation, initializeLibc, pointer-authenticated
+### Source-built stack byref disposal
+
+For the guarded stack-only reference, obtain the [pinned LLVM source][llvm]
+and use --rebase-stack LLVM_SOURCE_DIRECTORY instead of --rebase-stop.
+
+This builds the unchanged, MIT-licensed Apple-authored BlocksRuntime
+[dispose and byref release bodies][blocks]. It does not use the shipping
+libclosure. Their notices remain in the generated source. The private
+handoff accepts only the observed 32-byte byref record: its descriptor
+and forwarding pointer stay in the same guest's private stack, forwarding
+points to the record itself, flags are zero, and the disposition is
+numeric byref 8. It resumes with no guest register or stack changes.
+Heap deallocation, diagnostics, copying and Objective-C are unsupported.
+
+On the chain-free test image, 36 runs return from the public stack-only
+release and reach the real dyld assertion's rejection before getSlide.
+This proves the negative precondition only. There are also 36 cache flag
+controls, four refused image reads, and six isolated byref-gate refusals.
+The older --rebase-stop mode still captures the unsupported runtime call.
+
+### Source-built chained-header positive control
+
+With the same inputs, --rebase-chained LLVM_SOURCE_DIRECTORY links the
+reference with LLVM's actual -fixup_chains instead. The positive test
+requires LC_DYLD_CHAINED_FIXUPS and a valid exports-trie span, and keeps
+all LINKEDIT bytes inaccessible to the guest. The unmodified public
+load-command check reads exactly through the matching command and
+returns true. After the genuine Blocks stack return, 36 runs pass the
+real dyld assertion and stop at the getSlide call.
+
+This is only the positive counterpart to the chain-free assertion.
+A Mach-O header that advertises chained fixups does not establish that
+any of its chains were inspected or applied. The flagged-cache controls
+and refusal gates still apply.
+
+No variant tests relocation, initializeLibc, pointer-authenticated
 shipping code, shared cache restart, a GUI or device JIT. Apple's
 published [native link configuration][archives]
 links against SDKROOT/usr/local/lib/dyld archives that aren't in this
@@ -122,3 +157,5 @@ and all app wiring unchanged.
 [archives]: https://github.com/apple-oss-distributions/dyld/blob/fd8d0c4d52320ebf64db34f3cb280310d905c5ae/build-scripts/configure-dyld-archives.sh#L11-L24
 [xnu]: https://github.com/apple-oss-distributions/xnu/tree/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea
 [is-cache]: https://github.com/apple-oss-distributions/dyld/blob/fd8d0c4d52320ebf64db34f3cb280310d905c5ae/common/MachOFile.cpp#L329-L331
+[llvm]: https://github.com/llvm/llvm-project/tree/2078da43e25a4623cab2d0d60decddf709aaea28/compiler-rt/lib/BlocksRuntime
+[blocks]: https://github.com/llvm/llvm-project/blob/2078da43e25a4623cab2d0d60decddf709aaea28/compiler-rt/lib/BlocksRuntime/runtime.c#L414-L441

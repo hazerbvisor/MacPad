@@ -1,14 +1,28 @@
 #!/bin/sh
 # Opt-in/local only. Never passes shipping files through a loader gate.
 set -eu
-if [ "$#" -lt 1 ] || [ "$#" -gt 3 ] || [ ! -d "$1" ]; then
-    echo "usage: sh tests/dyld-source-prefix/test.sh PINNED_DYLD_SOURCE_DIRECTORY [PINNED_XNU_SOURCE_DIRECTORY [--rebase-stop]]" >&2
+if [ "$#" -lt 1 ] || [ "$#" -gt 4 ] || [ ! -d "$1" ]; then
+    echo "usage: sh tests/dyld-source-prefix/test.sh PINNED_DYLD_SOURCE_DIRECTORY [PINNED_XNU_SOURCE_DIRECTORY [--rebase-stop | --rebase-stack LLVM_SOURCE_DIRECTORY | --rebase-chained LLVM_SOURCE_DIRECTORY]]" >&2
     exit 2
 fi
 source=$(CDPATH='' cd "$1" && pwd)
 shift
 profile=
-if [ "$#" -eq 2 ]; then
+llvm=
+chain_link=-no_fixup_chains
+if [ "$#" -eq 3 ]; then
+    case "$2" in
+        --rebase-stack) chain_profile='' ;;
+        --rebase-chained)
+            chain_link=-fixup_chains
+            chain_profile=-DMP_SOURCE_CHAIN_PROBE
+            ;;
+        *) exit 2 ;;
+    esac
+    llvm=$(CDPATH='' cd "$3" && pwd)
+    profile="-DMP_SOURCE_REBASE_STOP -DMP_SOURCE_BLOCKS_STACK $chain_profile"
+    set -- "$1"
+elif [ "$#" -eq 2 ]; then
     if [ "$2" != --rebase-stop ]; then exit 2; fi
     profile=-DMP_SOURCE_REBASE_STOP
     set -- "$1"
@@ -31,11 +45,19 @@ start="$out/start.cpp"
 blocks=
 extras=
 case "$profile" in
-    *-DMP_SOURCE_REBASE_STOP)
+    *-DMP_SOURCE_REBASE_STOP*)
         python3 -I -B "$here/rebase_reference.py" "$out" "$source" "$1"
         start="$out/rebase.cpp"
         blocks=-fblocks
-        "$clang" -target "$target" -c "$here/rebase_bridge.s" -o "$out/rebase_bridge.o"
+        bridge=
+        if [ -n "$llvm" ]; then
+            python3 -I -B "$here/blocks_reference.py" "$llvm" "$out"
+            "$clang" -target "$target" -std=c11 -ffreestanding -mgeneral-regs-only \
+                -fno-vectorize -fno-slp-vectorize -fno-stack-protector -fno-unwind-tables \
+                -fvisibility=hidden -O2 -Wall -Wextra -Werror -c "$out/blocks.c" -o "$out/blocks.o"
+            bridge=-Wa,-defsym,MP_SOURCE_BLOCKS_STACK=1
+        fi
+        "$clang" -target "$target" $bridge -c "$here/rebase_bridge.s" -o "$out/rebase_bridge.o"
         extras=rebase_bridge.o
         ;;
 esac
@@ -46,13 +68,16 @@ esac
     -fno-unwind-tables -fno-asynchronous-unwind-tables -fvisibility=hidden -O2 \
     -Wall -Wextra -Werror -Wno-unused-private-field -c "$start" -o "$out/start.o"
 
-set -- -arch arm64 -platform_version macos 12.0 12.0 -no_adhoc_codesign -no_fixup_chains -no_uuid
+set -- -arch arm64 -platform_version macos 12.0 12.0 -no_adhoc_codesign "$chain_link" -no_uuid
 case "${ld##*/}" in
     lld|lld-[0-9]*) set -- -flavor darwin "$@" ;;
 esac
 set -- "$@" -e __dyld_start "$out/entry.o" "$out/start.o" "$out/bridge.o"
 if [ -n "$extras" ]; then
     set -- "$@" "$out/$extras"
+fi
+if [ -n "$llvm" ]; then
+    set -- "$@" "$out/blocks.o"
 fi
 "$ld" "$@" -o "$out/proof"
 chmod 600 "$out/proof"

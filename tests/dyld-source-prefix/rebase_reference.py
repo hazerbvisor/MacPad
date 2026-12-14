@@ -37,6 +37,7 @@ using vm_size_t = uintptr_t;
 #define assert(x) ((x) ? (void)0 : macpad_assert_reject())
 extern "C" [[noreturn]] void macpad_assert_reject();
 extern "C" [[noreturn]] void macpad_missing_dependency(const void*);
+extern "C" [[noreturn]] void macpad_source_slide_boundary(const void*);
 extern "C" unsigned mach_task_self();
 extern "C" int vm_deallocate(unsigned, vm_address_t, vm_size_t);
 struct dyld_chained_starts_in_image;
@@ -83,7 +84,7 @@ using namespace dyld3;
 // stops if the guest actually reaches it.
 void Diagnostics::error(const char*, ...) { macpad_missing_dependency(this); }
 void Diagnostics::assertNoError() const { macpad_missing_dependency(this); }
-intptr_t MachOLoaded::getSlide() const { macpad_missing_dependency(this); }
+intptr_t MachOLoaded::getSlide() const { macpad_source_slide_boundary(this); }
 void MachOLoaded::fixupAllChainedFixups(Diagnostics&, const dyld_chained_starts_in_image*, uintptr_t,
                                        Array<const void*>, void (^)(void*, void*)) const
 { macpad_missing_dependency(this); }
