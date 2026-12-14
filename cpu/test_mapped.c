@@ -394,6 +394,56 @@ static void check_register_flags(void)
     assert(run(&c, &m, 1) == MP_CPU_UNSUPPORTED && c.pc == TEXT + 12 && c.sp == DATA);
 }
 
+static void check_ccmp_register_x(void)
+{
+    /* For each condition, bit i means that condition is true for NZCV=i. */
+    const uint16_t truth[] = {
+        0xf0f0, 0x0f0f, 0xcccc, 0x3333, 0xff00, 0x00ff, 0xaaaa, 0x5555,
+        0x0c0c, 0xf3f3, 0xaa55, 0x55aa, 0x0a05, 0xf5fa, 0xffff, 0xffff
+    };
+    const struct { uint64_t a, b; unsigned flags; } cases[] = {
+        {0, 1, 8}, {0, 0, 6}, {2, 1, 2}, {UINT64_MAX, 1, 10},
+        {UINT64_C(0x8000000000000000), 1, 3},
+        {UINT64_C(0x7fffffffffffffff), UINT64_MAX, 9},
+    };
+    for (unsigned cond = 0; cond < WORDS(truth); ++cond)
+        for (unsigned flags = 0; flags < 16; ++flags)
+            for (size_t i = 0; i < WORDS(cases); ++i)
+                for (unsigned fallback = 0; fallback < 16; ++fallback) {
+                    const uint32_t word = 0xfa570340u | (cond << 12) | fallback;
+                    memory m = fixture(&word, 1);
+                    mp_cpu c = {.pc = TEXT, .sp = DATA + 3, .nzcv = flags << 28,
+                                .tpidr_el0 = 0x12345678, .tpidrro_el0 = 0x9abcdef0};
+                    for (unsigned j = 0; j < 31; ++j) c.x[j] = UINT64_MAX - j;
+                    c.x[26] = cases[i].a;
+                    c.x[23] = cases[i].b;
+                    const uint32_t nzcv = ((truth[cond] >> flags) & 1) ? cases[i].flags : fallback;
+                    assert(run(&c, &m, 1) == MP_CPU_LIMIT && c.pc == TEXT + 4);
+                    assert(c.nzcv == nzcv << 28 && c.sp == DATA + 3 &&
+                           c.tpidr_el0 == 0x12345678 && c.tpidrro_el0 == 0x9abcdef0);
+                    for (unsigned j = 0; j < 31; ++j)
+                        assert(c.x[j] == (j == 26 ? cases[i].a : j == 23 ? cases[i].b : UINT64_MAX - j));
+                    assert(m.fetches == 1 && !m.reads && !m.writes);
+                }
+    const uint32_t code[] = {
+        0xfa5fe3e9, /* ccmp xzr,xzr,#9,al: Z+C, never SP */
+        0x7a579340, /* W CCMP (register) */
+        0xfa579b40, /* X CCMP (immediate) */
+        0xba579340, /* X CCMN (register) */
+        0xfa579350, /* reserved bit 4 */
+        0xfa579740  /* reserved bit 10 */
+    };
+    memory m = fixture(code, WORDS(code));
+    mp_cpu c = {.pc = TEXT, .sp = DATA + 3, .nzcv = 0xa0000000};
+    assert(run(&c, &m, 1) == MP_CPU_LIMIT && c.pc == TEXT + 4 && c.nzcv == 0x60000000u);
+    for (size_t i = 1; i < WORDS(code); ++i) {
+        c.pc = TEXT + i * 4;
+        assert(run(&c, &m, 1) == MP_CPU_UNSUPPORTED && c.pc == TEXT + i * 4 &&
+               c.nzcv == 0x60000000u);
+    }
+    assert(c.sp == DATA + 3 && !m.reads && !m.writes);
+}
+
 static void check_logical_masks(void)
 {
     /* Build an independent oracle by enumerating runs, not decoding fields.
@@ -440,6 +490,31 @@ static void check_logical_masks(void)
             assert(c.x[1] == (expected[i] ? value : 77) && c.pc == TEXT + (expected[i] ? 4 : 0));
             assert(c.sp == DATA && c.x[0] == UINT64_C(0xfedcba9876543210) && c.nzcv == 0x90000000);
             assert(m.fetches == 1 && !m.reads && !m.writes);
+
+            /* W TST reuses only the mask oracle. Nonzero incoming C/V,
+               high halves, negative, nonzero-positive and zero results. */
+            if (!wide) {
+                const uint64_t operands[] = {
+                    UINT64_C(0xabcdef1200000000), UINT64_MAX, UINT64_C(0xbeef89ab80000001)
+                };
+                const uint32_t tst = (word & ~31u) | 0x6000001fu;
+                for (size_t j = 0; j < WORDS(operands); ++j) {
+                    m = fixture(&tst, 1);
+                    c = (mp_cpu){.pc = TEXT, .sp = DATA + 3, .nzcv = 0xf0000000,
+                                 .x = {operands[j], 77}};
+                    c.tpidr_el0 = UINT64_C(0xdeadbeef);
+                    c.tpidrro_el0 = UINT64_C(0x12345678);
+                    const uint32_t anded = (uint32_t)(operands[j] & expected[i]);
+                    const uint32_t flags = !anded ? 0x40000000u : anded & 0x80000000u;
+                    assert(run(&c, &m, 1) == (expected[i] ? MP_CPU_LIMIT : MP_CPU_UNSUPPORTED));
+                    assert(c.pc == TEXT + (expected[i] ? 4 : 0) &&
+                           c.nzcv == (expected[i] ? flags : 0xf0000000u));
+                    assert(c.sp == DATA + 3 && c.x[0] == operands[j] && c.x[1] == 77 &&
+                           c.tpidr_el0 == UINT64_C(0xdeadbeef) &&
+                           c.tpidrro_el0 == UINT64_C(0x12345678));
+                    assert(m.fetches == 1 && !m.reads && !m.writes);
+                }
+            }
         }
         assert(valid == (wide ? 7680 : 3648));
     }
@@ -466,6 +541,30 @@ static void check_logical_masks(void)
         assert(run(&c, &m, 1) == MP_CPU_UNSUPPORTED && c.pc == TEXT + i * 4);
         assert(c.sp == 0x76543210 && c.nzcv == 0x50000000);
     }
+}
+
+static void check_tst_alias(void)
+{
+    const uint32_t code[] = {
+        0x7200051f, /* tst w8,#3, actual source-reference alignment check */
+        0x720007ff, /* tst wzr,#3: must not consult SP */
+        0x72000501, /* ands w1,w8,#3: writing form, not included */
+        0xf240001f, /* tst x0,#1: not included */
+        0x6a00001f, /* tst w0,w0: register form, not included */
+        0x7240051f  /* reserved: N=1 on W form */
+    };
+    memory m = fixture(code, WORDS(code));
+    mp_cpu c = {.pc = TEXT, .sp = DATA + 3, .nzcv = 0xf0000000};
+    c.x[8] = UINT64_C(0x8123456700000002);
+    assert(run(&c, &m, 1) == MP_CPU_LIMIT && c.pc == TEXT + 4 && !c.nzcv);
+    assert(run(&c, &m, 1) == MP_CPU_LIMIT && c.pc == TEXT + 8 && c.nzcv == 0x40000000u);
+    for (size_t i = 2; i < WORDS(code); ++i) {
+        c.pc = TEXT + i * 4;
+        assert(run(&c, &m, 1) == MP_CPU_UNSUPPORTED && c.pc == TEXT + i * 4 &&
+               c.nzcv == 0x40000000u);
+    }
+    assert(c.sp == DATA + 3 && c.x[8] == UINT64_C(0x8123456700000002) &&
+           !c.x[1] && !m.reads && !m.writes);
 }
 
 static void check_or_immediate(void)
@@ -962,7 +1061,7 @@ static void check_legacy(void)
         0xa9bf7bfd, 0xa8c17bfd, 0x29be07e0, 0x28c20fe2,
         0xf81f0ffe, 0xf84107fe, 0xf8000084, 0xf8400084,
         0x36000040, 0xb7fc0000, 0x12000000, 0x927cec1f, 0xb2704fe8, 0x3200001f,
-        0xeb0103e2, 0x6b1f005f, 0xeb09015f, 0x18ffdca8
+        0xeb0103e2, 0x6b1f005f, 0xeb09015f, 0x18ffdca8, 0x7200051f, 0xfa579340
     };
     mp_cpu c = {.pc = TEXT};
     for (size_t i = 0; i < WORDS(extended); ++i) {
@@ -1534,8 +1633,10 @@ int main(int argc, char **argv)
     check_widths();
     check_flags();
     check_register_flags();
+    check_ccmp_register_x();
     check_logical_masks();
     check_or_immediate();
+    check_tst_alias();
     check_bit_branches();
     check_addressing();
     check_indirect();
@@ -1550,6 +1651,6 @@ int main(int argc, char **argv)
     check_logical_backend();
     check_mapped_backend();
     check_lookahead();
-    puts("CPU mapped: calls, stacks, widths, W literals, signed offsets and writeback, immediate/register flags, AND/ORR masks, bit branches, addressing, thread pointers, W/X pairs, faults, legacy, backend parity passed");
+    puts("CPU mapped: calls, stacks, widths, W literals, signed offsets and writeback, immediate/register flags, X CCMP, AND/ORR and W TST masks, bit branches, addressing, thread pointers, W/X pairs, faults, legacy, backend parity passed");
     return 0;
 }

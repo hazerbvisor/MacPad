@@ -11,7 +11,7 @@ enum opcode {
     BRANCH, COMPARE_BRANCH, RETURN, SERVICE, UNKNOWN,
     TRANSFER, CALL, SUB_FLAGS, SUB_FLAGS_REG, COND_BRANCH, PC_RELATIVE, BRANCH_REG, CALL_REG,
     READ_TPIDR, WRITE_TPIDR, READ_TPIDRRO, TRANSFER_PAIR, TRANSFER_IMM9, LDRB_REG,
-    TEST_BRANCH, LOGICAL_IMM, LDR_LITERAL_W
+    TEST_BRANCH, LOGICAL_IMM, LDR_LITERAL_W, TST_IMM_W, CCMP_REG_X
 };
 enum { BLOCK_LIMIT = 64, ZERO = 31, TEMP = 9, RHS = 10 };
 
@@ -263,9 +263,13 @@ static enum opcode decode_mapped(uint32_t w)
         if (((w >> 22) & 3) == 3 || (!(w >> 31) && (w & (1u << 15)))) return UNKNOWN;
         return SUB_FLAGS_REG;
     }
+    /* CCMP Xn, Xm, #nzcv, cond: not the immediate, W or CCMN forms. */
+    if ((w & 0xffe00c10u) == 0xfa400000u) return CCMP_REG_X;
     if ((w & 0xff000010u) == 0x54000000u) return COND_BRANCH;
     if ((w & 0x7e000000u) == 0x36000000u) return TEST_BRANCH;
-    /* opc=0,1 only: AND / ORR, not EOR or flag-setting ANDS. */
+    /* ANDS WZR, Wn, #imm (TST Wn, #imm); no other ANDS form. */
+    if ((w & 0xffc0001fu) == 0x7200001fu) return TST_IMM_W;
+    /* opc=0,1 only: ordinary AND / ORR, not EOR or other ANDS. */
     if ((w & 0x5f800000u) == 0x12000000u) return LOGICAL_IMM;
     return decode(w);
 }
@@ -353,6 +357,15 @@ static bool transfer(mp_cpu *cpu, uint32_t w, enum opcode op, mp_cpu_access read
     return true;
 }
 
+static uint32_t compare_nzcv(uint64_t a, uint64_t b, uint64_t result, uint64_t sign)
+{
+    const bool overflow = ((a ^ b) & (a ^ result) & sign) != 0;
+    return ((result & sign) ? 0x80000000u : 0u) |
+           (result == 0 ? 0x40000000u : 0u) |
+           (a >= b ? 0x20000000u : 0u) |
+           (overflow ? 0x10000000u : 0u);
+}
+
 static void subtract_flags(mp_cpu *cpu, uint32_t w, enum opcode op)
 {
     const unsigned d = w & 31, n = (w >> 5) & 31;
@@ -373,11 +386,7 @@ static void subtract_flags(mp_cpu *cpu, uint32_t w, enum opcode op)
         b = (uint64_t)((w >> 10) & 4095) << shift;
     }
     const uint64_t result = narrowed(a - b, w);
-    const bool overflow = ((a ^ b) & (a ^ result) & sign) != 0;
-    cpu->nzcv = ((result & sign) ? 0x80000000u : 0u) |
-                (result == 0 ? 0x40000000u : 0u) |
-                (a >= b ? 0x20000000u : 0u) |
-                (overflow ? 0x10000000u : 0u);
+    cpu->nzcv = compare_nzcv(a, b, result, sign);
     if (d != ZERO) cpu->x[d] = result; /* CMP discards the result, not SP. */
 }
 
@@ -465,6 +474,15 @@ mp_cpu_stop mp_cpu_run_mapped_with_backend(mp_cpu *cpu, size_t budget,
                 else cpu->x[w & 31] = value;
                 break;
             }
+            case TST_IMM_W: {
+                const uint64_t mask = logical_mask(w);
+                if (!mask) return MP_CPU_UNSUPPORTED;
+                /* Both WZR operands are zero/discard, neither denotes SP. */
+                const uint32_t result = (uint32_t)(reg(cpu, (w >> 5) & 31) & mask);
+                cpu->nzcv = (result & UINT32_C(0x80000000)) |
+                            (result == 0 ? UINT32_C(0x40000000) : 0);
+                break;
+            }
             case READ_TPIDR:
                 if ((w & 31) != ZERO) cpu->x[w & 31] = cpu->tpidr_el0;
                 break;
@@ -506,6 +524,14 @@ mp_cpu_stop mp_cpu_run_mapped_with_backend(mp_cpu *cpu, size_t budget,
             case SUB_FLAGS:
             case SUB_FLAGS_REG:
                 subtract_flags(cpu, w, op);
+                break;
+            case CCMP_REG_X:
+                if (condition_holds(cpu->nzcv, (w >> 12) & 15)) {
+                    const uint64_t a = reg(cpu, (w >> 5) & 31), b = reg(cpu, (w >> 16) & 31);
+                    cpu->nzcv = compare_nzcv(a, b, a - b, UINT64_C(1) << 63);
+                } else {
+                    cpu->nzcv = (w & 15) << 28;
+                }
                 break;
             case SERVICE:
                 cpu->pc = next;

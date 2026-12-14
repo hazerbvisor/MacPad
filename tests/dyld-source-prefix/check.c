@@ -12,7 +12,8 @@
 enum {
     STACK_SIZE = 16384, FIRST_INSN = 5, MAX_EVENTS = 8, CPU_BUDGET = 2048,
     KDEBUG_TRAP = 179, SOURCE_STOP = 0x4d50, SOURCE_REBASE = 0x4d52,
-    HEADER_FLAGS = 24, HEADER_FLAGS_SIZE = 4
+    HEADER_FLAGS = 24, HEADER_FLAGS_SIZE = 4, COMMAND_LIMIT = 128,
+    SOURCE_BLOCK_DISPOSE = 0x4d64
 };
 #define STACK_BASE UINT64_C(0x200000000)
 #define APP_HEADER UINT64_C(0x300000000)
@@ -31,6 +32,9 @@ typedef struct {
     trace_mode mode;
     unsigned nsamples, markers, status_reads, flags_reads;
     int cache_bit, deny_flags;
+    size_t header_bytes, command_reads, command_count;
+    size_t command_offset[COMMAND_LIMIT];
+    uint8_t command_seen[COMMAND_LIMIT];
 } harness;
 
 static int fetch(void *opaque, uint64_t va, uint8_t *out, size_t n) {
@@ -66,6 +70,19 @@ static int read_guest(void *opaque, uint64_t va, uint8_t *out, size_t n) {
         ++h->flags_reads;
         return !h->deny_flags && mp_image_read(&h->image, va, out, n);
     }
+    /* Only the explicit rebase checkpoint may read the already-validated
+     * header and load commands. It cannot read section bodies or LINKEDIT. */
+    if (h->header_bytes && h->flags_reads == 1 && va >= h->image.base &&
+        va - h->image.base < h->header_bytes && n && n <= h->header_bytes - (va - h->image.base)) {
+        if (!mp_image_read(&h->image, va, out, n)) return 0;
+        ++h->command_reads;
+        const uint64_t offset = va - h->image.base;
+        for (size_t i = 0; i < h->command_count; ++i)
+            if (n >= 4 && h->command_offset[i] >= offset &&
+                h->command_offset[i] - offset <= n - 4)
+                h->command_seen[i] = 1;
+        return 1;
+    }
     return mp_clockpage_read(&h->clock, va, out, n);
 }
 
@@ -76,6 +93,14 @@ static int write_guest(void *opaque, uint64_t va, uint8_t *in, size_t n) {
     memcpy(h->stack + (size_t)(va - STACK_BASE), in, n);
     return 1;
 }
+
+#ifdef MP_SOURCE_REBASE_STOP
+static uint32_t u32(const uint8_t *raw)
+{
+    return (uint32_t)raw[0] | (uint32_t)raw[1] << 8 |
+           (uint32_t)raw[2] << 16 | (uint32_t)raw[3] << 24;
+}
+#endif
 
 static int check(uint64_t slide, uint64_t supplied_timestamp, unsigned skew,
                  trace_mode mode, int clock_changes, int cache_bit, int deny_flags) {
@@ -103,11 +128,32 @@ static int check(uint64_t slide, uint64_t supplied_timestamp, unsigned skew,
     }
     EXPECT(mp_image_open(&h.image, file, sizeof(source_image), slide));
     EXPECT(h.image.filetype == MP_IMAGE_EXECUTE && !h.image.dependency_count &&
-           !h.image.chained.size && !h.image.rebase.size && !h.image.bind.size &&
+           !h.image.chained.size && !h.image.bind.size &&
            h.image.text_addr == h.image.entry && h.image.text_size >= 4 * FIRST_INSN);
     /* All chosen virtual domains are well outside the bounded __TEXT mapping. */
     EXPECT(h.image.base < STACK_BASE && h.image.text_addr < STACK_BASE &&
            h.image.text_size < STACK_BASE - h.image.text_addr);
+#ifdef MP_SOURCE_REBASE_STOP
+    if (cache_bit == 0) {
+        const uint32_t commands = u32(file + 20);
+        EXPECT(h.image.text_addr - h.image.base >= 32 &&
+               commands <= h.image.text_addr - h.image.base - 32);
+        h.header_bytes = 32 + (size_t)commands;
+        h.command_count = u32(file + 16);
+        EXPECT(h.command_count && h.command_count <= COMMAND_LIMIT);
+        size_t offset = 32;
+        for (size_t i = 0; i < h.command_count; ++i) {
+            EXPECT(h.header_bytes - offset >= 8);
+            h.command_offset[i] = offset;
+            const uint32_t size = u32(file + offset + 4);
+            EXPECT(size >= 8 && size <= h.header_bytes - offset);
+            offset += size;
+        }
+        EXPECT(offset == h.header_bytes);
+    }
+#else
+    EXPECT(!h.image.rebase.size);
+#endif
     mp_image_seal(&h.image);
 
     const char *const argv[] = {"source-prefix", NULL};
@@ -173,8 +219,14 @@ static int check(uint64_t slide, uint64_t supplied_timestamp, unsigned skew,
             EXPECT(mp_bootsvc_handle(&h.trace, &c, stop, fetch, write_guest, &h, &trap) ==
                    MP_DARWIN_RESUME);
             break;
+        case SOURCE_BLOCK_DISPOSE: /* Public command walk finished. */
+            EXPECT(h.header_bytes && cache_bit == 0 && in_stack(c.x[0], 16) &&
+                   c.x[1] == 8 && h.command_reads >= h.command_count);
+            for (size_t i = 0; i < h.command_count; ++i)
+                EXPECT(h.command_seen[i]);
+            goto stopped;
         case SOURCE_REBASE: /* Actual cache check chose the on-disk path. */
-            EXPECT(cache_bit == 0 && c.x[0] == h.image.base);
+            EXPECT(!h.header_bytes && cache_bit == 0 && c.x[0] == h.image.base);
             goto stopped;
         case SOURCE_STOP:
             EXPECT(cache_bit != 0 && c.x[0] == args.sp && c.x[1] == PREVIOUS_IMAGE &&
@@ -226,6 +278,11 @@ int main(void) {
                 }
         }
     }
+#ifdef MP_SOURCE_REBASE_STOP
+    printf("BLOCKED: public rebaseSelf walked every load command; %u Blocks-runtime stops, "
+           "%u cache-flag controls and %u refused header reads. No assertion or relocation reached.\n",
+           cases / 2, cases / 2, refusals);
+#else
     if (refusals)
         printf("PASS: Apple public source cache classification, %u guest stops before "
                "rebase/metrics; %u refused flag reads; no actual shared cache or device\n",
@@ -233,5 +290,6 @@ int main(void) {
     else
         printf("PASS: Apple public source-prefix startup, %u guest stops before inDyldCache; "
                "no shipping macOS or device execution\n", cases);
+#endif
     return 0;
 }

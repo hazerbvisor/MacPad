@@ -69,6 +69,16 @@ and retain the state and context on yields. The mapped interpreter adds:
   instruction-fetch permission. No host reads or JIT emission are added.
   It leaves state unchanged on fault. X, LDRSW, SIMD and PRFM literal forms
   remain unsupported.
+- W TST immediate (ANDS to WZR), needed by the [source reference's
+  load-command walk](../tests/dyld-source-prefix/). N and Z reflect the
+  low 32-bit AND result, and C and V are cleared. The source WZR is zero,
+  not WSP. No result register, stack, memory or thread state is changed.
+  Writing ANDS, X TST, reserved masks and register TST remain out of scope.
+- X-register CCMP, used by the same published command-range check.
+  If the old NZCV meets the encoded condition, subtract Xn−Xm and update
+  NZCV without writing a result. Otherwise take the four encoded flag
+  bits. XZR operands read as zero, not SP. The immediate form, W form and
+  CCMN are not included; no memory access or arithmetic translation.
 - Integer LDUR/STUR and pre/post-indexed LDR/STR with signed byte offsets
   from −256 to +255, for 1-, 2-, 4- and 8-byte transfers. Loads zero-extend.
   Writeback is committed only after successful access. Register writeback

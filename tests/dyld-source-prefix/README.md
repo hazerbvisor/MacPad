@@ -75,6 +75,35 @@ Both sides retain the clock, trace and assembly checks. Expect 72
 stops, plus four first-read fault controls which must not reach either
 stop. No instructions inside rebaseSelf are credited.
 
+### Standalone rebase checkpoint
+
+Append --rebase-stop to the command that takes both source directories.
+This compiles the actual standalone rebaseSelf body and its public
+hasChainedFixups → hasLoadCommand → forEachLoadCommand precondition. It
+checks the digests of the extra Diagnostics and Array source, preserves
+the license notices, and uses hard stops rather than fabricated
+implementations for unsupported calls. Only the checked header and load
+commands of the original chain-free test image can be read. The guest
+never reads external Mach-O files, section bodies or LINKEDIT.
+
+On the unmodified interpreter, Android NDK Clang 21 at -O2 reaches the
+real load-command alignment check after five header/command reads:
+TST W8,#3 at image-relative 0x490, word 0x7200051f. With the same source,
+-O1/-O3/-Os also gave that word at +0x490, -Oz placed it at +0x498, and
+-O0 stopped earlier at LDRSW X8,[SP,#4]. These separate compiler builds
+do not broaden runtime support.
+
+With checked W TST support, the unchanged -O2 image retires the former
+stop and instead stops at the two-sided command-bound check:
+CCMP X26,X23,#0,LS at +0x4a0, word 0xfa579340.
+
+Supporting the X register CCMP retires that instruction in the same
+-O2 image. The diagnostic now checks that real dyld visits all the
+chain-free image's load commands, then stops at the unimplemented
+Block_object_dispose call. Its arguments are a private guest stack
+address and the byref disposition value 8. No runtime disposal,
+assertion or relocation is credited.
+
 Neither variant tests relocation, initializeLibc, pointer-authenticated
 shipping code, shared cache restart, a GUI or device JIT. Apple's
 published [native link configuration][archives]

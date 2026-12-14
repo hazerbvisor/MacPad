@@ -1,17 +1,21 @@
 #!/bin/sh
 # Opt-in/local only. Never passes shipping files through a loader gate.
 set -eu
-if [ "$#" -lt 1 ] || [ "$#" -gt 2 ] || [ ! -d "$1" ]; then
-    echo "usage: sh tests/dyld-source-prefix/test.sh PINNED_DYLD_SOURCE_DIRECTORY [PINNED_XNU_SOURCE_DIRECTORY]" >&2
+if [ "$#" -lt 1 ] || [ "$#" -gt 3 ] || [ ! -d "$1" ]; then
+    echo "usage: sh tests/dyld-source-prefix/test.sh PINNED_DYLD_SOURCE_DIRECTORY [PINNED_XNU_SOURCE_DIRECTORY [--rebase-stop]]" >&2
     exit 2
 fi
 source=$(CDPATH='' cd "$1" && pwd)
 shift
+profile=
+if [ "$#" -eq 2 ]; then
+    if [ "$2" != --rebase-stop ]; then exit 2; fi
+    profile=-DMP_SOURCE_REBASE_STOP
+    set -- "$1"
+fi
 if [ "$#" -eq 1 ]; then
     set -- "$(CDPATH='' cd "$1" && pwd)"
-    profile=-DMP_SOURCE_CACHE_PROBE
-else
-    profile=
+    profile="-DMP_SOURCE_CACHE_PROBE $profile"
 fi
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd)
 root=$(CDPATH='' cd "$here/../.." && pwd)
@@ -23,18 +27,34 @@ python3 -I -B "$here/generate.py" "$source" "$out" "$@"
 clang=${CLANG:-clang}
 ld=${LD64:-ld64.lld}
 target=arm64-apple-macos12.0
+start="$out/start.cpp"
+blocks=
+extras=
+case "$profile" in
+    *-DMP_SOURCE_REBASE_STOP)
+        python3 -I -B "$here/rebase_reference.py" "$out" "$source" "$1"
+        start="$out/rebase.cpp"
+        blocks=-fblocks
+        "$clang" -target "$target" -c "$here/rebase_bridge.s" -o "$out/rebase_bridge.o"
+        extras=rebase_bridge.o
+        ;;
+esac
 "$clang" -target "$target" -I"$out" -c "$out/dyldStartup.s" -o "$out/entry.o"
 "$clang" -target "$target" -c "$here/bridge.s" -o "$out/bridge.o"
-"$clang" -target "$target" -x c++ -std=c++17 -ffreestanding -mgeneral-regs-only \
+"$clang" -target "$target" -x c++ -std=c++17 -ffreestanding -mgeneral-regs-only $blocks \
     -fno-vectorize -fno-slp-vectorize -fno-stack-protector -fno-exceptions -fno-rtti \
     -fno-unwind-tables -fno-asynchronous-unwind-tables -fvisibility=hidden -O2 \
-    -Wall -Wextra -Werror -Wno-unused-private-field -c "$out/start.cpp" -o "$out/start.o"
+    -Wall -Wextra -Werror -Wno-unused-private-field -c "$start" -o "$out/start.o"
 
 set -- -arch arm64 -platform_version macos 12.0 12.0 -no_adhoc_codesign -no_fixup_chains -no_uuid
 case "${ld##*/}" in
     lld|lld-[0-9]*) set -- -flavor darwin "$@" ;;
 esac
-"$ld" "$@" -e __dyld_start "$out/entry.o" "$out/start.o" "$out/bridge.o" -o "$out/proof"
+set -- "$@" -e __dyld_start "$out/entry.o" "$out/start.o" "$out/bridge.o"
+if [ -n "$extras" ]; then
+    set -- "$@" "$out/$extras"
+fi
+"$ld" "$@" -o "$out/proof"
 chmod 600 "$out/proof"
 python3 -I -B - "$out/proof" "$out/source_image.h" <<'PY'
 from pathlib import Path
