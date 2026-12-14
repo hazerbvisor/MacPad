@@ -21,6 +21,7 @@ jobs:
           git checkout --detach "$GITHUB_SHA"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - run: make test
+      - run: sh tools/identity7/check.sh --test
       - run: make clean && make test CC=clang CFLAGS='-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer'
       - name: Inspect metadata of the runner's own macOS loader (no execution)
         if: github.event_name == 'push' && runner.os == 'macOS' && runner.arch == 'ARM64'
@@ -52,6 +53,7 @@ jobs:
             *) sh fixtures/arm64e/build-loader.sh build/arm64e-self-call7 --self-call7 ;;
           esac
           sh tests/selfrebase7/test.sh build/arm64e-self-call7/mp-arm64e-loader --self-call7
+          sh tests/guestia/test.sh build/arm64e-self-call7/mp-arm64e-loader
       - name: Verify statically translated ARM64 blocks and dispatch
         if: runner.os == 'macOS' && runner.arch == 'ARM64'
         run: |

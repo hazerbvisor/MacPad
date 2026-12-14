@@ -93,7 +93,7 @@ def mappings(reader, table, count, base, end):
     return rows, meta_end, sorted(versions), auth
 
 
-def inventory(args):
+def inventory(args, *, after_member=None):
     members, expected, ranges = [], [], []
     result = {"status": "not-admitted", "build": args.build, "members": members,
               "declared_children": expected, "dyld": None, "scope": "declarations" if args.list_only else "set"}
@@ -159,6 +159,9 @@ def inventory(args):
                 result["dyld"] = inspect_dyld(reader, index, row, meta_end, mh, entry)
         members.append({"uuid": ident, "cache_subtype": subtype, "mappings": count,
                         "auth_data": auth, "slide_versions": versions})
+        # The separate, opt-in identity check hashes the same still-open fd.
+        if after_member is not None:
+            after_member(index, reader)
 
     for index, path in enumerate([args.main] + args.member):
         try:
