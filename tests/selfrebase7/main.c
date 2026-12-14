@@ -18,7 +18,9 @@
 } } while (0)
 
 enum { PAGE = 0x4000, FIXUPS = 7 * PAGE, SLOTS = 5, BUDGET = 2048,
-       PAC1 = PAC0 + 20, STORE = PAC1 + 8, RW = MP_IMAGE_R | MP_IMAGE_W };
+       PAC1 = PAC0 + 20, STORE = PAC1 + 8, RW = MP_IMAGE_R | MP_IMAGE_W,
+       CALL = ENTRY != TEXT, BRAA = END - 12, RELOAD = BRAA - 12,
+       DENY_STORE = SVC != 0 && !CALL };
 static const MPGuestAuth guest = {
     UINT64_C(0x0123456789abcdef), UINT64_C(0x0fedcba987654321)
 };
@@ -30,6 +32,8 @@ typedef struct {
     unsigned vector, fetches, retired, reads, raw, readback, pacs, attempts, writes;
     uint64_t seal_pc, denied_pc;
     unsigned const_access, const_ceiling;
+    uint64_t reload_pc, branch_pc, target_read_pc;
+    unsigned target_fetches;
 } probe;
 
 static uint64_t word(const uint8_t *p, unsigned n) {
@@ -95,7 +99,11 @@ static int code(void *ctx, uint64_t pc, uint8_t *out, size_t n) {
 
 static int fetch(void *ctx, uint64_t pc, uint8_t *out, size_t n) {
     probe *p = ctx;
+    const uint64_t off = pc - p->base;
+    if (CALL && off < ENTRY && (p->branch_pc != BRAA || off != TEXT + 4 * p->target_fetches))
+        return 0;
     if (!code(ctx, pc, out, n)) return 0;
+    if (off < ENTRY) ++p->target_fetches;
     ++p->fetches;
     return 1;
 }
@@ -109,8 +117,22 @@ static int load(void *ctx, uint64_t addr, uint8_t *out, size_t n) {
         if (n != 8 || (p->writes && p->writes != SLOTS) ||
             (off == PAGE && !(p->const_access & MP_IMAGE_R))) return 0;
         unsigned *seen = p->writes ? &p->readback : &p->raw;
-        if (*seen >= SLOTS || off != (*seen + 1) * PAGE) return 0;
-        ++*seen;
+        if (*seen < SLOTS) {
+            if (off != (*seen + 1) * PAGE) return 0;
+            ++*seen;
+        } else {
+            /* Only call7 may reload a signed pointer after readback, and
+             * its callee must then load the sealed plain pointer. */
+            const uint64_t pc = p->cpu.pc - p->base;
+            if (!CALL || p->seal_pc != SVC || p->readback != SLOTS) return 0;
+            if (pc == RELOAD && off == 2 * PAGE && !p->reload_pc &&
+                word(memory + pc, 4) == 0xf9400290u && p->cpu.x[20] == addr)
+                p->reload_pc = pc;
+            else if (pc == TEXT && off == PAGE && p->branch_pc == BRAA &&
+                     !p->target_read_pc && word(memory + pc, 4) == 0xf9400260u &&
+                     p->cpu.x[19] == addr) p->target_read_pc = pc;
+            else return 0;
+        }
     }
     memcpy(out, memory + off, n);
     ++p->reads;
@@ -129,7 +151,7 @@ static int store(void *ctx, uint64_t addr, uint8_t *src, size_t n) {
     if (addr == p->base + PAGE && n == 8 &&
         !(p->const_access & p->const_ceiling & MP_IMAGE_W)) {
         /* Establish a protection denial, not merely an out-of-order write. */
-        if (p->seal_pc && pc == END - 12 && word(memory + pc, 4) == 0xf900027fu &&
+        if (DENY_STORE && p->seal_pc && pc == END - 12 && word(memory + pc, 4) == 0xf900027fu &&
             p->cpu.x[19] == addr && !word(src, 8)) p->denied_pc = pc;
         return 0;
     }
@@ -249,21 +271,95 @@ static void request(probe *p, mp_cpu_stop stop) {
     CHECK(!protect(&bad, stop)); /* No second request on the same record. */
 }
 
+/* A single supervised BRAA X16,X17 after the stock decoder refused it.
+ * Authenticate against the independent expected target, never use a
+ * stripped register value or a host address to choose the next PC. */
+static int branch(probe *p, const MPGuestAuth *key) {
+    const uint64_t slot = p->base + 2 * PAGE, target = p->base + TEXT;
+    if (!CALL || p->branch_pc || p->target_fetches || p->cpu.pc != p->base + BRAA ||
+        word(memory + BRAA, 4) != 0xd71f0a11u || p->reload_pc != RELOAD ||
+        p->readback != SLOTS || p->store_pc[1] != STORE + 4 || p->seal_pc != SVC ||
+        p->const_access != MP_IMAGE_R || p->const_ceiling != MP_IMAGE_R ||
+        p->cpu.x[17] != ((UINT64_C(0x1234) << 48) | slot) ||
+        p->cpu.x[16] != word(memory + 2 * PAGE, 8) ||
+        !mp_guest_auth_verify(key, p->cpu.x[16], target, slot, 0x1234, 0, 1))
+        return 0;
+    p->cpu.pc = target;
+    p->branch_pc = BRAA;
+    ++p->retired;
+    return 1;
+}
+
+static void deny_branch(probe p, const MPGuestAuth *key) {
+    const uint64_t before = p.cpu.pc;
+    CHECK(!branch(&p, key) && p.cpu.pc == before && !p.target_fetches && !p.branch_pc);
+    uint8_t out[4];
+    CHECK(!fetch(&p, p.base + TEXT, out, 4) && !p.target_fetches);
+}
+
+static void transfer(probe *p, mp_cpu_stop stop) {
+    CHECK(stop == MP_CPU_UNSUPPORTED && p->cpu.pc == p->base + BRAA &&
+          p->fetches == p->retired + 1 && p->reload_pc == RELOAD);
+    CHECK(p->cpu.x[16] == expected(p, 1) && !p->target_fetches);
+    deny_branch(*p, NULL);
+    deny_branch(*p, &(MPGuestAuth){guest.key_lo, guest.key_hi});
+    probe bad = *p;
+    bad.seal_pc = 0;
+    deny_branch(bad, &guest);
+    bad = *p;
+    bad.cpu.pc -= 4;
+    deny_branch(bad, &guest);
+    bad = *p;
+    bad.reload_pc = 0;
+    deny_branch(bad, &guest);
+    for (unsigned r = 16; r <= 17; ++r) {
+        for (unsigned bit = 0; bit < 64; ++bit) {
+            bad = *p;
+            bad.cpu.x[r] ^= UINT64_C(1) << bit;
+            deny_branch(bad, &guest);
+        }
+    }
+    CHECK(branch(p, &guest) && p->cpu.pc == p->base + TEXT && !p->target_fetches);
+}
+
+static void modified_slot(unsigned slide) {
+    /* Inject damage on separate runs immediately before the actual
+     * LDR. X16 must contain the changed word, and BRAA must refuse it. */
+    for (unsigned bit = 0; bit < 64; ++bit) {
+        probe p = start(slide);
+        mp_cpu_stop stop = run(&p, &guest, BUDGET);
+        CHECK(stop == MP_CPU_SVC && protect(&p, stop));
+        const unsigned steps = (RELOAD - SVC - 4) / 4;
+        CHECK(run(&p, &guest, steps) == MP_CPU_LIMIT && p.cpu.pc == p.base + RELOAD);
+        memory[2 * PAGE + bit / 8] ^= (uint8_t)(1u << (bit % 8));
+        CHECK(run(&p, &guest, BUDGET - p.retired) == MP_CPU_UNSUPPORTED &&
+              p.cpu.pc == p.base + BRAA && p.reload_pc == RELOAD);
+        CHECK(p.cpu.x[16] == (expected(&p, 1) ^ (UINT64_C(1) << bit)));
+        deny_branch(p, &guest);
+    }
+}
+
 static void success(unsigned slide) {
     probe p = start(slide);
     mp_cpu_stop stop = run(&p, &guest, BUDGET);
     if (SVC) {
         request(&p, stop);
         stop = run(&p, &guest, BUDGET - p.retired);
-        CHECK(p.denied_pc == END - 12 && p.const_access == MP_IMAGE_R);
+        CHECK(p.const_access == MP_IMAGE_R);
+        if (CALL) {
+            transfer(&p, stop);
+            stop = run(&p, &guest, BUDGET - p.retired);
+            CHECK(p.branch_pc == BRAA && p.target_read_pc == TEXT &&
+                  p.target_fetches == (ENTRY - TEXT) / 4 && !p.denied_pc);
+        } else CHECK(p.denied_pc == END - 12);
     }
-    const mp_cpu_stop end = SVC ? MP_CPU_FAULT : MP_CPU_EXIT;
+    const mp_cpu_stop end = DENY_STORE ? MP_CPU_FAULT : MP_CPU_EXIT;
     if (stop != end || p.cpu.x[0] != 42)
         fprintf(stderr, "selfrebase7: stop=%d pc=+0x%" PRIx64 " writes=%u\n",
                 stop, p.cpu.pc - p.base, p.writes);
-    CHECK(stop == end && p.cpu.x[0] == 42 && p.cpu.pc == p.base + END - 12);
+    CHECK(stop == end && p.cpu.x[0] == 42 && p.cpu.pc == p.base + (CALL ? ENTRY - 4 : END - 12));
     CHECK(p.fetches == p.retired + 1 && p.pacs == 2);
-    CHECK(p.raw == SLOTS && p.writes == SLOTS && p.attempts == SLOTS + (SVC != 0) && p.readback == SLOTS);
+    CHECK(p.raw == SLOTS && p.writes == SLOTS && p.attempts == SLOTS + DENY_STORE && p.readback == SLOTS);
     /* Compare every byte outside the five guest stores, including padding,
      * RX text, chained metadata, TPRO, symbols and the file's full tail. */
     size_t from = 0;
@@ -286,7 +382,10 @@ static void success(unsigned slide) {
     printf("selfrebase7: base=0x%" PRIx64 " fetch=%u retired=%u (PACIA=%u) reads=%u "
            "writes=%u at", p.base, p.fetches, p.retired, p.pacs, p.reads, p.writes);
     for (unsigned i = 0; i < SLOTS; ++i) printf(" +0x%" PRIx64, p.store_pc[i]);
-    if (SVC)
+    if (CALL)
+        printf(" seal=+0x%" PRIx64 " BRAA=+0x%" PRIx64 " target=+0x%x RET=42\n",
+               p.seal_pc, p.branch_pc, TEXT);
+    else if (SVC)
         printf(" seal=+0x%" PRIx64 " denied=+0x%" PRIx64 " X0=42\n", p.seal_pc, p.denied_pc);
     else
         puts(" RET=42");
@@ -370,6 +469,7 @@ int main(void) {
     for (unsigned i = 0; i < 2; ++i) {
         success(i);
         negatives(i);
+        if (CALL) modified_slot(i);
     }
     puts("PASS: two slides, 3168 guest rejections before PACIA or store; "
          "bounded, locked, key and modifier controls");

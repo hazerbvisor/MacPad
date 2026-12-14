@@ -102,3 +102,17 @@ carry cleared and X0=X1=0, then rereads all five words. Here success is
 **not** a return: the deliberate sixth store at +0x14d8 must fault with
 X0=42 and leave the first slot unchanged. If that store retires the guest
 returns 64. An earlier fault is not evidence of successful protection.
+
+### Consume a signed rebase in guest code
+
+`sh fixtures/arm64e/build-loader.sh build/call7 --self-call7` links a
+distinct `_bootstrap` entry at +0x1018 and preserves the five relocation
+targets at +0x1000. After the guest protection request and five readbacks
+it reloads X16 from the first authenticated slot, reconstructs X17, and
+tail-branches with `braa x16, x17` at +0x1500. Only a checked guest branch
+may reach the six-instruction `_main` at +0x1000. That function rereads the
+sealed plain slot, compares it to its own guest PC and returns 42 at +0x1014.
+This variant tests the transfer instead of the deliberate denied store;
+`--self-seal7` remains the independent negative control. As with PACIA,
+BRAA is for the restricted test adapter only. No native branch, host
+pointer, Apple guest image or system call is involved.

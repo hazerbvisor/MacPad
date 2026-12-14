@@ -11,6 +11,8 @@ PROFILES = {
                "c961af35bf6537ac72a6aea9ba1ff27a7f8be32becaf51cbfc734a1a7cf4ab90"),
     "seal": (0x4E4, 0x1000, 0x1434, 0x1488,
              "beb72a8996432137b1fdd3b4e031542ffe774200ee07541265d9f50ecacdd227"),
+    "call": (0x50C, 0x1018, 0x1454, 0x14A8,
+             "7702905f2275cec0c772cff9d6ca777ae6e449ffcb690142748ddda1ec9736d0"),
 }
 
 
@@ -30,6 +32,7 @@ def main():
     parser.add_argument("fixture", type=Path)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--self-seal7", dest="profile", action="store_const", const="seal")
+    mode.add_argument("--self-call7", dest="profile", action="store_const", const="call")
     args = parser.parse_args()
     length, entry, pac, svc, digest = PROFILES[args.profile or "rebase"]
     try:

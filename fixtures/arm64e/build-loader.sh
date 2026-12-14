@@ -2,15 +2,17 @@
 # Observe the installed Apple linker on one self-authored input. Do not run it.
 set -eu
 usage() {
-    echo "usage: $0 OUTPUT_DIRECTORY [--profile7|--self-rebase7|--self-seal7]" >&2
+    echo "usage: $0 OUTPUT_DIRECTORY [--profile7|--self-rebase7|--self-seal7|--self-call7]" >&2
     exit 2
 }
 [ -n "${1:-}" ] || usage
 profile=${2:-}
+entry=_main
 case "$#:$profile" in
     1:) source=main.s ;;
     2:--profile7) source=profile7.s ;;
     2:--self-rebase7|2:--self-seal7) source=self-rebase7.s ;;
+    2:--self-call7) source=self-rebase7.s; entry=_bootstrap ;;
     *) usage ;;
 esac
 
@@ -29,15 +31,22 @@ tmp=$(mktemp -d "$out/.build-loader.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 set -- "$src/$source" -o "$tmp/main.o"
 if [ -n "${LLVM_MC:-}" ]; then
-    if [ "$profile" = --self-seal7 ]; then set -- -defsym=MP_SELF_SEAL=1 "$@"; fi
-    "$LLVM_MC" -triple=arm64e-apple-macos12.0 -filetype=obj "$@"
+    assembler=$LLVM_MC
+    define=-defsym=
+    set -- -triple=arm64e-apple-macos12.0 -filetype=obj "$@"
 else
-    if [ "$profile" = --self-seal7 ]; then set -- -Wa,-defsym,MP_SELF_SEAL=1 "$@"; fi
-    "$cc" -target arm64e-apple-macos12.0 -c "$@"
+    assembler=$cc
+    define=-Wa,-defsym,
+    set -- -target arm64e-apple-macos12.0 -c "$@"
 fi
+case "$profile" in
+    --self-seal7|--self-call7) set -- "${define}MP_SELF_SEAL=1" "$@" ;;
+esac
+if [ "$profile" = --self-call7 ]; then set -- "${define}MP_SELF_CALL=1" "$@"; fi
+"$assembler" "$@"
 
 set -- -arch arm64e -platform_version macos 12.0 12.0 \
-    -dylinker -dylinker_install_name /usr/lib/dyld -e _main -fixup_chains
+    -dylinker -dylinker_install_name /usr/lib/dyld -e "$entry" -fixup_chains
 if [ -n "$profile" ]; then
     # The literal has no relocations; classic ld marks TPRO_CONST SG_NORELOC.
     printf 'Original\000' > "$tmp/tpro"

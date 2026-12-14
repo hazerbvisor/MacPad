@@ -2,7 +2,7 @@
 # No Apple binaries. Pass a fresh output of build-loader.sh in the selected mode.
 set -eu
 if [ "$#" -lt 1 ] || [ "$#" -gt 2 ] || [ -z "$1" ]; then
-    echo "usage: $0 FIXTURE [--self-seal7]" >&2
+    echo "usage: $0 FIXTURE [--self-seal7|--self-call7]" >&2
     exit 2
 fi
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd)

@@ -60,3 +60,26 @@ The test rejects all one-bit changes to the full selector and arguments,
 a replay, the wrong stop or PC, missing guest-store witnesses, and each
 of five altered results. This is a supervised test guest, not a general
 Darwin service or an assertion about a system loader's startup sequence.
+
+## Authenticated guest tail transfer
+
+```sh
+sh fixtures/arm64e/build-loader.sh build/call7 --self-call7
+sh tests/selfrebase7/test.sh build/call7/mp-arm64e-loader --self-call7
+```
+
+A third code pin places the bootstrap at +0x1018 and the six-instruction
+callee at +0x1000. It repeats the five stores and protection request. This
+time, after five readbacks, the guest reloads the first signed word, forms
+its modifier and executes BRAA X16,X17. The stock interpreter must reject
+that opcode at the expected PC. A test-only adapter checks the actual
+reload, sealed state, full modifier, current slot and guest IA signature
+against the independently fixed target. It can resume **only** there. The
+callee reads the plain slot in the sealed page, checks it names its own
+entry and returns 42. A transfer is counted once, not as a second fetch.
+
+Neither a wrong key, changed PC, absent reload or seal, nor a bit change
+in X16 or X17 may reach that callee. On 64 separate runs per slide, one
+slot bit is flipped immediately before the final guest LDR. The test must
+observe the altered X16, fail authentication and refuse the first callee
+fetch. These are fixture semantics, not a general CPU opcode extension.

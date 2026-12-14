@@ -33,9 +33,22 @@
 .p2align 12
 .globl _main
 _main:
-Lentry:
-    adr x7, Lentry
-    sub x9, x7, #1, lsl #12     // fixture's entry is at +0x1000
+Ltarget:
+.ifdef MP_SELF_CALL
+    // Separate target, reached only by the authenticated guest tail call.
+    // Verify the ordinary pointer in the sealed segment names this code.
+    ldr x0, [x19]
+    adr x1, Ltarget
+    cmp x0, x1
+    b.ne Lbad
+    mov w0, #42
+    ret
+.globl _bootstrap
+_bootstrap:
+Lbootstrap:
+.endif
+    adr x7, Ltarget
+    sub x9, x7, #1, lsl #12     // the fixture's target is at +0x1000
     cbz x9, Lbad
     and x0, x9, #0x3fff
     cbnz x0, Lbad
@@ -148,7 +161,13 @@ Lother:
     cmp w1, #288
     b.ne Lbad
     ldr x2, [x10, #272]
+.ifdef MP_SELF_CALL
+    adr x3, Lbootstrap
+    sub x3, x3, x9
+    cmp x2, x3
+.else
     cmp x2, x7
+.endif
     b.ne Lbad
     mov x8, x10
     b Ladvance
@@ -287,11 +306,19 @@ Ladvance:
     ldr x0, [x23]
     cmp x0, x28
     b.ne Lbad
+.ifdef MP_SELF_CALL
+    // Reload the first IA slot from the guest, not the staged register.
+    ldr x16, [x20]
+    mov x17, x20
+    movk x17, #0x1234, lsl #48
+    braa x16, x17
+.else
     mov w0, #42
 .ifdef MP_SELF_SEAL
     str xzr, [x19]              // must fault; fall through to reject if not
 .else
     ret
+.endif
 .endif
 Lbad:
     mov w0, #64
