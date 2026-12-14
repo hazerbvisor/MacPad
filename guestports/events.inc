@@ -1,5 +1,6 @@
 // Entered only by the extended build of the same original app. The first
 // set X24 currently contains X26. The first port X21 is detached.
+#ifndef MP_GUESTPORTS_PEERS
 Levents:
     sub sp, sp, #3312
     str x30, [sp, #3296]
@@ -72,6 +73,8 @@ Levents:
     ldr x30, [sp, #3296]
     add sp, sp, #3312
     ret
+
+#endif
 
 Lchange:
     stp x24, x12, [sp, #96]

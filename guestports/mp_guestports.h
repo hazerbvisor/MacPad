@@ -31,7 +31,7 @@ typedef struct {
 } mp_guestports_events;
 
 /* Private, serialized per-task state. Names never escape this task. */
-typedef struct {
+typedef struct mp_guestports {
     mp_guestinit *task;
     mp_darwinmsg_name_t names[MP_IPC_MAX_PORTS];
     /* A live set has no port: its members own the queues. Closing a
@@ -43,6 +43,11 @@ typedef struct {
     size_t count; /* high-water mark for simultaneous name slots */
     uint32_t first, issued, limit; /* names monotonically issued, never rebound */
     mp_guestports_events events;
+    /* One optional send-only alias to a different guest. These private
+     * backlinks are detached before either table can be released. */
+    struct mp_guestports *sender, *receiver;
+    mp_darwinmsg_name_t remote;
+    uint8_t remote_refs;
 } mp_guestports;
 
 /* Opt in with a fresh output after guestinit_open. The host must reserve
@@ -60,6 +65,15 @@ void mp_guestports_close(mp_guestports *p);
 /* Reserve one private app-only descriptor >=3, before issuing guest calls.
  * The guest still has to call kqueue(). No host descriptor is used. */
 int mp_guestports_enable_events(mp_guestports *p, uint32_t fd);
+
+/* Trusted scheduler only, never a guest operation. Both tables must be
+ * live at stable addresses on the same private bus. The host chooses an
+ * already-issued local service and reserves a previously unused alias in
+ * the client task, outside all its allocation ranges. One outbound alias
+ * ever per client; one inbound link at a time per service table. Serially
+ * close each table on task termination before releasing either task. */
+int mp_guestports_bind_send(mp_guestports *client, uint32_t alias,
+                            mp_guestports *service, uint32_t receive_name);
 
 /* Dispatch a real SVC stop once. The scheduler supplies caller, not guest
  * registers. Handle only after both startup rights exist. Mach replies

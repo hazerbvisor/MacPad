@@ -29,8 +29,21 @@ int mp_guestports_open(mp_guestports *p, mp_guestinit *task, uint32_t first) {
     return mp_guestports_open_range(p, task, first, MP_IPC_MAX_PORTS);
 }
 
+/* A link is not a port. Deleting it cannot delete the peer's mailbox.
+ * A retired alias remains reserved even when its service no longer exists. */
+static void unlink_sender(mp_guestports *client) {
+    mp_guestports *service = client->receiver;
+    if (!service) return;
+    mp_ipc_revoke_send(service->task->bus, service->task->self.task,
+                       client->remote.port, client->remote.task);
+    service->sender = NULL;
+    client->receiver = NULL;
+}
+
 void mp_guestports_close(mp_guestports *p) {
     if (!p || !p->task) return;
+    unlink_sender(p);
+    if (p->sender) unlink_sender(p->sender);
     for (size_t i = 0; i < p->count; ++i)
         if (p->names[i].port)
             mp_ipc_destroy(p->task->bus, p->names[i].task, p->names[i].port);
@@ -79,10 +92,54 @@ static int live_send(const mp_guestports *p, const mp_darwinmsg_name_t *b) {
     return mp_ipc_check_send(p->task->bus, b->task, b->port, b->task) == MP_IPC_OK;
 }
 
+static int started(const mp_guestports *p) {
+    if (!p || !p->task || !p->task->bus) return 0;
+    const mp_guestinit *t = p->task;
+    mp_ipc_status_t reply = mp_ipc_receive_ready(t->bus, t->self.task, t->reply.port);
+    return (reply == MP_IPC_EMPTY || reply == MP_IPC_OK) &&
+           mp_ipc_check_send(t->bus, t->kernel, t->self.port, t->self.task) == MP_IPC_OK;
+}
+
+int mp_guestports_bind_send(mp_guestports *client, uint32_t alias,
+                            mp_guestports *service, uint32_t receive_name) {
+    if (!started(client) || !started(service) || service->sender || client->remote.name ||
+        client->task->bus != service->task->bus || client->task->kernel != service->task->kernel ||
+        client->task->self.task == service->task->self.task || !alias || alias == UINT32_MAX ||
+        alias == client->task->self.name || alias == client->task->reply.name ||
+        in_range(alias, client->first, client->limit)) return 0;
+    size_t i = find(service, receive_name);
+    if (i == service->count || !service->refs[i] || !service->names[i].port ||
+        !live_send(service, &service->names[i])) return 0;
+    const mp_darwinmsg_name_t *b = &service->names[i];
+    const uint32_t sender = client->task->self.task;
+    mp_ipc_t *bus = service->task->bus;
+    /* Do not adopt somebody else's prior grant. No checks can fail after
+     * the single bus mutation, so failures cannot leave an orphan grant. */
+    if (mp_ipc_check_send(bus, b->task, b->port, sender) != MP_IPC_DENIED ||
+        mp_ipc_grant_send(bus, b->task, b->port, sender) != MP_IPC_OK) return 0;
+    client->remote = (mp_darwinmsg_name_t){sender, alias, b->port};
+    client->remote_refs = 1;
+    client->receiver = service;
+    service->sender = client;
+    return 1;
+}
+
+static int remote_live(const mp_guestports *p) {
+    return p->receiver && p->remote_refs &&
+        mp_ipc_check_send(p->task->bus, p->receiver->task->self.task,
+                          p->remote.port, p->remote.task) == MP_IPC_OK;
+}
+
 static mp_darwin_result insert(mp_guestports *p, mp_cpu *cpu) {
     const uint64_t how = cpu->x[3];
     if (cpu->x[1] != cpu->x[2] || (how != MAKE_SEND && how != MP_DARWINMSG_COPY_SEND))
         return MP_DARWIN_UNSUPPORTED;
+    if (p->remote.name && cpu->x[1] == p->remote.name) {
+        if (how != MP_DARWINMSG_COPY_SEND || p->remote_refs == UINT8_MAX || !remote_live(p))
+            return MP_DARWIN_UNSUPPORTED;
+        ++p->remote_refs;
+        return result(cpu, 0);
+    }
     size_t i = find(p, cpu->x[1]);
     if (i == p->count || !p->names[i].port || p->refs[i] == UINT8_MAX)
         return MP_DARWIN_UNSUPPORTED;
@@ -109,6 +166,13 @@ static mp_darwin_result release(mp_guestports *p, mp_cpu *cpu, int receive) {
         (cpu->x[3] != UINT32_MAX && cpu->x[3] != UINT64_MAX))))
         return MP_DARWIN_UNSUPPORTED;
     if (!name || name == UINT32_MAX) return result(cpu, receive ? INVALID_NAME : 0);
+    if (name == p->remote.name) {
+        if (!p->remote_refs) return result(cpu, INVALID_NAME);
+        if (receive) return result(cpu, INVALID_RIGHT); /* never owns this queue */
+        if (p->receiver && !remote_live(p)) return MP_DARWIN_UNSUPPORTED;
+        if (!--p->remote_refs) unlink_sender(p);
+        return result(cpu, 0);
+    }
     size_t i = find(p, name);
     if (i == p->count)
         return in_range((uint32_t)name, p->first, p->issued) ?
@@ -125,6 +189,7 @@ static mp_darwin_result release(mp_guestports *p, mp_cpu *cpu, int receive) {
     if (receive) {
         if (mp_ipc_destroy(p->task->bus, b->task, b->port) != MP_IPC_OK)
             return MP_DARWIN_UNSUPPORTED;
+        if (p->sender && p->sender->remote.port == b->port) unlink_sender(p->sender);
         b->port = 0;
         p->member_of[i] = 0;
         p->closed[i] = 1; /* any send refs now denote a dead name */
@@ -297,7 +362,9 @@ static mp_darwin_result message(mp_guestports *p, mp_cpu *cpu,
         (size & 3) || size-1 > UINT64_MAX-x[0]) return MP_DARWIN_UNSUPPORTED;
     const uint32_t name = (uint32_t)(sending ? x[3] : x[5] >> 32);
     size_t i = find(p, name);
-    if (i == p->count && !in_range(name, p->first, p->issued)) return MP_DARWIN_UNSUPPORTED;
+    const int remote = name && name == p->remote.name;
+    if (!remote && i == p->count && !in_range(name, p->first, p->issued))
+        return MP_DARWIN_UNSUPPORTED;
     const size_t n = (size_t)size;
     uint8_t *bytes = span(ctx, x[0], n, !sending);
     if (!bytes) return MP_DARWIN_UNSUPPORTED;
@@ -308,18 +375,31 @@ static mp_darwin_result message(mp_guestports *p, mp_cpu *cpu,
                          bytes) != MP_GUESTDATA_OK) return MP_DARWIN_INVALID;
     if (sending && (le64(bytes) != x[2] || le64(bytes+8) != x[3] || le64(bytes+16) != x[4]))
         return MP_DARWIN_UNSUPPORTED;
-    if (i == p->count || p->closed[i])
-        return result(cpu, sending ? SEND_INVALID_DEST : RCV_INVALID_NAME);
-    const mp_darwinmsg_name_t *b = &p->names[i];
+    mp_guestports *dest_table = p;
+    const mp_darwinmsg_name_t *b;
+    if (remote) {
+        if (!sending) return result(cpu, RCV_INVALID_NAME);
+        if (!remote_live(p)) return result(cpu, SEND_INVALID_DEST);
+        b = &p->remote;
+        dest_table = p->receiver;
+        for (i = 0; i < dest_table->count; ++i)
+            if (dest_table->names[i].port == b->port) break;
+        if (i == dest_table->count) return MP_DARWIN_INVALID;
+    } else {
+        if (i == p->count || p->closed[i])
+            return result(cpu, sending ? SEND_INVALID_DEST : RCV_INVALID_NAME);
+        b = &p->names[i];
+        if (sending && !p->refs[i]) return result(cpu, SEND_INVALID_DEST);
+    }
     if (sending) {
-        if (!p->refs[i]) return result(cpu, SEND_INVALID_DEST);
         mp_ipc_status_t rc = mp_darwinmsg_send(p->task->bus, &memory, b->task, b,
                                                 x[0], size, MP_DARWINMSG_SEND);
         if (rc == MP_IPC_FULL) return result(cpu, SEND_TIMED_OUT);
         if (rc == MP_IPC_DENIED || rc == MP_IPC_NO_PORT)
             return result(cpu, SEND_INVALID_DEST);
         if (rc != MP_IPC_OK) return MP_DARWIN_UNSUPPORTED;
-        if (p->events.set && p->events.set == p->member_of[i]) p->events.armed = 1;
+        if (dest_table->events.set && dest_table->events.set == dest_table->member_of[i])
+            dest_table->events.armed = 1;
     } else {
         const size_t dest = i;
         if (!b->port) {

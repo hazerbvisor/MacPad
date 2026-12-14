@@ -1,5 +1,5 @@
 #include "mp_entryproof7.h"
-#include "../bootloader/mp_bootloader.h"
+#include "../bootloader/mp_bootloader_internal.h"
 #include "../startup/mp_startup.h"
 #include "../cpu/mp_cpu.h"
 
@@ -71,14 +71,11 @@ mp_entryproof_status mp_entryproof_check(const mp_bootplan_pin *pin,
 /* No masking the subtype or relaxing the plain-ARM64 plan, bootstrap
  * mapper or guest runtime. This second gate still issues only one word. */
 enum { PAGE7 = 16384 };
-typedef struct { const uint8_t *data; size_t length; } buffer7;
-
-static int read7(void *ctx, uint64_t at, void *dst, size_t count) {
-    const buffer7 *b = ctx;
-    if (at > b->length || count > b->length - at) return 0;
-    memcpy(dst, b->data + (size_t)at, count);
-    return 1;
-}
+typedef struct {
+    const mp_entryproof7_pin *pin;
+    const mp_entryproof7_layout *layout;
+    uint64_t pc, file_entry;
+} location7;
 
 static int identity7(const mp_entryproof7_pin *pin, size_t length) {
     const uint8_t zero[32] = {0};
@@ -164,8 +161,10 @@ static int sections7(const mp_bl_slice *s, const uint8_t *slice) {
     return i == 7;
 }
 
-static int profile7(const mp_bl_slice *s, const mp_entryproof7_pin *pin,
-                    const mp_entryproof7_layout *layout, const uint8_t *wrapper) {
+static int profile7(const mp_bl_slice *s, const uint8_t *wrapper, void *context) {
+    location7 *location = context;
+    const mp_entryproof7_pin *pin = location->pin;
+    const mp_entryproof7_layout *layout = location->layout;
     static const uint32_t aux[] = {0x80000033u, 2, 0xb, 0x2a, 0x1e, 0x26, 0x29, 0x1d};
     const uint32_t blockers = MP_BL_UNPINNED | MP_BL_ARM64E | MP_BL_LAYOUT |
         MP_BL_COMMANDS | MP_BL_CHAINS | MP_BL_FLAGS | (pin->slice_offset ? MP_BL_FAT : 0);
@@ -182,8 +181,11 @@ static int profile7(const mp_bl_slice *s, const mp_entryproof7_pin *pin,
     const mp_bl_segment *link = &s->segments[6];
     /* The profiler checked endpoint arithmetic and contiguous segments. */
     const uint64_t span = link->vmaddr + link->vmsize;
-    return span <= MP_BOOTPLAN_BYTES && layout7(layout, span) &&
-           sections7(s, wrapper + (size_t)s->slice_offset);
+    if (span > MP_BOOTPLAN_BYTES || !layout7(layout, span) ||
+        !sections7(s, wrapper + (size_t)s->slice_offset)) return 0;
+    location->pc = layout->slide + s->pc;
+    location->file_entry = s->slice_offset + s->entry_offset;
+    return 1;
 }
 
 mp_entryproof_status mp_entryproof7_check(const uint8_t *wrapper, size_t length,
@@ -195,19 +197,18 @@ mp_entryproof_status mp_entryproof7_check(const uint8_t *wrapper, size_t length,
     *out = (mp_entryproof_result){0};
     if (!wrapper || !layout || !authorize || !identity7(pin, length) ||
         authorize(context, wrapper, length, pin, layout) != 1) return MP_ENTRYPROOF_DENIED;
-    buffer7 snapshot = {wrapper, length};
-    mp_bl_report report;
+    /* The same inventory must pass the profile filter and slot census.
+     * The filter runs before the census reads any slot, not after it. */
+    location7 location = {.pin = pin, .layout = layout};
     mp_bl_chain_counts counts;
-    if (!mp_bootloader_profile(read7, &snapshot, length, &report) || report.count != 1 ||
-        !profile7(&report.slices[0], pin, layout, wrapper) ||
-        !mp_bootloader_count_arm64e(wrapper, length, &counts) || counts.pages != 5)
+    if (!mp_bl_count_arm64e_if(wrapper, length, &counts, profile7, &location) ||
+        counts.pages != 5 || !location.pc || !location.file_entry ||
+        location.file_entry > length || length - location.file_entry < 4)
         return MP_ENTRYPROOF_PLAN;
 
     /* Only here can a word become guest code. FAT offset applies once to
      * the byte read, never to the guest PC. A slide applies only to PC. */
-    const mp_bl_slice *s = &report.slices[0];
-    one_word source = {.pc = layout->slide + s->pc};
-    if (!read7(&snapshot, s->slice_offset + s->entry_offset, source.word, sizeof source.word))
-        return MP_ENTRYPROOF_PLAN;
-    return retire(&source, s->entry_offset, layout->sp, out);
+    one_word source = {.pc = location.pc};
+    memcpy(source.word, wrapper + (size_t)location.file_entry, sizeof source.word);
+    return retire(&source, pin->entry_offset, layout->sp, out);
 }

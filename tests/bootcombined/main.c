@@ -241,21 +241,24 @@ static int mutate(file input, enum mode mode, uint64_t slide) {
 }
 
 void mp_test_lifecycle(void);
+void mp_test_peers(const uint8_t *, size_t, const uint8_t *, size_t, uint64_t);
 void mp_test_files(uint8_t *, size_t, uint8_t *, size_t, uint64_t);
 
 void mp_test_ports(const uint8_t *, size_t, const uint8_t *, size_t,
                    const uint8_t *, size_t, uint8_t *, size_t, uint64_t);
 
 int main(int argc, char **argv) {
-    if (argc != 12) return 2;
+    if (argc != 13) return 2;
     mp_test_lifecycle();
     for (int layout=0; layout<2; ++layout) {
         const uint64_t slide = layout ? UINT64_C(0x310000000) : UINT64_C(0x300000000);
-        file p={0}, events={0}, reset={0}, loader_input={0};
+        file p={0}, events={0}, reset={0}, peers={0}, loader_input={0};
         if (!load(argv[9], &p) || !load(argv[10], &events) ||
-            !load(argv[11], &reset) || !load(argv[3+layout], &loader_input)) return 1;
+            !load(argv[11], &reset) || !load(argv[12], &peers) || !load(argv[3+layout], &loader_input)) return 1;
         mp_test_ports(p.bytes, p.size, events.bytes, events.size,
                       reset.bytes, reset.size, loader_input.bytes, loader_input.size, slide);
+        mp_test_peers(peers.bytes, peers.size, loader_input.bytes, loader_input.size, slide);
+        free(peers.bytes);
         free(p.bytes);
         free(events.bytes);
         free(reset.bytes);
@@ -275,6 +278,7 @@ int main(int argc, char **argv) {
         free(app.bytes);
         free(loader.bytes);
     }
+    puts("PASS: two linked guest routes, two request/response pairs and five controls per layout and slice size");
     puts("PASS: 16 guest service resets per run, two layouts and two slice sizes; stale names refused");
     puts("PASS: virtual kqueue, in-place receipts and non-consuming Mach-port set polls; "
          "two layouts and six event controls each");

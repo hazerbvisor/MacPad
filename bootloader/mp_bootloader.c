@@ -1,4 +1,4 @@
-#include "mp_bootloader.h"
+#include "mp_bootloader_internal.h"
 
 #include <string.h>
 
@@ -66,7 +66,7 @@ static int named(const uint8_t *field, const char *literal) {
 }
 
 static int segment(reader *r, mp_bl_slice *s, state *st, uint64_t at, uint32_t n) {
-    uint8_t p[64];
+    uint8_t p[64] = {0};
     if (s->segment_count == MP_BL_MAX_SEGMENTS || n < 72 ||
         !get(r, at + 8, p, sizeof p)) return 0;
     const unsigned index = s->segment_count++;
@@ -523,9 +523,12 @@ const mp_bl_segment *mp_bootloader_segment(const mp_bl_slice *slice, unsigned in
  * USERLAND24: next is eleven bits in units of eight bytes. For authenticated
  * rebases the low 32 bits are a guest image offset, NOT an authenticated VA.
  * Preserve the distinction; never convert auth slots to ordinary pointers. */
+typedef struct { const uint8_t *data; size_t length; } buffer;
+
 static int buffer_read(void *user, uint64_t offset, void *dst, size_t n) {
-    const uint8_t *file = *(const uint8_t *const *)user;
-    memcpy(dst, file + (size_t)offset, n);
+    const buffer *file = user;
+    if (offset > file->length || n > file->length - offset) return 0;
+    memcpy(dst, file->data + (size_t)offset, n);
     return 1;
 }
 
@@ -538,15 +541,18 @@ static int target_mapped(const mp_bl_slice *s, uint64_t offset) {
     return 0;
 }
 
-int mp_bootloader_count_arm64e(const uint8_t *file, size_t length, mp_bl_chain_counts *out) {
+int mp_bl_count_arm64e_if(const uint8_t *file, size_t length, mp_bl_chain_counts *out,
+                          mp_bl_profile_filter filter, void *context) {
     mp_bl_report report;
     mp_bl_chain_counts counts = {0};
     if (!out) return 0;
     *out = counts;
-    if (!file || !mp_bootloader_profile(buffer_read, &file, length, &report) ||
+    buffer snapshot = {file, length};
+    if (!file || !mp_bootloader_profile(buffer_read, &snapshot, length, &report) ||
         report.count != 1) return 0;
     const mp_bl_slice *s = &report.slices[0];
     if (s->arm64e_issues || !s->arm64e_starts) return 0;
+    if (filter && filter(s, file, context) != 1) return 0;
     for (unsigned i = 1; i < 5; ++i) {
         const mp_bl_segment *seg = &s->segments[i];
         for (unsigned p = 0; p < seg->page_count; ++p) {
@@ -579,4 +585,8 @@ int mp_bootloader_count_arm64e(const uint8_t *file, size_t length, mp_bl_chain_c
     if (counts.pages != s->arm64e_starts) return 0;
     *out = counts;
     return 1;
+}
+
+int mp_bootloader_count_arm64e(const uint8_t *file, size_t length, mp_bl_chain_counts *out) {
+    return mp_bl_count_arm64e_if(file, length, out, NULL, NULL);
 }

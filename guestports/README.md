@@ -67,6 +67,38 @@ It rotates only after successful delivery. Each member remains FIFO;
 cross-member arrival order is not promised. Direct receive by a member
 name also works. Names are never rebound after port destruction.
 
+## Guest-to-guest service requests
+
+A service queue must accept requests from **another task**, not just
+itself. The [launchd guide][ondemand] describes the purpose of these
+ports. MacPad now models delivery after a trusted binding decision. It
+does not decide what jobs to start or expose any real system ports.
+
+After both guests have acquired their task and reply rights and the
+service has allocated a receive right and made a send right, the
+serialized scheduler may call
+`mp_guestports_bind_send(client, alias, service, receive_name)`. The two
+tables must be live at stable addresses on the **same private bus** with
+the same virtual kernel and distinct task IDs. The host supplies the
+binding, not guest registers. The caller reserves the client's alias
+outside its entire allocation range, task and reply names. It must not
+adopt an existing bus grant. A failure does not install a partial right.
+
+- One send-only alias per client lifetime and one inbound link per
+  receiving table at a time. Only COPY_SEND can duplicate this reference.
+  The client cannot receive from or destroy the service's mailbox.
+- Each send checks the original private grant and exact port ID through
+  the [wire adapter][wire]. A successful delivery rearms the **receiver's**
+  watched set. Its receipt carries its own local member name, not the
+  client's alias. Releasing the final send reference does not erase
+  already delivered packets.
+- Replacing the receiver retires the old link. An alias can never bind
+  to the replacement. Close each table at task termination, before
+  freeing its storage or task; either close order detaches the backlinks.
+  Keep task IDs unique throughout the session.
+- A response requires a second, separately authorized one-way link.
+  This is not a transferred reply right, guest bootstrap lookup or MIG.
+
 ## Optional immediate readiness
 
 The historical launchd [registration helper][change] requests an in-place
@@ -122,12 +154,28 @@ member's packet. [Direct tests](../tests/bootcombined/lifecycle.c) also cover
 reference exhaustion, revoked grants, malformed selectors and arguments,
 dead names used as sets, name range limits and collisions.
 
-This is one self-addressed guest queue profile, not Apple's launchd, dyld,
-XNU or a boot test. It does not model general kqueue, multi-set membership,
-right transfer, registration or lookup, cross-task bindings, complex
-messages, blocking waits, MIG, or an event loop. The source links describe
+The [two-guest test](../tests/bootcombined/peers.c) starts two copies of
+the same [original app](peers.s) through separate fixture loaders and
+private stacks. The host schedules and grants, but never writes packets or
+results. The client sends two different challenges; the service observes
+each via EV_CLEAR, receives through its set and sends a computed response.
+The client checks both responses, then checks a stale send after service
+replacement. Controls include wrong alias, revocation before copy and
+before send, and freeing either peer mid-exchange. Cross-bus grants,
+collisions and importing another caller's grant are also rejected.
+
+With a static ARM64 compiler and QEMU, `sh tests/bootcombined/test.sh --qemu`
+checks each translated arithmetic block on the longer two-guest slices
+against the interpreter. The short slices still use the interpreter.
+This is an offline comparison, not live JIT or an iPad measurement.
+
+These profiles are not Apple's launchd, dyld, XNU or a macOS boot test.
+They do not model general kqueue, multi-set membership, right transfer,
+dynamic service registration or lookup, complex messages, blocking waits,
+MIG, or an event loop. The source links describe
 the public design and ABI; the profile restrictions are MacPad's own.
 
+[ondemand]: https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html
 [reset]: https://github.com/apple-oss-distributions/launchd/blob/d448a1c8f70a61202f8705f94337f686b87c30c4/src/core.c#L6279-L6290
 [release]: https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/ipc/mach_kernelrpc.c#L185-L209
 [closeport]: https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/ipc/ipc_right.c#L1306-L1359
