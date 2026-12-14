@@ -39,6 +39,7 @@ typedef struct {
     size_t file_count, mapping_count;
     uint8_t uuids[MP_CACHEMETA_FILES][16];
     mp_cachemeta_mapping mappings[MP_CACHEMETA_FILES * MP_CACHEMETA_MAPS_PER_FILE];
+    uint64_t region_size; /* Entire declared interval, including VM gaps. */
 } mp_cachemeta_report;
 
 /* Inspect immutable, self-authored byte arrays in main-then-subcache order.
@@ -65,6 +66,7 @@ typedef struct {
     size_t file_index;
     uint64_t header_offset, entry_offset; /* File-relative, never slid. */
     uint64_t header_va, entry_va;         /* Guest virtual addresses after slide. */
+    uint64_t text_va, text_size;          /* Slid __text only, never RX padding. */
 } mp_cachemeta_handoff;
 
 /* Optionally check the later, in-cache dyld handoff for our inert ARM64

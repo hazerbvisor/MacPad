@@ -105,6 +105,7 @@ static mp_cachemeta_status inspect(const mp_cachemeta_file *files, size_t count,
             previous_end = addr + len;
         }
     }
+    r->region_size = size;
     r->file_count = count;
     return MP_CACHEMETA_OK;
 }
@@ -241,6 +242,6 @@ mp_cachemeta_status mp_cachemeta_check_dyld(const mp_cachemeta_file *files, size
         return MP_CACHEMETA_DYLD_ENTRY;
 
     *out = (mp_cachemeta_handoff){m->file_index, file_off, file_off + (entry - mh),
-                                  mh + slide, entry + slide};
+                                  mh + slide, entry + slide, addr + slide, n};
     return MP_CACHEMETA_OK;
 }

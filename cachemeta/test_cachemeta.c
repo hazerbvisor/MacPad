@@ -125,6 +125,7 @@ static void handoff_tests(void) {
         CHECK(mp_cachemeta_check_dyld(files, 2, &cache, &boot, &out) == MP_CACHEMETA_OK);
         CHECK(out.file_index == 1 && out.header_offset == PAGE && out.entry_offset == PAGE + CODE + 4);
         CHECK(out.header_va == mh + boot.slide && out.entry_va == entry + boot.slide);
+        CHECK(out.text_va == mh + CODE + boot.slide && out.text_size == 8);
     }
     CHECK(!memcmp(bytes, original, sizeof bytes));
     /* A snapshot, not references into either member. */
@@ -187,7 +188,7 @@ static void handoff_tests(void) {
         memset(&out, 0xa5, sizeof out);
         CHECK(mp_cachemeta_check_dyld(files, 2, &cache, &boot, &out) == bad[i].status);
         CHECK(!out.file_index && !out.header_offset && !out.entry_offset &&
-              !out.header_va && !out.entry_va);
+              !out.header_va && !out.entry_va && !out.text_va && !out.text_size);
         memcpy(bytes, original, sizeof bytes);
     }
     /* The unslid set fits; adding the declared slide would wrap. */
@@ -230,6 +231,7 @@ int main(void) {
     mp_cachemeta_target *target = &pair.target;
     mp_cachemeta_file *files = pair.files;
     CHECK(mp_cachemeta_check(files, 2, target, &r) == MP_CACHEMETA_OK);
+    CHECK(r.region_size == 4 * PAGE);
     CHECK(r.file_count == 2 && r.mapping_count == 3 && r.uuids[1][0] == 2);
     size_t index = 9;
     uint64_t offset = 99;
@@ -267,6 +269,7 @@ int main(void) {
     CHECK(mp_cachemeta_check(files, 2, target, &r) == MP_CACHEMETA_CPU);
     memcpy(child, "dyld_v1  arm64e", 16);
     CHECK(mp_cachemeta_check(files, 2, target, &r) == MP_CACHEMETA_OK);
+    CHECK(r.region_size == 4 * PAGE);
     memcpy(bytes, before, sizeof bytes);
     target->cpu = MP_CACHEMETA_ARM64;
     target->uuid[15] ^= 1;
@@ -278,7 +281,7 @@ int main(void) {
         for (size_t n = 0; n < len; ++n) {
             files[i].size = n;
             CHECK(mp_cachemeta_check(files, 2, target, &r) != MP_CACHEMETA_OK);
-            CHECK(!r.file_count && !r.mapping_count);
+            CHECK(!r.file_count && !r.mapping_count && !r.region_size);
         }
         files[i].size = MP_CACHEMETA_BYTES + 1;
         CHECK(mp_cachemeta_check(files, 2, target, &r) == MP_CACHEMETA_LIMIT);

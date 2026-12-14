@@ -9,7 +9,8 @@ This is a metadata check, **not** a dyld loader or a compatibility verdict.
 a simulator. Children are supplied in table order. Their distinct UUIDs and
 first mapping offsets must match the parent's records. `mp_cachemeta_locate`
 translates one nonempty, unslid address span to a file index and offset;
-it cannot span mappings, even adjacent ones.
+it cannot span mappings, even adjacent ones. The report also retains the
+declared region size, including any unmapped holes.
 
 ## What the fixture models
 
@@ -48,9 +49,10 @@ MacPad test policies, not rules for real macOS files.
 `mp_cachemeta_check_dyld` checks a **later** handoff, not the app's initial
 entry. It rechecks the immutable file set and accepts a separate bootstrap
 image UUID, unslid region base and requested byte slide. It returns the
-owning member index, two member-relative file offsets and two slid guest
-addresses. File offsets never include the slide. Neither address is a host
-pointer or permission to run code. A failure clears the report; a cache
+owning member index, two member-relative file offsets, the slid header and
+entry addresses, and the bounded slid `__text` span. File offsets never include
+the slide. No address is a host pointer or permission to run code. A failure
+clears the report; a cache
 without either address reports `MP_CACHEMETA_NO_DYLD` for a valid slide.
 
 Apple's [cache header](https://github.com/apple-oss-distributions/dyld/blob/fd8d0c4d52320ebf64db34f3cb280310d905c5ae/include/mach-o/dyld_cache_format.h#L42-L68)
@@ -73,5 +75,7 @@ MacPad narrows this check to a deliberately inert fixture:
   its sole `__text` section, not a header, a hole or executable padding.
   Segment and section offsets are relative to that member in this fixture.
 
-The tests use zero bytes for the section body and never interpret them. This
+The metadata tests use zero bytes for the section body and never interpret
+them. The separate [guest mapper](../cachemap/) adds independent fixture
+reference checks before interpreting its own original probe. This
 does not validate real cache layouts, boot a system or implement dyld restart.
