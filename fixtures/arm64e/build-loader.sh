@@ -1,8 +1,9 @@
 #!/bin/sh
 # Observe the installed Apple linker on one self-authored input. Do not run it.
 set -eu
-if [ "$#" -ne 1 ] || [ -z "$1" ]; then
-    echo "usage: $0 OUTPUT_DIRECTORY" >&2
+if [ "$#" -lt 1 ] || [ "$#" -gt 2 ] || [ -z "$1" ] ||
+   { [ "$#" -eq 2 ] && [ "$2" != --profile7 ]; }; then
+    echo "usage: $0 OUTPUT_DIRECTORY [--profile7]" >&2
     exit 2
 fi
 
@@ -19,15 +20,25 @@ mkdir -p "$1"
 out=$(CDPATH='' cd "$1" && pwd)
 tmp=$(mktemp -d "$out/.build-loader.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
+profile=${2:-}
+source=main.s
+if [ "$profile" = --profile7 ]; then
+    source=profile7.s
+fi
 
 if [ -n "${LLVM_MC:-}" ]; then
-    "$LLVM_MC" -triple=arm64e-apple-macos12.0 -filetype=obj "$src/main.s" -o "$tmp/main.o"
+    "$LLVM_MC" -triple=arm64e-apple-macos12.0 -filetype=obj "$src/$source" -o "$tmp/main.o"
 else
-    "$cc" -target arm64e-apple-macos12.0 -c "$src/main.s" -o "$tmp/main.o"
+    "$cc" -target arm64e-apple-macos12.0 -c "$src/$source" -o "$tmp/main.o"
 fi
 
 set -- -arch arm64e -platform_version macos 12.0 12.0 \
     -dylinker -dylinker_install_name /usr/lib/dyld -e _main -fixup_chains
+if [ "$profile" = --profile7 ]; then
+    # The literal has no relocations; classic ld marks TPRO_CONST SG_NORELOC.
+    printf 'Original\000' > "$tmp/tpro"
+    set -- "$@" -Z -data_const -no_compact_unwind -sectcreate __TPRO_CONST __const "$tmp/tpro"
+fi
 if [ "${MACPAD_LD_CLASSIC:-0}" = 1 ]; then
     set -- -ld_classic "$@"
 fi
@@ -40,5 +51,13 @@ if grep -Eiq '(-dylinker|-ld_classic|-fixup_chains).*(not (yet )?(supported|impl
     exit 0
 fi
 [ "$result" -eq 0 ] || exit "$result"
-python3 -I -B "$src/check-loader.py" "$tmp/mp-arm64e-loader"
+if [ "$profile" = --profile7 ]; then
+    python3 -I -B "$src/check-loader.py" --profile7 "$tmp/mp-arm64e-loader"
+    "${CC:-cc}" -O2 -std=c11 -Wall -Wextra -Werror -pedantic -I"$src/../../bootloader" \
+        "$src/../../bootloader/mp_bootloader.c" "$src/../../bootloader/mp_bootloader_fd.c" \
+        "$src/check-profile7.c" -o "$tmp/check-profile7"
+    "$tmp/check-profile7" "$tmp/mp-arm64e-loader"
+else
+    python3 -I -B "$src/check-loader.py" "$tmp/mp-arm64e-loader"
+fi
 mv "$tmp/mp-arm64e-loader" "$out/mp-arm64e-loader"

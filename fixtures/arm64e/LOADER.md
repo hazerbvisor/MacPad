@@ -43,3 +43,24 @@ profile, a real macOS guest boot, or any signing approval.
 
 [xcode27]: https://developer.apple.com/documentation/xcode-release-notes/xcode-27-release-notes
 [source]: https://github.com/apple-oss-distributions/ld64/tree/main/src/ld
+
+## Optional seven-segment check
+
+A separate source-derived profile reproduces the observed segment layout
+and five page starts without copying a production loader. Build it with
+`sh fixtures/arm64e/build-loader.sh build/arm64e-loader --profile7`.
+This mode requires a native C compiler as well as classic-compatible ld.
+It was verified with the [Linux port of classic Apple ld64 956.6][port]:
+both the independent verifier and MacPad's own C profiler/census pass
+with 5 page starts, 3 plain rebases, and 2 IA authenticated rebases.
+The C census also rejects truncation and a bind substituted on each page.
+Repeat links with the same linker and output basename were byte-identical.
+
+`__TEXT` contains only the original return-42 function.
+`__DATA_CONST`, `__AUTH_CONST`, `__DATA`, and `__DATA_DIRTY` have
+1, 2, 1, and 1 pages of relative rebases to it. The linker marks
+`__TPRO_CONST` SG_NORELOC based on a literal with no relocations.
+`__LINKEDIT` has no chain starts. These are test inputs, not Apple bytes,
+and this test does not inspect a production loader or execute the fixture.
+
+[port]: https://anaconda.org/conda-forge/ld64_osx-arm64
