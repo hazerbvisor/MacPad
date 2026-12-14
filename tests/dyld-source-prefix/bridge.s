@@ -39,3 +39,9 @@ _macpad_source_stop:
     mov w16, #0x4d50     // Test-only marker, not a Darwin service.
     svc #0x80
     .inst 0
+
+.globl _macpad_source_rebase
+_macpad_source_rebase:
+    mov w16, #0x4d52     // First unimplemented rebase boundary. Never resume.
+    svc #0x80
+    .inst 0

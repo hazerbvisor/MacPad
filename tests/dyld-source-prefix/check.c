@@ -11,7 +11,8 @@
 
 enum {
     STACK_SIZE = 16384, FIRST_INSN = 5, MAX_EVENTS = 8, CPU_BUDGET = 2048,
-    KDEBUG_TRAP = 179, SOURCE_STOP = 0x4d50
+    KDEBUG_TRAP = 179, SOURCE_STOP = 0x4d50, SOURCE_REBASE = 0x4d52,
+    HEADER_FLAGS = 24, HEADER_FLAGS_SIZE = 4
 };
 #define STACK_BASE UINT64_C(0x200000000)
 #define APP_HEADER UINT64_C(0x300000000)
@@ -28,7 +29,8 @@ typedef struct {
     mp_clockpage_t clock;
     mp_bootsvc_t trace;
     trace_mode mode;
-    unsigned nsamples, markers, status_reads;
+    unsigned nsamples, markers, status_reads, flags_reads;
+    int cache_bit, deny_flags;
 } harness;
 
 static int fetch(void *opaque, uint64_t va, uint8_t *out, size_t n) {
@@ -55,11 +57,19 @@ static int read_guest(void *opaque, uint64_t va, uint8_t *out, size_t n) {
         memset(out, 0, n);
         return 1;
     }
+    /* In the explicit cache proof, authorize just the flags word of
+     * this source-built image. Accept a compiler's narrowed read, but
+     * no neighboring header or segment bytes. */
+    const uint64_t flags_va = h->image.base + HEADER_FLAGS;
+    if (h->cache_bit >= 0 && va >= flags_va &&
+        va - flags_va < HEADER_FLAGS_SIZE && n && n <= HEADER_FLAGS_SIZE - (va - flags_va)) {
+        ++h->flags_reads;
+        return !h->deny_flags && mp_image_read(&h->image, va, out, n);
+    }
     return mp_clockpage_read(&h->clock, va, out, n);
 }
 
-/* Only the private stack is writable. No image data is accessible to
- * the guest in this prefix (getDyldMH computes an address, not a load). */
+/* Only the private stack is writable, not the reference image. */
 static int write_guest(void *opaque, uint64_t va, uint8_t *in, size_t n) {
     harness *h = opaque;
     if (!in_stack(va, n)) return 0;
@@ -68,18 +78,30 @@ static int write_guest(void *opaque, uint64_t va, uint8_t *in, size_t n) {
 }
 
 static int check(uint64_t slide, uint64_t supplied_timestamp, unsigned skew,
-                 trace_mode mode, int clock_changes) {
-    harness h = {.mode = mode};
+                 trace_mode mode, int clock_changes, int cache_bit, int deny_flags) {
+    harness h = {.mode = mode, .cache_bit = cache_bit, .deny_flags = deny_flags};
+    uint8_t *controlled = NULL;
+    const uint8_t *file = source_image;
     mp_startup_t args;
     int pass = 0;
     uint64_t detail = 0;
 #define EXPECT(condition) do { if (!(condition)) { \
     fprintf(stderr, "source prefix: line %d, slide 0x%" PRIx64 \
-            ", mode %d, %s, sp+%u, detail 0x%" PRIx64 " failed: %s\n", \
-            __LINE__, slide, (int)mode, supplied_timestamp ? "supplied" : "clock", \
+            ", trace %d, cache flag %d, %s, sp+%u, detail 0x%" PRIx64 " failed: %s\n", \
+            __LINE__, slide, (int)mode, cache_bit, supplied_timestamp ? "supplied" : "clock", \
             skew, detail, #condition); goto close; } } while (0)
 
-    EXPECT(mp_image_open(&h.image, source_image, sizeof(source_image), slide));
+    const size_t flag_byte = HEADER_FLAGS + HEADER_FLAGS_SIZE - 1;
+    EXPECT(sizeof(source_image) > flag_byte && !(source_image[flag_byte] & 0x80));
+    if (cache_bit == 1) {
+        /* Single-bit control only. It is not a genuine shared-cache image. */
+        controlled = malloc(sizeof(source_image));
+        EXPECT(controlled);
+        memcpy(controlled, source_image, sizeof(source_image));
+        controlled[flag_byte] |= 0x80;
+        file = controlled;
+    }
+    EXPECT(mp_image_open(&h.image, file, sizeof(source_image), slide));
     EXPECT(h.image.filetype == MP_IMAGE_EXECUTE && !h.image.dependency_count &&
            !h.image.chained.size && !h.image.rebase.size && !h.image.bind.size &&
            h.image.text_addr == h.image.entry && h.image.text_size >= 4 * FIRST_INSN);
@@ -129,7 +151,11 @@ static int check(uint64_t slide, uint64_t supplied_timestamp, unsigned skew,
                                                   write_guest, &h);
         mp_darwin_trap trap;
         detail = c.pc;
-        EXPECT(stop == MP_CPU_SVC);
+        if (deny_flags && stop == MP_CPU_FAULT) {
+            EXPECT(h.flags_reads == 1);
+            goto stopped;
+        }
+        EXPECT(stop == MP_CPU_SVC && !(deny_flags && h.flags_reads));
         EXPECT(mp_darwin_decode(&c, stop, fetch, &h, &trap));
         detail = trap.raw_x16;
         switch (trap.raw_x16) {
@@ -147,44 +173,65 @@ static int check(uint64_t slide, uint64_t supplied_timestamp, unsigned skew,
             EXPECT(mp_bootsvc_handle(&h.trace, &c, stop, fetch, write_guest, &h, &trap) ==
                    MP_DARWIN_RESUME);
             break;
-        case SOURCE_STOP: /* Exact start prefix reached its next call boundary. */
-            EXPECT(c.x[0] == args.sp && c.x[1] == PREVIOUS_IMAGE &&
+        case SOURCE_REBASE: /* Actual cache check chose the on-disk path. */
+            EXPECT(cache_bit == 0 && c.x[0] == h.image.base);
+            goto stopped;
+        case SOURCE_STOP:
+            EXPECT(cache_bit != 0 && c.x[0] == args.sp && c.x[1] == PREVIOUS_IMAGE &&
                    c.x[2] == CACHE_IMAGE && c.x[3] == supplied_timestamp);
             EXPECT(c.x[4] == (supplied_timestamp ? supplied_timestamp :
                              h.clock.absolute + h.clock.sleep) && c.x[5] == h.image.base);
-            EXPECT(h.nsamples == (supplied_timestamp ? 0u : clock_changes ? 2u : 1u) &&
-                   h.status_reads == (mode == QUIET ? 1u : 2u) &&
-                   h.markers == (mode == TRACED ? 1u : 0u) &&
-                   h.trace.count == h.markers && !h.trace.dropped);
-            if (h.markers)
-                EXPECT(h.trace.events[0].code == TRACE_ID &&
-                       h.trace.events[0].ticks == h.clock.absolute);
-            pass = 1;
-            goto close;
+            goto stopped;
         default:
             EXPECT(0 && "unexpected trace or instruction boundary");
         }
     }
     EXPECT(0 && "ran out of guest events");
+stopped:
+    EXPECT(h.flags_reads == (cache_bit >= 0 ? 1u : 0u));
+    EXPECT(h.nsamples == (supplied_timestamp ? 0u : clock_changes ? 2u : 1u) &&
+           h.status_reads == (mode == QUIET ? 1u : 2u) &&
+           h.markers == (mode == TRACED ? 1u : 0u) &&
+           h.trace.count == h.markers && !h.trace.dropped);
+    if (h.markers)
+        EXPECT(h.trace.events[0].code == TRACE_ID && h.trace.events[0].ticks == h.clock.absolute);
+    pass = 1;
 close:
     mp_image_close(&h.image);
+    free(controlled);
     return pass;
 #undef EXPECT
 }
 
 int main(void) {
-    unsigned cases = 0;
+#ifdef MP_SOURCE_CACHE_PROBE
+    const int first = 0, last = 1;
+#else
+    const int first = -1, last = -1;
+#endif
+    unsigned cases = 0, refusals = 0;
     for (unsigned i = 0; i < 2; ++i) {
         const uint64_t slide = i ? UINT64_C(0x22540000) : UINT64_C(0x12600000);
-        for (unsigned skew = 0; skew <= 8; skew += 8)
-            for (int mode = QUIET; mode <= TRACE_THEN_QUIET; ++mode) {
-                if (!check(slide, 0, skew, (trace_mode)mode, 0) ||
-                    !check(slide, USER_TICKS, skew, (trace_mode)mode, 0) ||
-                    !check(slide, 0, skew, (trace_mode)mode, 1)) return 1;
-                cases += 3;
+        for (int cache = first; cache <= last; ++cache) {
+            if (cache >= 0) {
+                if (!check(slide, 0, 0, QUIET, 0, cache, 1)) return 1;
+                ++refusals;
             }
+            for (unsigned skew = 0; skew <= 8; skew += 8)
+                for (int mode = QUIET; mode <= TRACE_THEN_QUIET; ++mode) {
+                    if (!check(slide, 0, skew, (trace_mode)mode, 0, cache, 0) ||
+                        !check(slide, USER_TICKS, skew, (trace_mode)mode, 0, cache, 0) ||
+                        !check(slide, 0, skew, (trace_mode)mode, 1, cache, 0)) return 1;
+                    cases += 3;
+                }
+        }
     }
-    printf("PASS: Apple public source-prefix startup, %u guest stops before inDyldCache; "
-           "no shipping macOS or device execution\n", cases);
+    if (refusals)
+        printf("PASS: Apple public source cache classification, %u guest stops before "
+               "rebase/metrics; %u refused flag reads; no actual shared cache or device\n",
+               cases, refusals);
+    else
+        printf("PASS: Apple public source-prefix startup, %u guest stops before inDyldCache; "
+               "no shipping macOS or device execution\n", cases);
     return 0;
 }

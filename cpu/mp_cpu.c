@@ -11,7 +11,7 @@ enum opcode {
     BRANCH, COMPARE_BRANCH, RETURN, SERVICE, UNKNOWN,
     TRANSFER, CALL, SUB_FLAGS, SUB_FLAGS_REG, COND_BRANCH, PC_RELATIVE, BRANCH_REG, CALL_REG,
     READ_TPIDR, WRITE_TPIDR, READ_TPIDRRO, TRANSFER_PAIR, TRANSFER_IMM9, LDRB_REG,
-    TEST_BRANCH, LOGICAL_IMM
+    TEST_BRANCH, LOGICAL_IMM, LDR_LITERAL_W
 };
 enum { BLOCK_LIMIT = 64, ZERO = 31, TEMP = 9, RHS = 10 };
 
@@ -230,6 +230,8 @@ static enum opcode decode_mapped(uint32_t w)
     if ((w & 0xffffffe0u) == 0xd53bd040u) return READ_TPIDR;
     if ((w & 0xffffffe0u) == 0xd51bd040u) return WRITE_TPIDR;
     if ((w & 0xffffffe0u) == 0xd53bd060u) return READ_TPIDRRO;
+    /* LDR Wt, literal only. X, sign-extending, SIMD and prefetch stay out. */
+    if ((w & 0xff000000u) == 0x18000000u) return LDR_LITERAL_W;
     if ((w & 0x3f800000u) == 0x39000000u) return TRANSFER;
     /* Scalar LDRB (register) only. Require option<1>; sub-word index
        extensions, STRB, sign-extending loads and atomics stay out. */
@@ -479,6 +481,19 @@ mp_cpu_stop mp_cpu_run_mapped_with_backend(mp_cpu *cpu, size_t budget,
                 /* ADRP always uses 4 KiB pages, independent of guest VM granularity. */
                 if (d != ZERO) cpu->x[d] = (w >> 31)
                     ? (pc & ~UINT64_C(4095)) + (delta << 12) : pc + delta;
+                break;
+            }
+            case LDR_LITERAL_W: {
+                /* Use the current instruction address, not next PC. A literal
+                 * is a data read even if it happens to be inside __TEXT. */
+                const uint64_t delta = displacement((w >> 5) & 0x7ffffu, 19);
+                const uint64_t address = pc + delta;
+                uint8_t data[4] = {0};
+                if (((delta >> 63) ? address > pc : address < pc) ||
+                    address > UINT64_MAX - (sizeof(data) - 1) ||
+                    !read || read(context, address, data, sizeof data) != 1)
+                    return MP_CPU_FAULT;
+                if ((w & 31) != ZERO) cpu->x[w & 31] = read_word(data);
                 break;
             }
             case TRANSFER:

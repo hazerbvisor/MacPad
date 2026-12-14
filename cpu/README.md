@@ -62,6 +62,13 @@ and retain the state and context on yields. The mapped interpreter adds:
   can be SP and the index can be ZR. This checked model faults on address
   wrap, treating LSL as an unsigned index and SXTX as signed. No register
   writeback, sign-extending load, other width or indexed store is enabled.
+- Scalar W LDR literal, observed in the [public dyld C reference](../tests/dyld-source-prefix/).
+  Its signed 19-bit displacement is scaled by four from the current PC.
+  One checked 4-byte data read zero-extends into Wt; WZR discards the
+  value but still requires read permission. The data read never borrows
+  instruction-fetch permission. No host reads or JIT emission are added.
+  It leaves state unchanged on fault. X, LDRSW, SIMD and PRFM literal forms
+  remain unsupported.
 - Integer LDUR/STUR and pre/post-indexed LDR/STR with signed byte offsets
   from −256 to +255, for 1-, 2-, 4- and 8-byte transfers. Loads zero-extend.
   Writeback is committed only after successful access. Register writeback

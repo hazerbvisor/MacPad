@@ -1,18 +1,25 @@
 #!/bin/sh
 # Opt-in/local only. Never passes shipping files through a loader gate.
 set -eu
-if [ "$#" -ne 1 ] || [ ! -d "$1" ]; then
-    echo "usage: sh tests/dyld-source-prefix/test.sh PINNED_DYLD_SOURCE_DIRECTORY" >&2
+if [ "$#" -lt 1 ] || [ "$#" -gt 2 ] || [ ! -d "$1" ]; then
+    echo "usage: sh tests/dyld-source-prefix/test.sh PINNED_DYLD_SOURCE_DIRECTORY [PINNED_XNU_SOURCE_DIRECTORY]" >&2
     exit 2
 fi
 source=$(CDPATH='' cd "$1" && pwd)
+shift
+if [ "$#" -eq 1 ]; then
+    set -- "$(CDPATH='' cd "$1" && pwd)"
+    profile=-DMP_SOURCE_CACHE_PROBE
+else
+    profile=
+fi
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd)
 root=$(CDPATH='' cd "$here/../.." && pwd)
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 cd "$root"
 
-python3 -I -B "$here/generate.py" "$source" "$out"
+python3 -I -B "$here/generate.py" "$source" "$out" "$@"
 clang=${CLANG:-clang}
 ld=${LD64:-ld64.lld}
 target=arm64-apple-macos12.0
@@ -39,7 +46,7 @@ rows = (",".join(map(str, data[i:i + 32])) for i in range(0, len(data), 32))
 Path(sys.argv[2]).write_text("static const uint8_t source_image[] = {\n" + ",\n".join(rows) + "\n};\n")
 PY
 
-"${CC:-cc}" -I"$out" -std=c11 -Wall -Wextra -Werror -pedantic ${CFLAGS:--O2} \
+"${CC:-cc}" -I"$out" -std=c11 -Wall -Wextra -Werror -pedantic $profile ${CFLAGS:--O2} \
     "$here/check.c" startup/mp_startup.c guestargs/mp_entry.c image/mp_image.c \
     cpu/mp_cpu.c darwinabi/mp_darwin.c clockpage/mp_clockpage.c bootsvc/mp_bootsvc.c \
     -o "$out/check"

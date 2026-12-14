@@ -875,6 +875,85 @@ static void check_faults(void)
     assert(m.writes == 1 && m.reads == 1);
 }
 
+static uint32_t ldr_literal_w(int32_t displacement, unsigned wt)
+{
+    assert(!(displacement % 4) && displacement >= -1048576 && displacement <= 1048572);
+    return 0x18000000u | (((uint32_t)(displacement / 4) & 0x7ffffu) << 5) | wt;
+}
+
+static int partial_literal_read(void *ctx, uint64_t address, uint8_t *bytes, size_t n)
+{
+    memory *m = ctx;
+    assert(address == DATA + 60 && n == 4);
+    ++m->reads;
+    /* The first three bytes are mapped, but not the last. Not success. */
+    memset(bytes, 0x5a, 3);
+    return -1;
+}
+
+static void check_literal_w(void)
+{
+    const int32_t delta[] = {-1048576, -12, -4, 0, 4, 12, 1048572};
+    for (size_t i = 0; i < WORDS(delta); ++i) {
+        for (unsigned wt = 0; wt <= 31; ++wt) {
+            uint32_t word = ldr_literal_w(delta[i], wt);
+            memory m = fixture(&word, 1);
+            m.text = DATA - (uint64_t)(int64_t)delta[i];
+            m.data[0] = 0x98;
+            m.data[1] = 0xba;
+            m.data[2] = 0xdc;
+            m.data[3] = 0xfe;
+            /* SP alignment is irrelevant to this PC-relative instruction. */
+            mp_cpu c = {.pc = m.text, .sp = DATA + 3, .nzcv = 0xa0000000,
+                        .tpidr_el0 = 0x1234, .tpidrro_el0 = 0x5678};
+            for (unsigned j = 0; j < 31; ++j) c.x[j] = UINT64_MAX - j;
+            assert(run(&c, &m, 1) == MP_CPU_LIMIT && c.pc == m.text + 4);
+            for (unsigned j = 0; j < 31; ++j)
+                assert(c.x[j] == (j == wt ? UINT64_C(0xfedcba98) : UINT64_MAX - j));
+            assert(c.sp == DATA + 3 && c.nzcv == 0xa0000000 &&
+                   c.tpidr_el0 == 0x1234 && c.tpidrro_el0 == 0x5678);
+            assert(m.fetches == 1 && m.reads == 1 && !m.writes);
+        }
+    }
+    /* Denial updates no register, flag or PC, including a WZR load. */
+    for (unsigned wt = 30; wt <= 31; ++wt) {
+        uint32_t word = ldr_literal_w(-12, wt);
+        memory m = fixture(&word, 1);
+        m.text = DATA + 72;
+        mp_cpu c = {.pc = m.text, .sp = DATA + 3, .nzcv = 0xe0000000};
+        c.x[30] = UINT64_MAX;
+        assert(mp_cpu_run_mapped(&c, 1, fetch, partial_literal_read, store, &m) == MP_CPU_FAULT);
+        assert(c.pc == m.text && c.x[30] == UINT64_MAX && c.nzcv == 0xe0000000 &&
+               c.sp == DATA + 3 && m.reads == 1 && !m.writes);
+        assert(mp_cpu_run_mapped(&c, 1, fetch, NULL, store, &m) == MP_CPU_FAULT);
+        assert(c.pc == m.text && c.x[30] == UINT64_MAX && m.reads == 1 && !m.writes);
+        m.text = c.pc = DATA - 8; /* Ordinary callback rejects before the data map. */
+        assert(run(&c, &m, 1) == MP_CPU_FAULT && c.pc == m.text && m.reads == 2 &&
+               c.x[30] == UINT64_MAX && !m.writes);
+    }
+    const uint64_t wrap[] = {0, UINT64_MAX - 7};
+    const int32_t bad_delta[] = {-4, 8};
+    for (size_t i = 0; i < WORDS(wrap); ++i) {
+        uint32_t word = ldr_literal_w(bad_delta[i], 8);
+        memory m = fixture(&word, 1);
+        m.text = wrap[i];
+        mp_cpu c = {.pc = m.text};
+        c.x[8] = 42;
+        assert(run(&c, &m, 1) == MP_CPU_FAULT && m.fetches == 1 &&
+               c.pc == m.text && c.x[8] == 42 && !m.reads && !m.writes);
+    }
+    const uint32_t unsupported[] = {
+        0x58000000, 0x98000000, 0xd8000000, /* LDR X, LDRSW, PRFM literals */
+        0x1c000000, 0x5c000000, 0x9c000000  /* LDR S, D, Q literals */
+    };
+    memory m = fixture(unsupported, WORDS(unsupported));
+    for (size_t i = 0; i < m.count; ++i) {
+        mp_cpu c = {.pc = m.text + i * 4};
+        assert(run(&c, &m, 1) == MP_CPU_UNSUPPORTED && c.pc == m.text + i * 4 &&
+               !m.reads && !m.writes);
+    }
+}
+
 static void check_legacy(void)
 {
     const uint32_t extended[] = {
@@ -883,7 +962,7 @@ static void check_legacy(void)
         0xa9bf7bfd, 0xa8c17bfd, 0x29be07e0, 0x28c20fe2,
         0xf81f0ffe, 0xf84107fe, 0xf8000084, 0xf8400084,
         0x36000040, 0xb7fc0000, 0x12000000, 0x927cec1f, 0xb2704fe8, 0x3200001f,
-        0xeb0103e2, 0x6b1f005f, 0xeb09015f
+        0xeb0103e2, 0x6b1f005f, 0xeb09015f, 0x18ffdca8
     };
     mp_cpu c = {.pc = TEXT};
     for (size_t i = 0; i < WORDS(extended); ++i) {
@@ -1466,10 +1545,11 @@ int main(int argc, char **argv)
     check_pairs();
     check_pair_faults();
     check_faults();
+    check_literal_w();
     check_legacy();
     check_logical_backend();
     check_mapped_backend();
     check_lookahead();
-    puts("CPU mapped: calls, stacks, widths, signed offsets and writeback, immediate/register flags, AND/ORR masks, bit branches, addressing, thread pointers, W/X pairs, faults, legacy, backend parity passed");
+    puts("CPU mapped: calls, stacks, widths, W literals, signed offsets and writeback, immediate/register flags, AND/ORR masks, bit branches, addressing, thread pointers, W/X pairs, faults, legacy, backend parity passed");
     return 0;
 }
