@@ -10,7 +10,11 @@ _mp_cache_probe:
     sub sp, sp, #1024
 .ifdef MP_CACHE_LINK
     // Caller already observed the miss and verified no copyout.
+.ifdef MP_CACHE_RESTART
+    str x4, [sp, #8]              // launch timestamp (nonreturning variant)
+.else
     str x30, [sp, #8]
+.endif
 .else
     mov x0, sp
     mov x16, #294
@@ -204,6 +208,34 @@ check_header:
 .endif
     ldr x12, [x9, #128]
     add x12, x12, x11
+.ifdef MP_CACHE_RESTART
+    // Find both LC_UUIDs, rather than assuming their command order.
+    adrp x19, ___dso_handle@PAGE
+    add x19, x19, ___dso_handle@PAGEOFF
+    mov x0, x19
+    bl LfindID
+    cbz x0, failure
+    ldp x26, x27, [x0]
+    ldr x0, [x9, #120]
+    add x0, x0, x11
+    bl LfindID
+    cbz x0, failure
+    ldp x20, x21, [x0]
+    cmp x20, x26
+    b.ne failure
+    cmp x21, x27
+    b.ne failure
+
+    // Original startup frame, disk header, cache base, entry and clock.
+    add x0, sp, #1024
+    add x0, x0, #8, lsl #12
+    mov x1, x19
+    mov x2, x9
+    mov x3, x12
+    ldr x4, [sp, #8]
+    mov sp, x0
+    br x3
+.else
 .ifdef MP_CACHE_LINK
     blr x12                     // linked fixture: return to finish the loader
     ldr x30, [sp, #8]
@@ -215,11 +247,52 @@ check_header:
     add sp, sp, #8, lsl #12
     br x12                       // cachemap/probe.s: restart
 .endif
+.endif  // MP_CACHE_RESTART
 failure:
+.ifdef MP_CACHE_RESTART
+    mov x30, #0
+.endif
     mov x0, #64
     add sp, sp, #1024
     add sp, sp, #8, lsl #12
     ret
+.ifdef MP_CACHE_RESTART
+LfindID:
+    ldp w5, w6, [x0, #16]
+    cbz w5, LnoID
+    cmp w5, #16
+    b.hi LnoID
+    cmp w6, #992
+    b.hi LnoID
+    add x7, x0, #32
+    mov x0, #0
+Lcmd:
+    cmp x6, #8
+    b.lo LnoID
+    ldp w13, w14, [x7]
+    cmp x14, #8
+    b.lo LnoID
+    cmp x14, x6
+    b.hi LnoID
+    and x15, x14, #7
+    cbnz x15, LnoID
+    cmp w13, #0x1b
+    b.ne Lcontinue
+    cmp w14, #24
+    b.ne LnoID
+    cbnz x0, LnoID
+    add x0, x7, #8
+Lcontinue:
+    add x7, x7, x14
+    sub x6, x6, x14
+    sub x5, x5, #1
+    cbnz x5, Lcmd
+    cbnz x6, LnoID
+    ret
+LnoID:
+    mov x0, #0
+    ret
+.endif
 .p2align 3
 .ifdef MP_CACHE_CONFIG
 Lconfig:

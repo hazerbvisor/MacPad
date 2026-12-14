@@ -35,13 +35,17 @@ typedef struct {
 #ifdef MP_BOOTROUTE_CACHE_TEST
     /* Only the linked synthetic cache test opts in. Compile all TUs alike. */
     const mp_cachemap_pin *cache_pin;
+    /* Optional nonreturning fixture: independently assembled disk loader,
+     * exact bytes, stable and disjoint for the whole run. Requires a
+     * configured pinned map. Leave zero for the original call/return. */
+    mp_cachemeta_file restart_reference;
 #endif
 } mp_bootroute_config;
 
 typedef enum {
     MP_ROUTE_LIMIT, MP_ROUTE_RESUME, MP_ROUTE_HANDOFF, /* resumable events */
 #ifdef MP_BOOTROUTE_CACHE_TEST
-    MP_ROUTE_CACHE_CALL, MP_ROUTE_CACHE_RETURN, /* also resumable */
+    MP_ROUTE_CACHE_CALL, MP_ROUTE_CACHE_RETURN, MP_ROUTE_CACHE_RESTART, /* also resumable */
 #endif
     MP_ROUTE_EXITED, MP_ROUTE_BAD_SERVICE, MP_ROUTE_UNSUPPORTED_SERVICE,
     MP_ROUTE_BAD_HANDOFF, MP_ROUTE_FAULT, MP_ROUTE_UNSUPPORTED_INSN, MP_ROUTE_RETURN
@@ -80,7 +84,8 @@ typedef struct {
     struct {
         mp_cachemap *map;
         mp_cachemap_info info;
-        enum { MP_CACHE_EMPTY, MP_CACHE_READY, MP_CACHE_ACTIVE, MP_CACHE_RETURNED } phase;
+        enum { MP_CACHE_EMPTY, MP_CACHE_READY, MP_CACHE_ACTIVE, MP_CACHE_RETURNED,
+               MP_CACHE_RESTARTED } phase;
         uint64_t from, link, sp;
         uint32_t word;
     } cache;

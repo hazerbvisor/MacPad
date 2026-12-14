@@ -2,6 +2,7 @@
 // Read the caller's guest stack, not LC_MAIN argument registers. Use only
 // bounded reads of the expected strings, including the last NUL of each.
 .text
+.ifndef MP_CACHE_ENTRY
 .p2align 10
 .ifdef MP_COMBINED
 .globl _mp_walk
@@ -104,20 +105,30 @@ _mp_start:
     cbnz x0, Lbad
 .endif
 .ifdef MP_COMBINED
+.ifdef MP_CACHE_RESTART
+    str x19, [sp, #-16]!       // preserve the initial continuous timestamp
+.endif
     bl _mp_rebase              // same loader, same stack, no host continuation
     movz x30, #0
     cmp w0, #42
     b.ne Lbad
 .endif
+.ifdef MP_CACHE_RESTART
+    ldr x4, [sp], #16
+    b _mp_cache_probe          // sealed disk code, no continuation here
+.else
     b Lscan
+.endif
 .else
     movz w0, #42
     ret
 .endif
+.endif  // !MP_CACHE_ENTRY
 Lbad:
     movz w0, #64
     ret
 
+.ifndef MP_CACHE_RESTART
 .ifdef MP_TRANSFER
 Lscan:
     // Find the app's LC_MAIN, never an entry address supplied in a register.
@@ -189,3 +200,4 @@ Ladvance:
     add x3, sp, #56
     br x17
 .endif
+.endif  // !MP_CACHE_RESTART

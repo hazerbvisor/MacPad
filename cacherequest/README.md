@@ -7,9 +7,9 @@ sh cacherequest/test.sh --qemu      # offline ARM64 emitter replay
 ```
 
 This **isolated** plain ARM64 fixture connects [virtual files](../darwinfiles/)
-to the [private cache map](../cachemap/). Only the [opt-in linked
-test](../tests/bootcache/) enables the corresponding bootroute service.
-Neither test maps host pages or runs any Apple binary. The original guest
+to the [private cache map](../cachemap/). Only the opt-in [call](../tests/bootcache/)
+and [restart](../tests/bootrestart/) tests enable that bootroute service.
+No test maps host pages or runs any Apple binary. The original guest
 and the synthetic three-member data set are both built from source.
 
 ## What happens inside this guest

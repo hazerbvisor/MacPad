@@ -43,6 +43,15 @@ int mp_bootroute_open(mp_bootroute *r, const mp_bootroute_config *c) {
     if (!c || !c->loader || !c->app || !c->loader->file || !c->app->file)
         return 0;
 #ifdef MP_BOOTROUTE_CACHE_TEST
+    const mp_cachemeta_file ref = c->restart_reference;
+    if (ref.bytes || ref.size) {
+        const uintptr_t a = (uintptr_t)c->loader->file, b = (uintptr_t)ref.bytes;
+        if (!ref.bytes || !ref.size || ref.size != c->loader->size || !c->cache_pin ||
+            !c->cache_pin->config_reference.bytes ||
+            c->cache_pin->config_reference.size != MP_CACHEMAP_CONFIG_BYTES ||
+            (a < b ? b-a : a-b) < ref.size ||
+            memcmp(c->loader->file, ref.bytes, ref.size)) return 0;
+    }
     if (c->cache_pin && (!c->file_directory || !c->file_count ||
         c->cache_pin->count != c->file_count || c->cache_pin->start != c->empty_base ||
         c->cache_pin->size != c->empty_size)) return 0;
@@ -99,8 +108,9 @@ static int fetch(void *ctx, uint64_t addr, uint8_t *dst, size_t n) {
     mp_bootroute *r = ctx;
     mp_image *active = r->entered ? r->config.app : r->config.loader;
 #ifdef MP_BOOTROUTE_CACHE_TEST
-    if (r->cache.phase == MP_CACHE_READY || r->cache.phase == MP_CACHE_ACTIVE) {
-        const int ok = r->cache.phase == MP_CACHE_ACTIVE ?
+    if (!r->entered && (r->cache.phase == MP_CACHE_READY ||
+        r->cache.phase == MP_CACHE_ACTIVE || r->cache.phase == MP_CACHE_RESTARTED)) {
+        const int ok = r->cache.phase != MP_CACHE_READY ?
             mp_cachemap_fetch(r->cache.map, addr, dst, n) : mp_image_fetch(active, addr, dst, n);
         if (!ok || n != 4) return deny(r, MP_ROUTE_FETCH, addr, n);
         /* Lookahead may record a word but must never change the active map.
@@ -125,6 +135,18 @@ static uint8_t *stack_span(mp_bootroute *r, uint64_t addr, size_t n) {
 static int read_guest(void *ctx, uint64_t addr, uint8_t *dst, size_t n) {
     mp_bootroute *r = ctx;
 #ifdef MP_BOOTROUTE_CACHE_TEST
+    if (!r->entered && r->cache.phase == MP_CACHE_RESTARTED) {
+        /* This original cached entry only consumes the startup vector and
+         * the app's first header page. No reads of disk code or old stack. */
+        const uint64_t sp = r->config.sp, base = r->config.app->base;
+        if (addr >= sp && addr - sp < 72 && n <= 72 - (addr - sp)) {
+            uint8_t *p = stack_span(r, addr, n);
+            if (p) { memcpy(dst, p, n); return 1; }
+        }
+        if (addr >= base && addr - base < 16384 && n <= 16384 - (addr - base) &&
+            mp_image_read(r->config.app, addr, dst, n)) return 1;
+        return mp_cachemap_read(r->cache.map, addr, dst, n) || deny(r, MP_ROUTE_READ, addr, n);
+    }
     if (r->cache.phase == MP_CACHE_ACTIVE)
         return mp_cachemap_read(r->cache.map, addr, dst, n) || deny(r, MP_ROUTE_READ, addr, n);
     if (r->cache.phase == MP_CACHE_READY && mp_cachemap_read(r->cache.map, addr, dst, n))
@@ -142,6 +164,8 @@ static int read_guest(void *ctx, uint64_t addr, uint8_t *dst, size_t n) {
 static int write_guest(void *ctx, uint64_t addr, uint8_t *src, size_t n) {
     mp_bootroute *r = ctx;
 #ifdef MP_BOOTROUTE_CACHE_TEST
+    if (!r->entered && r->cache.phase == MP_CACHE_RESTARTED)
+        return deny(r, MP_ROUTE_WRITE, addr, n);
     if (r->cache.phase == MP_CACHE_ACTIVE)
         return mp_cachemap_write(r->cache.map, addr, src, n) || deny(r, MP_ROUTE_WRITE, addr, n);
 #endif
@@ -200,14 +224,32 @@ static mp_darwin_result unsupported(mp_bootroute *r) {
            MP_DARWIN_UNSUPPORTED : MP_DARWIN_INVALID;
 }
 
-/* Only the first boundary into the exact pinned entry, via a real BLR
- * from loader text, can activate the cache. A RET must restore that link
- * and leave the guest stack intact. Neither event sets PC, LR or X0. */
+/* Only the retired branch into the exact pinned entry can activate a
+ * cache. Call mode requires BLR and a matching RET; restart mode requires
+ * BR X3 and never returns to disk. Neither mode assigns PC, LR or X0. */
 static int cache_boundary(mp_bootroute *r) {
     const mp_cpu *cpu = &r->cpu;
     const uint32_t w = r->cache.word;
     unsigned reg = (w >> 5) & 31;
     uint8_t bytes[4];
+    if (r->config.restart_reference.bytes) {
+        /* A distinct contract: no BLR, no return to the disk image. Check
+         * the guest-produced ABI values before switching the fetch view.
+         * A label or matching UUID is not a substitute for either pin. */
+        const mp_bootroute_config *c = &r->config;
+        mp_entry_t entry;
+        if (r->cache.phase != MP_CACHE_READY || w != UINT32_C(0xd61f0060) ||
+            !r->cache.info.config_va || !r->protection.seal_pc || !c->loader->sealed ||
+            !r->ports.self.port || !r->ports.reply.port || !frame(c, &entry) ||
+            cpu->sp != entry.args.sp || cpu->x[0] != cpu->sp || cpu->x[1] != c->loader->base ||
+            cpu->x[2] != r->cache.info.start || cpu->x[3] != cpu->pc ||
+            cpu->pc != r->cache.info.loader.entry_va || cpu->x[4] != c->absolute + c->sleep ||
+            memcmp(c->loader->uuid, c->cache_pin->bootstrap.image_uuid, 16) ||
+            !mp_cachemap_fetch(r->cache.map, cpu->pc, bytes, 4)) return 0;
+        r->cache.phase = MP_CACHE_RESTARTED;
+        r->event = (mp_bootroute_event){ .reason = MP_ROUTE_CACHE_RESTART, .pc = cpu->pc };
+        return 1;
+    }
     if (r->cache.phase == MP_CACHE_READY && cpu->pc == r->cache.info.loader.entry_va &&
         (w & UINT32_C(0xfffffc1f)) == UINT32_C(0xd63f0000) && reg < 30 &&
         cpu->x[reg] == cpu->pc && cpu->x[30] == r->cache.from + 4 &&
@@ -252,7 +294,16 @@ static mp_darwin_result service(mp_bootroute *r) {
         return mp_darwin_handle(&r->process, cpu, MP_CPU_SVC, fetch, read_guest, r, trap);
 #ifdef MP_BOOTROUTE_CACHE_TEST
     if (r->config.cache_pin) {
-        if (r->cache.phase == MP_CACHE_ACTIVE) return unsupported(r);
+        if (r->cache.phase == MP_CACHE_ACTIVE || r->cache.phase == MP_CACHE_RESTARTED)
+            return unsupported(r);
+        if (r->config.restart_reference.bytes) {
+            /* The disk loader seals itself after the empty query, before
+             * guest cache file I/O. No service can continue after restart. */
+            if (cpu->x[16] == 74 && (!r->cache_miss || r->cache.map || r->protection.seal_pc))
+                return unsupported(r);
+            if (r->cache_miss && !r->protection.seal_pc && cpu->x[16] != 74) return unsupported(r);
+        } else if (cpu->x[16] == 74 && r->cache.phase != MP_CACHE_RETURNED)
+            return unsupported(r);
         if (cpu->x[16] == 536 && r->cache_miss)
             return mp_cacherequest_handle(&r->cache.map, r->config.cache_pin,
                                           &r->services, &r->files, r->process.pid,
@@ -270,7 +321,6 @@ static mp_darwin_result service(mp_bootroute *r) {
             }
             return status;
         }
-        if (cpu->x[16] == 74 && r->cache.phase != MP_CACHE_RETURNED) return unsupported(r);
     }
 #endif
     /* Select once by the full register. The selected service independently
@@ -306,7 +356,12 @@ static int accept_handoff(mp_bootroute *r) {
     uint8_t word[4];
     const mp_cpu *c = &r->cpu;
 #ifdef MP_BOOTROUTE_CACHE_TEST
-    if (r->config.cache_pin && r->cache.phase != MP_CACHE_RETURNED) return 0;
+    if (r->config.restart_reference.bytes) {
+        const unsigned reg = (r->cache.word >> 5) & 31;
+        if (r->cache.phase != MP_CACHE_RESTARTED ||
+            (r->cache.word & UINT32_C(0xfffffc1f)) != UINT32_C(0xd61f0000) ||
+            reg >= 31 || c->x[reg] != c->pc) return 0;
+    } else if (r->config.cache_pin && r->cache.phase != MP_CACHE_RETURNED) return 0;
 #endif
     return r->ports.self.port && r->ports.reply.port && r->protection.seal_pc &&
            r->config.loader->sealed && frame(&r->config, &entry) &&

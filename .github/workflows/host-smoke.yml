@@ -92,6 +92,7 @@ jobs:
           sh tools/test.sh build/dynamic/mp-probe build/dynamic/libMacPadProbe.dylib build/dyld-start/mp-dyld
           CC=clang CFLAGS='-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer' sh tests/bootcombined/test.sh
           CC=clang CFLAGS='-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer' sh tests/bootcache/test.sh
+          CC=clang CFLAGS='-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer' sh tests/bootrestart/test.sh
       - name: Verify the full native test refuses a non-native host
         shell: bash
         run: |

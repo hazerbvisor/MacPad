@@ -10,7 +10,7 @@ fixtures, plus a C11 compiler for the host. The optional replay uses
 `AARCH64_CC` and `QEMU`, as in [cacherequest](../../cacherequest/).
 There is no Apple binary, host executable mapping or iPad capability grant.
 
-Only this test compiles **every** translation unit with
+This and the [restart test](../bootrestart/) compile **every** translation unit with
 `MP_BOOTROUTE_CACHE_TEST`. Do not mix object files built with different
 flags. The ordinary [bootstrap router](../../bootroute/) does not contain
 these cache call gates or service 536. No fixture broadens the loader's
