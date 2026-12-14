@@ -90,3 +90,15 @@ against partially rebased data.
 
 No real loader, host signing key, platform entitlement or native execution
 is involved. A fixture pass is not a macOS boot.
+
+### Opt-in guest read-only transition
+
+`sh fixtures/arm64e/build-loader.sh build/seal7 --self-seal7` selects a
+separate, code-pinned continuation. Before any stores the guest checks
+`SG_READ_ONLY` on `__DATA_CONST`. After the same five stores it reads
+the checked segment's address and size from the mapped command and issues
+`svc #0x80` for a guest-only read-only request (X16=74, X2=1). It requires
+carry cleared and X0=X1=0, then rereads all five words. Here success is
+**not** a return: the deliberate sixth store at +0x14d8 must fault with
+X0=42 and leave the first slot unchanged. If that store retires the guest
+returns 64. An earlier fault is not evidence of successful protection.

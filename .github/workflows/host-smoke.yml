@@ -42,6 +42,11 @@ jobs:
             *) sh fixtures/arm64e/build-loader.sh build/arm64e-self-rebase7 --self-rebase7 ;;
           esac
           sh tests/selfrebase7/test.sh build/arm64e-self-rebase7/mp-arm64e-loader
+          case "$(xcodebuild -version | head -n 1)" in
+            "Xcode 26."*) MACPAD_LD_CLASSIC=1 sh fixtures/arm64e/build-loader.sh build/arm64e-self-seal7 --self-seal7 ;;
+            *) sh fixtures/arm64e/build-loader.sh build/arm64e-self-seal7 --self-seal7 ;;
+          esac
+          sh tests/selfrebase7/test.sh build/arm64e-self-seal7/mp-arm64e-loader --self-seal7
       - name: Verify statically translated ARM64 blocks and dispatch
         if: runner.os == 'macOS' && runner.arch == 'ARM64'
         run: |

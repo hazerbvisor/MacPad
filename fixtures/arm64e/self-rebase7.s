@@ -105,6 +105,15 @@ Lonepage:
     cmp w13, #6
     b.eq Lnext
 Ldata:
+.ifdef MP_SELF_SEAL
+    cmp w13, #2
+    b.ne LnotConst
+    ldr w2, [x10, #68]          // only __DATA_CONST has SG_READ_ONLY
+    cmp w2, #16
+    b.ne Lbad
+    mov x29, x10                // validated, immutable segment command
+LnotConst:
+.endif
     ldp w2, w4, [x10, #56]      // maximum and initial permissions: RW
     cmp w2, #3
     b.ne Lbad
@@ -246,6 +255,23 @@ Ladvance:
     str x26, [x21]
     str x27, [x22]
     str x28, [x23]
+.ifdef MP_SELF_SEAL
+    // Request exactly this segment's range. A supervised guest SVC must
+    // prove the writes and seal it; no host mprotect or syscall forwarding.
+    ldp x0, x1, [x29, #24]
+    add x0, x0, x9
+    cmp x0, x19
+    b.ne Lbad
+    cmp x1, #4, lsl #12
+    b.ne Lbad
+    movz x2, #1                 // PROT_READ
+    movz x16, #74               // guest BSD mprotect
+    cmp x0, #0                  // prime carry; handler must clear it
+    svc #0x80
+    b.cs Lbad
+    cbnz x0, Lbad
+    cbnz x1, Lbad
+.endif
     ldr x0, [x19]
     cmp x0, x24
     b.ne Lbad
@@ -262,7 +288,11 @@ Ladvance:
     cmp x0, x28
     b.ne Lbad
     mov w0, #42
+.ifdef MP_SELF_SEAL
+    str xzr, [x19]              // must fault; fall through to reject if not
+.else
     ret
+.endif
 Lbad:
     mov w0, #64
     ret

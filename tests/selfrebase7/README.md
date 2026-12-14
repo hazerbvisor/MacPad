@@ -36,3 +36,27 @@ locked first store, short budget, wrong keys, operand/signature corruption
 and access bounds. The guest and its PACIA adapter implement only this
 source-defined fixture, not arbitrary authenticated instructions, a system
 loader, host JIT, or macOS startup.
+
+## Guest-requested sealing
+
+```sh
+sh fixtures/arm64e/build-loader.sh build/seal7 --self-seal7
+sh tests/selfrebase7/test.sh build/seal7/mp-arm64e-loader --self-seal7
+```
+
+This uses a separate code pin. After the five stores the fixture reads the
+SG_READ_ONLY segment's range and requests guest BSD 74 via SVC #0x80.
+The witness uses [MacPad's trap decoder](../../darwinabi/) and the narrow
+[guestprotect policy](../../guestprotect/), not a host syscall or the
+format-2-only bootstrap mapping. Only the exact __DATA_CONST page can
+change. Both its current permission and ceiling drop from RW to R after
+rechecking store PCs and all five slid words. Success clears carry and
+X0/X1; the guest verifies that result and all five pointers, sets X0 to 42
+and deliberately attempts to zero its first pointer. Here the terminal
+instruction **must** be the denied STR, not a RET. The denied instruction
+is fetched but not retired; the decoder's SVC recheck is not a CPU fetch.
+
+The test rejects all one-bit changes to the full selector and arguments,
+a replay, the wrong stop or PC, missing guest-store witnesses, and each
+of five altered results. This is a supervised test guest, not a general
+Darwin service or an assertion about a system loader's startup sequence.

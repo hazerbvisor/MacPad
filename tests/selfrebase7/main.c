@@ -2,6 +2,7 @@
  * No public mapper, native code page, process, file or host key is exposed. */
 #include "bootloader/mp_bootloader.h"
 #include "cpu/mp_cpu.h"
+#include "darwinabi/mp_darwin.h"
 #include "guestauth/mp_guest_auth.h"
 #include "image/mp_image.h"
 #include "fixture.h"
@@ -17,7 +18,7 @@
 } } while (0)
 
 enum { PAGE = 0x4000, FIXUPS = 7 * PAGE, SLOTS = 5, BUDGET = 2048,
-       PAC0 = 0x141c, PAC1 = 0x1430, STORE = 0x1438 };
+       PAC1 = PAC0 + 20, STORE = PAC1 + 8, RW = MP_IMAGE_R | MP_IMAGE_W };
 static const MPGuestAuth guest = {
     UINT64_C(0x0123456789abcdef), UINT64_C(0x0fedcba987654321)
 };
@@ -27,7 +28,8 @@ typedef struct {
     mp_cpu cpu;
     uint64_t base, store_pc[SLOTS];
     unsigned vector, fetches, retired, reads, raw, readback, pacs, attempts, writes;
-    int locked;
+    uint64_t seal_pc, denied_pc;
+    unsigned const_access, const_ceiling;
 } probe;
 
 static uint64_t word(const uint8_t *p, unsigned n) {
@@ -48,9 +50,12 @@ static void census(void) {
     mp_bl_chain_counts counts;
     CHECK(mp_bootloader_profile(metadata, NULL, sizeof original, &report));
     const mp_bl_slice *s = &report.slices[0];
-    CHECK(report.count == 1 && !s->slice_offset && !s->base && s->header_size <= ENTRY);
+    CHECK(report.count == 1 && !s->slice_offset && !s->base && s->header_size <= TEXT);
     CHECK(s->entry_in_text && s->pc == ENTRY && s->entry_offset == ENTRY);
     CHECK(s->segment_count == 7 && !s->arm64e_issues && s->arm64e_starts == SLOTS);
+    CHECK(s->segments[1].role == MP_BL_CONST && s->segments[1].flags == 16 &&
+          s->segments[1].vmaddr == PAGE && s->segments[1].initprot == RW &&
+          s->segments[1].maxprot == RW);
     CHECK(s->fixups_offset == FIXUPS && s->fixups_size == 176 && !s->imports);
     CHECK((s->blockers & (MP_BL_UNPINNED | MP_BL_ARM64E)) == (MP_BL_UNPINNED | MP_BL_ARM64E));
     for (unsigned i = 0; i < 7; ++i) {
@@ -62,7 +67,7 @@ static void census(void) {
     CHECK(mp_bootloader_count_arm64e(original, sizeof original, &counts));
     CHECK(counts.pages == SLOTS && counts.plain == 3 && counts.authenticated == 2 && !counts.tagged);
     for (unsigned i = 1; i <= SLOTS; ++i) {
-        uint64_t raw = (i == 2 || i == 3) ? UINT64_C(0x8001123400001000) : ENTRY;
+        uint64_t raw = (i == 2 || i == 3) ? UINT64_C(0x8001123400001000) : TEXT;
         CHECK(word(original + i * PAGE, 8) == raw);
     }
     mp_image im;
@@ -72,18 +77,25 @@ static void census(void) {
 
 static probe start(unsigned i) {
     const uint64_t base = vectors[i].base;
-    probe p = {.base = base, .vector = i, .cpu = {.pc = base + ENTRY, .sp = 0x7fff8010}};
+    probe p = {.base = base, .vector = i, .const_access = RW, .const_ceiling = RW,
+               .cpu = {.pc = base + ENTRY, .sp = 0x7fff8010}};
     /* Poison scratch registers; RET to zero is the CPU's synthetic stop. */
     for (unsigned j = 0; j < 30; ++j) p.cpu.x[j] = UINT64_C(0xdead000000000000) + j;
     memcpy(memory, original, sizeof memory);
     return p;
 }
 
-static int fetch(void *ctx, uint64_t pc, uint8_t *out, size_t n) {
+static int code(void *ctx, uint64_t pc, uint8_t *out, size_t n) {
     probe *p = ctx;
     const uint64_t off = pc - p->base;
-    if (n != 4 || off < ENTRY || off > END - 4 || off % 4) return 0;
+    if (n != 4 || off < TEXT || off > END - 4 || off % 4) return 0;
     memcpy(out, memory + off, n);
+    return 1;
+}
+
+static int fetch(void *ctx, uint64_t pc, uint8_t *out, size_t n) {
+    probe *p = ctx;
+    if (!code(ctx, pc, out, n)) return 0;
     ++p->fetches;
     return 1;
 }
@@ -92,9 +104,10 @@ static int load(void *ctx, uint64_t addr, uint8_t *out, size_t n) {
     probe *p = ctx;
     const uint64_t off = addr - p->base;
     if (!n || n > 16 || off > sizeof memory - n) return 0;
-    if (off > ENTRY - n && !(off >= FIXUPS && off <= FIXUPS + 176 - n)) {
+    if (off > TEXT - n && !(off >= FIXUPS && off <= FIXUPS + 176 - n)) {
         /* Exactly one load of each original, then one of each result. */
-        if (n != 8 || (p->writes && p->writes != SLOTS)) return 0;
+        if (n != 8 || (p->writes && p->writes != SLOTS) ||
+            (off == PAGE && !(p->const_access & MP_IMAGE_R))) return 0;
         unsigned *seen = p->writes ? &p->readback : &p->raw;
         if (*seen >= SLOTS || off != (*seen + 1) * PAGE) return 0;
         ++*seen;
@@ -105,7 +118,7 @@ static int load(void *ctx, uint64_t addr, uint8_t *out, size_t n) {
 }
 
 static uint64_t expected(const probe *p, unsigned i) {
-    return i == 1 || i == 2 ? vectors[p->vector].ia[i - 1] : p->base + ENTRY;
+    return i == 1 || i == 2 ? vectors[p->vector].ia[i - 1] : p->base + TEXT;
 }
 
 static int store(void *ctx, uint64_t addr, uint8_t *src, size_t n) {
@@ -113,9 +126,16 @@ static int store(void *ctx, uint64_t addr, uint8_t *src, size_t n) {
     const unsigned i = p->writes;
     const uint64_t pc = p->cpu.pc - p->base;
     ++p->attempts;
+    if (addr == p->base + PAGE && n == 8 &&
+        !(p->const_access & p->const_ceiling & MP_IMAGE_W)) {
+        /* Establish a protection denial, not merely an out-of-order write. */
+        if (p->seal_pc && pc == END - 12 && word(memory + pc, 4) == 0xf900027fu &&
+            p->cpu.x[19] == addr && !word(src, 8)) p->denied_pc = pc;
+        return 0;
+    }
     /* Match the actual STR X24+i,[X19+i] and its PC and register values.
      * Only the interpreter-supplied bytes can become the new slot value. */
-    if (p->locked || i >= SLOTS || n != 8 || p->raw != SLOTS || p->pacs != 2 ||
+    if (i >= SLOTS || n != 8 || p->raw != SLOTS || p->pacs != 2 ||
         pc != STORE + 4 * i || word(memory + pc, 4) != 0xf9000278u + 33 * i ||
         addr != p->base + (i + 1) * PAGE || p->cpu.x[19 + i] != addr ||
         p->cpu.x[24 + i] != word(src, 8) || word(src, 8) != expected(p, i))
@@ -130,7 +150,7 @@ static int store(void *ctx, uint64_t addr, uint8_t *src, size_t n) {
 static int pacia(probe *p, const MPGuestAuth *key) {
     const uint64_t pc = p->cpu.pc - p->base;
     const uint64_t slot = p->base + (2 + p->pacs) * PAGE;
-    const uint64_t target = p->base + ENTRY;
+    const uint64_t target = p->base + TEXT;
     uint64_t result;
     if (p->pacs >= 2 || p->raw != SLOTS || p->attempts ||
         pc != (p->pacs ? PAC1 : PAC0) || word(memory + pc, 4) != 0xdac10230u ||
@@ -154,6 +174,10 @@ static mp_cpu_stop run(probe *p, const MPGuestAuth *key, unsigned budget) {
         if (stop == MP_CPU_UNSUPPORTED) {
             CHECK(p->cpu.pc == pc);
             if (!pacia(p, key)) return stop;
+        } else if (stop == MP_CPU_SVC) {
+            CHECK(p->cpu.pc == pc + 4);
+            ++p->retired;
+            return stop;
         } else if (stop != MP_CPU_LIMIT) {
             CHECK(p->cpu.pc == pc);
             return stop;
@@ -163,15 +187,83 @@ static mp_cpu_stop run(probe *p, const MPGuestAuth *key, unsigned budget) {
     return MP_CPU_LIMIT;
 }
 
+/* Same guest ABI and one-way __DATA_CONST policy as guestprotect.
+ * Its production inventory is format-2 only; keep this witness test-local.
+ * No syscall is forwarded, and no host memory permission changes. */
+static int protect(probe *p, mp_cpu_stop stop) {
+    mp_darwin_trap t;
+    mp_cpu *c = &p->cpu;
+    if (!SVC || p->seal_pc || p->const_access != RW || p->const_ceiling != RW ||
+        p->writes != SLOTS || p->attempts != SLOTS || p->pacs != 2 ||
+        !mp_darwin_decode(c, stop, code, p, &t) || t.pc != p->base + SVC ||
+        t.kind != MP_DARWIN_BSD || t.raw_x16 != 74 || c->x[0] != p->base + PAGE ||
+        c->x[1] != PAGE || c->x[2] != MP_IMAGE_R) return 0;
+    for (unsigned i = 0; i < SLOTS; ++i)
+        if (p->store_pc[i] != STORE + i * 4 ||
+            word(memory + (i + 1) * PAGE, 8) != expected(p, i)) return 0;
+    p->seal_pc = t.pc - p->base;
+    p->const_access = p->const_ceiling = MP_IMAGE_R;
+    c->x[0] = c->x[1] = 0;
+    c->nzcv &= ~UINT32_C(0x20000000);
+    return 1;
+}
+
+static void refuse(probe bad, mp_cpu_stop stop) {
+    const mp_cpu before = bad.cpu;
+    CHECK(!protect(&bad, stop));
+    CHECK(!bad.seal_pc && bad.const_access == RW && bad.const_ceiling == RW &&
+          bad.cpu.pc == before.pc && bad.cpu.nzcv == before.nzcv &&
+          !memcmp(bad.cpu.x, before.x, sizeof before.x));
+}
+
+static void request(probe *p, mp_cpu_stop stop) {
+    const uint32_t carry = UINT32_C(0x20000000);
+    CHECK(stop == MP_CPU_SVC && p->cpu.pc == p->base + SVC + 4 &&
+          (p->cpu.nzcv & carry) && !p->readback && p->fetches == p->retired);
+    /* Shadow records never resume. Even high selector aliases, an absent
+     * fifth store or a correct request attributed to a different PC fail. */
+    refuse(*p, MP_CPU_LIMIT);
+    probe bad = *p;
+    bad.cpu.pc -= 4;
+    refuse(bad, stop);
+    for (unsigned i = 0; i < SLOTS; ++i) {
+        bad = *p;
+        bad.store_pc[i] = 0;
+        refuse(bad, stop);
+    }
+    const unsigned regs[] = {0, 1, 2, 16};
+    for (unsigned r = 0; r < 4; ++r) {
+        for (unsigned bit = 0; bit < 64; ++bit) {
+            bad = *p;
+            bad.cpu.x[regs[r]] ^= UINT64_C(1) << bit;
+            refuse(bad, stop);
+        }
+    }
+    const mp_cpu before = p->cpu;
+    CHECK(protect(p, stop) && p->seal_pc == SVC);
+    CHECK(p->const_access == MP_IMAGE_R && p->const_ceiling == MP_IMAGE_R);
+    CHECK(!p->cpu.x[0] && !p->cpu.x[1] && p->cpu.pc == before.pc &&
+          p->cpu.nzcv == (before.nzcv & ~carry));
+    bad = *p;
+    bad.cpu = before;
+    CHECK(!protect(&bad, stop)); /* No second request on the same record. */
+}
+
 static void success(unsigned slide) {
     probe p = start(slide);
     mp_cpu_stop stop = run(&p, &guest, BUDGET);
-    if (stop != MP_CPU_EXIT || p.cpu.x[0] != 42)
+    if (SVC) {
+        request(&p, stop);
+        stop = run(&p, &guest, BUDGET - p.retired);
+        CHECK(p.denied_pc == END - 12 && p.const_access == MP_IMAGE_R);
+    }
+    const mp_cpu_stop end = SVC ? MP_CPU_FAULT : MP_CPU_EXIT;
+    if (stop != end || p.cpu.x[0] != 42)
         fprintf(stderr, "selfrebase7: stop=%d pc=+0x%" PRIx64 " writes=%u\n",
                 stop, p.cpu.pc - p.base, p.writes);
-    CHECK(stop == MP_CPU_EXIT && p.cpu.x[0] == 42 && p.cpu.pc == p.base + END - 12);
+    CHECK(stop == end && p.cpu.x[0] == 42 && p.cpu.pc == p.base + END - 12);
     CHECK(p.fetches == p.retired + 1 && p.pacs == 2);
-    CHECK(p.raw == SLOTS && p.writes == SLOTS && p.attempts == SLOTS && p.readback == SLOTS);
+    CHECK(p.raw == SLOTS && p.writes == SLOTS && p.attempts == SLOTS + (SVC != 0) && p.readback == SLOTS);
     /* Compare every byte outside the five guest stores, including padding,
      * RX text, chained metadata, TPRO, symbols and the file's full tail. */
     size_t from = 0;
@@ -181,7 +273,7 @@ static void success(unsigned slide) {
         const uint64_t value = word(memory + off, 8);
         CHECK(value == expected(&p, i));
         if (i == 1 || i == 2) {
-            const uint64_t target = p.base + ENTRY, slot = p.base + off;
+            const uint64_t target = p.base + TEXT, slot = p.base + off;
             CHECK(mp_guest_auth_verify(&guest, value, target, slot, 0x1234, 0, 1));
             CHECK(!mp_guest_auth_verify(&guest, value, target, slot ^ PAGE, 0x1234, 0, 1));
             for (unsigned bit = 0; bit < 64; ++bit)
@@ -194,7 +286,10 @@ static void success(unsigned slide) {
     printf("selfrebase7: base=0x%" PRIx64 " fetch=%u retired=%u (PACIA=%u) reads=%u "
            "writes=%u at", p.base, p.fetches, p.retired, p.pacs, p.reads, p.writes);
     for (unsigned i = 0; i < SLOTS; ++i) printf(" +0x%" PRIx64, p.store_pc[i]);
-    puts(" RET=42");
+    if (SVC)
+        printf(" seal=+0x%" PRIx64 " denied=+0x%" PRIx64 " X0=42\n", p.seal_pc, p.denied_pc);
+    else
+        puts(" RET=42");
 }
 
 static void reject(unsigned slide, unsigned offset, unsigned bit) {
@@ -221,11 +316,22 @@ static void negatives(unsigned slide) {
         for (unsigned bit = 0; bit < 8; ++bit) reject(slide, FIXUPS + off, bit);
     }
 
+    /* Deliberately corrupt one result after its real STR on a fresh run.
+     * The seal cannot rely on store counts or register arguments alone. */
+    if (SVC) {
+        for (unsigned i = 1; i <= SLOTS; ++i) {
+            probe bad = start(slide);
+            mp_cpu_stop stop = run(&bad, &guest, BUDGET);
+            CHECK(stop == MP_CPU_SVC && bad.writes == SLOTS);
+            memory[i * PAGE + 7] ^= 1;
+            refuse(bad, stop);
+        }
+    }
     probe p = start(slide);
     CHECK(run(&p, &guest, 1) == MP_CPU_LIMIT && p.retired == 1 && !p.attempts);
     CHECK(!memcmp(memory, original, sizeof memory));
     p = start(slide);
-    p.locked = 1;
+    p.const_access = p.const_ceiling = MP_IMAGE_R;
     CHECK(run(&p, &guest, BUDGET) == MP_CPU_FAULT && p.cpu.pc == p.base + STORE);
     CHECK(p.attempts == 1 && !p.writes && p.fetches == p.retired + 1);
     CHECK(!memcmp(memory, original, sizeof memory));
@@ -254,7 +360,7 @@ static void negatives(unsigned slide) {
     }
     CHECK(!p.attempts && !p.writes && !memcmp(memory, original, sizeof memory));
     uint8_t out[16] = {0};
-    CHECK(!fetch(&p, p.base + ENTRY - 4, out, 4) && !fetch(&p, p.base + END, out, 4));
+    CHECK(!fetch(&p, p.base + TEXT - 4, out, 4) && !fetch(&p, p.base + END, out, 4));
     CHECK(!fetch(&p, p.base + PAGE, out, 4) && !fetch(&p, p.base + FIXUPS, out, 4));
     CHECK(!load(&p, p.base - 1, out, 1) && !load(&p, p.base + FIXUPS + 175, out, 2));
 }

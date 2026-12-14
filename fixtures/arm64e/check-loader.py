@@ -79,12 +79,15 @@ def check_main(data, text, main, pc):
     return pc - text.va
 
 
-def check_rebaser(data, groups, segs, text, main, pc):
+def check_rebaser(data, groups, segs, text, main, pc, seal):
     # Check our exact position-independent code, not a linker-dependent UUID,
     # command order or signature. This is not image admission or a trust check.
-    digest = "c961af35bf6537ac72a6aea9ba1ff27a7f8be32becaf51cbfc734a1a7cf4ab90"
+    if seal:
+        length, digest = 1252, "beb72a8996432137b1fdd3b4e031542ffe774200ee07541265d9f50ecacdd227"
+    else:
+        length, digest = 1176, "c961af35bf6537ac72a6aea9ba1ff27a7f8be32becaf51cbfc734a1a7cf4ab90"
     require(text.va == text.off == 0 and pc == main.va == main.off == 0x1000 and
-            main.size == 1176 and inside(main.off, main.size, 0, text.length) and
+            main.size == length and inside(main.off, main.size, 0, text.length) and
             hashlib.sha256(data[main.off:main.off + main.size]).hexdigest() == digest,
             "expected the exact self-rebasing guest entry")
     require([s.va for s in segs] == [n * PAGE for n in (0, 1, 2, 4, 5, 6, 7)] and
@@ -172,7 +175,7 @@ def check_fixups(data, groups, segs, text, slots, target, profile7):
     return results
 
 
-def verify(data, profile7, self_rebase7=False):
+def verify(data, profile7, self_rebase7=False, *, seal=False):
     require(len(data) <= LIMIT, "fixture exceeds size limit")
     groups = commands(data)
     require(not any(tag in groups for tag in (0x80000028, 0xE, 0xC, 0x80000018, 0x8000001F,
@@ -187,9 +190,9 @@ def verify(data, profile7, self_rebase7=False):
     pc, = struct.unpack_from("<Q", thread, 272)
     require(thread[16:272] == bytes(256) and thread[280:] == bytes(8), "unexpected initial thread state")
     segs, (text, main), slots = segments(data, groups)
-    if self_rebase7:
+    if self_rebase7 or seal:
         profile7 = True
-        target = check_rebaser(data, groups, segs, text, main, pc)
+        target = check_rebaser(data, groups, segs, text, main, pc, seal)
     else:
         target = check_main(data, text, main, pc)
     if profile7:
@@ -205,11 +208,12 @@ def cli():
     profile = parser.add_mutually_exclusive_group()
     profile.add_argument("--profile7", action="store_true")
     profile.add_argument("--self-rebase7", action="store_true")
+    profile.add_argument("--self-seal7", action="store_true")
     args = parser.parse_args()
     try:
         with args.fixture.open("rb") as f:
             data = f.read(LIMIT + 1)
-        segs, pc, target, records = verify(data, args.profile7, args.self_rebase7)
+        segs, pc, target, records = verify(data, args.profile7, args.self_rebase7, seal=args.self_seal7)
         print(f"PASS: thin ARM64e v0 MH_DYLINKER, LC_UNIXTHREAD PC={pc:#x}, "
               f"LC_ID_DYLINKER, {len(segs)} segments, USERLAND24, 16 KiB, zero imports")
         for auth, offset in records:

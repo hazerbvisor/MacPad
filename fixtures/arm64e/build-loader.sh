@@ -1,11 +1,18 @@
 #!/bin/sh
 # Observe the installed Apple linker on one self-authored input. Do not run it.
 set -eu
-if [ "$#" -lt 1 ] || [ "$#" -gt 2 ] || [ -z "$1" ] ||
-   { [ "$#" -eq 2 ] && [ "$2" != --profile7 ] && [ "$2" != --self-rebase7 ]; }; then
-    echo "usage: $0 OUTPUT_DIRECTORY [--profile7|--self-rebase7]" >&2
+usage() {
+    echo "usage: $0 OUTPUT_DIRECTORY [--profile7|--self-rebase7|--self-seal7]" >&2
     exit 2
-fi
+}
+[ -n "${1:-}" ] || usage
+profile=${2:-}
+case "$#:$profile" in
+    1:) source=main.s ;;
+    2:--profile7) source=profile7.s ;;
+    2:--self-rebase7|2:--self-seal7) source=self-rebase7.s ;;
+    *) usage ;;
+esac
 
 if [ -z "${APPLE_LD:-}" ] && ! command -v xcrun >/dev/null 2>&1; then
     echo 'SKIP: no Xcode linker selected'
@@ -20,17 +27,13 @@ mkdir -p "$1"
 out=$(CDPATH='' cd "$1" && pwd)
 tmp=$(mktemp -d "$out/.build-loader.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
-profile=${2:-}
-case "$profile" in
-    --self-rebase7) source=self-rebase7.s ;;
-    --profile7) source=profile7.s ;;
-    *) source=main.s ;;
-esac
-
+set -- "$src/$source" -o "$tmp/main.o"
 if [ -n "${LLVM_MC:-}" ]; then
-    "$LLVM_MC" -triple=arm64e-apple-macos12.0 -filetype=obj "$src/$source" -o "$tmp/main.o"
+    if [ "$profile" = --self-seal7 ]; then set -- -defsym=MP_SELF_SEAL=1 "$@"; fi
+    "$LLVM_MC" -triple=arm64e-apple-macos12.0 -filetype=obj "$@"
 else
-    "$cc" -target arm64e-apple-macos12.0 -c "$src/$source" -o "$tmp/main.o"
+    if [ "$profile" = --self-seal7 ]; then set -- -Wa,-defsym,MP_SELF_SEAL=1 "$@"; fi
+    "$cc" -target arm64e-apple-macos12.0 -c "$@"
 fi
 
 set -- -arch arm64e -platform_version macos 12.0 12.0 \
