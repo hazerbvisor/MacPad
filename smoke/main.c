@@ -18,6 +18,6 @@ int main(int argc, char **argv) {
         fprintf(stderr, "MacPad guest memory test failed (code %d)\n", memory);
         return 1;
     }
-    puts("PASS: private ARM64 stacks and thread registers across yields; invalid memory and service buffers faulted");
+    puts("PASS: private ARM64 stacks, shared-map thread data across yield/return; invalid memory and service buffers faulted");
     return 0;
 }

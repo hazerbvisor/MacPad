@@ -296,10 +296,82 @@ static int run_memory(memory_task *m) {
     return 0;
 }
 
+/* Two virtual threads, one guest mapping. Each thread must recover its
+ * own slot from TPIDRRO_EL0 after the peer runs, then again after RET.
+ * The SVC is a fixture yield, not a Darwin call or a host thread switch. */
+typedef struct {
+    mp_guestdata_t *memory;
+    mp_cpu cpu[2];
+} thread_pair;
+
+static mp_task_state thread_step(void *ctx, uint32_t id) {
+    thread_pair *p = ctx;
+    if (id < 1 || id > 2) return MP_TASK_FAULTED;
+    mp_cpu *cpu = &p->cpu[id - 1];
+    switch (mp_cpu_run_mapped(cpu, 16, fetch_bytes, read_bytes, write_bytes, p->memory)) {
+    case MP_CPU_SVC: return MP_TASK_READY;
+    case MP_CPU_EXIT: return MP_TASK_EXITED;
+    default: return MP_TASK_FAULTED;
+    }
+}
+
+static int run_thread_data(memory_task *image) {
+    const uint32_t routine[] = {
+        0xa9bf7be0u, /* stp x0,x30,[sp,#-16]! */
+        0x94000005u, /* bl worker */
+        0xa8c17be4u, /* ldp x4,x30,[sp],#16 */
+        0xd53bd063u, /* mrs x3,tpidrro_el0 */
+        LDR_X(0u, 3u, 1u), RET,
+        0xd53bd062u, /* worker: mrs x2,tpidrro_el0 */
+        STR_X(0u, 2u, 1u), MOVZ(2u, 0u), MOVZ(0u, 0u), SVC,
+        0xd53bd062u, /* mrs x2,tpidrro_el0 */
+        LDR_X(1u, 2u, 1u), ADD_X(1u, 1u, 1u), STR_X(1u, 2u, 1u), RET
+    };
+    const uint64_t seed[] = {UINT64_C(0x123456789abcdef0), UINT64_C(0x87654321ffffffff)};
+    const uint64_t base[] = {STACK_BASE + 128, STACK_BASE + 160};
+    const uint64_t top[] = {STACK_TOP, STACK_TOP + 64};
+    thread_pair pair = {.memory = &image->memory};
+    if (!init_memory_task(image, routine, sizeof routine / sizeof *routine) ||
+        mp_guestdata_add(pair.memory, STACK_TOP, 64, MP_GUESTDATA_RW, NULL) != MP_GUESTDATA_OK)
+        return 8;
+    mp_scheduler sched;
+    mp_sched_init(&sched);
+    for (uint32_t i = 0; i < 2; ++i) {
+        if (mp_guestdata_add(pair.memory, base[i], 16, MP_GUESTDATA_RW, NULL) != MP_GUESTDATA_OK ||
+            mp_sched_add(&sched, i + 1) != MP_SCHED_OK) return 8;
+        pair.cpu[i] = (mp_cpu){.pc = image->cpu.pc, .sp = top[i], .x = {seed[i]},
+                               .tpidrro_el0 = base[i], .tpidr_el0 = i + 1};
+    }
+    for (unsigned resumed = 0; resumed <= 1; ++resumed) {
+        mp_sched_result result = mp_sched_run(&sched, 2, thread_step, &pair);
+        if (result.status != (resumed ? MP_SCHED_DONE : MP_SCHED_BUDGET) ||
+            result.ticks != 2 || result.faults) return 9;
+        for (uint32_t i = 0; i < 2; ++i) {
+            const mp_cpu *cpu = &pair.cpu[i];
+            uint8_t slot[16], expected[16] = {0};
+            for (unsigned j = 0; j < 8; ++j)
+                expected[8 + j] = (uint8_t)((seed[i] + resumed) >> (j * 8));
+            if (mp_sched_state(&sched, i + 1) != (resumed ? MP_TASK_EXITED : MP_TASK_READY) ||
+                cpu->tpidrro_el0 != base[i] || cpu->tpidr_el0 != i + 1 ||
+                !read_bytes(pair.memory, base[i], slot, sizeof slot) ||
+                memcmp(slot, expected, sizeof slot)) return 10;
+            if (!resumed) {
+                if (cpu->pc != image->cpu.pc + 44 || cpu->sp != top[i] - 16 ||
+                    cpu->x[0] || cpu->x[2] || cpu->x[30] != image->cpu.pc + 8)
+                    return 11;
+            } else if (cpu->pc != image->cpu.pc + 20 || cpu->sp != top[i] || cpu->x[30] ||
+                       cpu->x[0] != seed[i] + 1 || cpu->x[2] != base[i] ||
+                       cpu->x[3] != base[i] || cpu->x[4] != seed[i]) return 12;
+        }
+    }
+    return 0;
+}
+
 int mp_guest_memory_smoke(void) {
     memory_task *tasks = calloc(5, sizeof *tasks);
     if (!tasks) return 1;
-    const int rc = run_memory(tasks);
+    int rc = run_memory(tasks);
+    if (!rc) rc = run_thread_data(&tasks[0]);
     free(tasks);
     return rc;
 }

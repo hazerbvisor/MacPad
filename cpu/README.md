@@ -83,10 +83,12 @@ and retain the state and context on yields. The mapped interpreter adds:
   The signed PC-relative range is −32,768 to +32,764 bytes. Only a taken
   branch checks displacement overflow; a zero displacement can loop until
   the caller’s budget expires.
-- MRS/MSR TPIDR_EL0 reads and writes the opaque `tpidr_el0` field of a
-  single guest thread's `mp_cpu`. The host thread pointer is never read or
-  written. The value is not dereferenced by either instruction. A guest
-  load/store using that value still requires the normal memory callbacks.
+- MRS/MSR TPIDR_EL0 access the opaque guest `tpidr_el0` value. MRS
+  TPIDRRO_EL0 reads a **separate** `tpidrro_el0` value initialized by the
+  caller for each guest thread. [ARM64 Darwin reads its thread data base
+  from this register](https://github.com/apple-oss-distributions/xnu/blob/main/libsyscall/os/tsd.h#L135-L166).
+  MSR TPIDRRO_EL0 is unsupported at guest EL0. No host thread register is
+  accessed. A later guest load/store still needs normal memory callbacks.
   Rebuild callers for the extended struct; previous field offsets are unchanged.
 
 Each callback returns exactly 1 on success. Fetch is required and reads four
@@ -97,8 +99,8 @@ address leaves registers and PC at the offending instruction. A mapped branch it
 an unmapped target faults on the next fetch. A PC without a representable
 four-byte successor is rejected. Unsupported encodings stop explicitly.
 
-These additional instructions are interpreted only. Other system registers
-(including TPIDRRO_EL0), TLS allocation and runtime initialization, floating
+These additional instructions are interpreted only. Other system registers,
+Darwin TLS allocation and runtime initialization, floating
 point, Darwin services and true process startup are not implemented.
 
 ### Optional arithmetic backend for mapped guests
@@ -110,7 +112,7 @@ the CPU state at block entry and 1–64 validated arithmetic instructions
 (including NOP, size in **bytes**), never a guest mapping. The backend may
 pass those bytes to `mp_cpu_emit_arm64`. Exactly 1 accepts X0–X30 and SP;
 any other return discards the scratch state and interprets that block instead.
-PC, NZCV and TPIDR_EL0 remain under the dispatcher’s control.
+PC, NZCV and both thread registers remain under the dispatcher’s control.
 
 In this opt-in mode the dispatcher can fetch ahead within the remaining
 budget. Supply stable code, serialize mapping changes, and do not inspect live
@@ -129,7 +131,7 @@ qemu-aarch64. It statically links the translated arithmetic fixture into an
 ARM64 test executable and compares the entire register bank to the interpreter.
 
 `sh cpu/test.sh --compiled` uses Clang and llvm-objcopy (override with
-`CLANG` and `LLVM_OBJCOPY`) to compile eight freestanding C fixtures
+`CLANG` and `LLVM_OBJCOPY`) to compile nine freestanding C fixtures
 as arm64 macOS objects and read their isolated `__TEXT,__text` sections.
 The vector copy must compile to post-indexed LDR/STR; the dependency-slot
 lookup must emit test-bit branches, and the aligned frame must mask SP.
@@ -166,6 +168,11 @@ used to form a single-start chain address.
 The test poisons the high halves of the index registers, checks that a missing
 segment skips the page read, and exercises a denied access. This workload
 assumes prevalidated records; it does not parse untrusted input.
+
+The ninth [thread data probe](thread_data.c) stores a guest word via
+TPIDRRO_EL0, yields, reloads the base after register poisoning, and returns
+the slot value plus one. Two contexts share guest code and memory. Denying
+the last byte of one store must prevent any change to either slot.
 
 Tests check checksums, data, guest access counts, inactive-table
 short-circuiting, stack restoration, missing

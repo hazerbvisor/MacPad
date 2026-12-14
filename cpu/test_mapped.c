@@ -555,7 +555,7 @@ static void check_thread_pointer(void)
         0xd53bd05f, /* mrs xzr, tpidr_el0 */
         0xd51bd05f, /* msr tpidr_el0, xzr */
         RET,
-        0xd53bd062, /* mrs x2, tpidrro_el0 (different register) */
+        0xd51bd062, /* msr tpidrro_el0, x2 (not writable from EL0) */
         0xd518d083, /* msr tpidr_el1, x3 */
         0xd538d084  /* mrs x4, tpidr_el1 */
     };
@@ -579,14 +579,43 @@ static void check_thread_pointer(void)
     /* The value is opaque. Only a later guest memory instruction can fault. */
     a.pc = TEXT + 4;
     a.x[0] = UINT64_MAX;
+    a.tpidrro_el0 = DATA + 16;
     assert(run(&a, &m, 2) == MP_CPU_SVC && a.tpidr_el0 == UINT64_MAX);
     assert(run(&a, &m, 2) == MP_CPU_FAULT && a.pc == TEXT + 16);
     assert(a.x[6] == UINT64_MAX && a.x[7] == 15 && m.reads == 2);
     for (size_t i = 10; i < WORDS(program); ++i) {
         a.pc = TEXT + i * 4;
         assert(run(&a, &m, 1) == MP_CPU_UNSUPPORTED && a.pc == TEXT + i * 4);
-        assert(a.tpidr_el0 == UINT64_MAX && !a.x[2] && !a.x[4]);
+        assert(a.tpidr_el0 == UINT64_MAX && a.tpidrro_el0 == DATA + 16 && !a.x[2] && !a.x[4]);
     }
+}
+
+static void check_thread_data(void)
+{
+    /* Only MRS of the guest's read-only register is admitted. A read is
+       opaque, including for XZR, and never fetches host thread state. */
+    for (unsigned rt = 0; rt < 32; ++rt) {
+        const uint32_t code[] = {0xd53bd060u | rt, 0xd51bd060u | rt};
+        memory m = fixture(code, WORDS(code));
+        mp_cpu c = {.pc = TEXT, .sp = DATA + 64, .nzcv = 0xa0000000,
+                    .tpidr_el0 = 17, .tpidrro_el0 = UINT64_C(0xabcd123456789def)};
+        assert(run(&c, &m, 1) == MP_CPU_LIMIT && c.pc == TEXT + 4);
+        for (unsigned i = 0; i < 31; ++i)
+            assert(c.x[i] == (i == rt ? c.tpidrro_el0 : 0));
+        assert(run(&c, &m, 1) == MP_CPU_UNSUPPORTED && c.pc == TEXT + 4);
+        assert(c.tpidrro_el0 == UINT64_C(0xabcd123456789def) && c.tpidr_el0 == 17);
+        assert(c.sp == DATA + 64 && c.nzcv == 0xa0000000 && !m.reads && !m.writes);
+    }
+    const uint32_t code[] = {
+        0xd53bd062, /* mrs x2, tpidrro_el0 */
+        0xf9400443, /* ldr x3, [x2,#8] */
+        RET
+    };
+    memory m = fixture(code, WORDS(code));
+    mp_cpu c = {.pc = TEXT, .tpidr_el0 = DATA, .tpidrro_el0 = DATA + 56};
+    c.x[3] = 71;
+    assert(run(&c, &m, 3) == MP_CPU_FAULT && c.pc == TEXT + 4);
+    assert(c.x[2] == DATA + 56 && c.x[3] == 71 && m.reads == 1 && !m.writes);
 }
 
 static void check_frames(void)
@@ -768,7 +797,7 @@ static void check_legacy(void)
 {
     const uint32_t extended[] = {
         0xf9000081, 0xf9400081, 0x94000001, 0xd65f0080, 0x7100041f, 0x54000040,
-        0x10000070, 0xb0000010, 0xd61f0200, 0xd63f0200, 0xd53bd045, 0xd51bd040,
+        0x10000070, 0xb0000010, 0xd61f0200, 0xd63f0200, 0xd53bd045, 0xd51bd040, 0xd53bd062, 0xd51bd062,
         0xa9bf7bfd, 0xa8c17bfd, 0x29be07e0, 0x28c20fe2,
         0xf81f0ffe, 0xf84107fe, 0xf8000084, 0xf8400084,
         0x36000040, 0xb7fc0000, 0x12000000, 0x927cec1f, 0xb2704fe8, 0x3200001f,
@@ -803,7 +832,7 @@ static int test_block(void *ctx, mp_cpu *state, const uint8_t *text, size_t size
     } else {
         state->x[0] = state->sp = UINT64_MAX;
     }
-    state->pc = state->tpidr_el0 = UINT64_MAX;
+    state->pc = state->tpidr_el0 = state->tpidrro_el0 = UINT64_MAX;
     state->nzcv = UINT32_MAX;
     return s->accept;
 }
@@ -817,7 +846,8 @@ static block_stats compare_backend(memory m, mp_cpu initial, size_t budget, int 
     mp_cpu_stop got = mp_cpu_run_mapped_with_backend(&b, budget, fetch, load, store,
                                                     &m, test_block, &stats);
     assert(got == expected && a.pc == b.pc && a.sp == b.sp && a.nzcv == b.nzcv);
-    assert(a.tpidr_el0 == b.tpidr_el0 && !memcmp(a.x, b.x, sizeof a.x));
+    assert(a.tpidr_el0 == b.tpidr_el0 && a.tpidrro_el0 == b.tpidrro_el0);
+    assert(!memcmp(a.x, b.x, sizeof a.x));
     assert(m.fetches == reference.fetches && m.reads == reference.reads);
     assert(m.writes == reference.writes && !memcmp(m.data, reference.data, sizeof m.data));
     return stats;
@@ -956,6 +986,7 @@ static void check_lookahead(void)
        prefix as it does when fetched normally, including constrained overlaps. */
     const uint32_t boundaries[] = {
         0xd53bd045, 0xd51bd040, 0xf9000081, 0xf9400081, /* TPIDR, STR, LDR */
+        0xd53bd062, 0xd51bd062, /* TPIDRRO read, unsupported write */
         0xa9bf07e0, 0xa8c10fe2, 0xa9400080, /* STP, LDP, duplicate destination */
         0xf81f0ffe, 0xf84107fe, 0xf8000084, 0xf8400084, /* STR!, LDR post, STUR, LDUR */
         0x927cec1f, 0x1240001f, /* AND SP, reserved AND WSP */
@@ -965,7 +996,7 @@ static void check_lookahead(void)
         0xeb01001f, 0x6b410402, 0xeb810402, 0xebc10402, /* CMP, SUBS LSR, ASR, reserved */
         0x7100041f, 0x54000040, 0xd4001001, RET, 0x52c00000 /* invalid MOVZ */
     };
-    mp_cpu start = {.pc = TEXT, .sp = DATA + 32, .tpidr_el0 = DATA + 16};
+    mp_cpu start = {.pc = TEXT, .sp = DATA + 32, .tpidr_el0 = DATA + 16, .tpidrro_el0 = DATA};
     start.x[0] = 1;
     start.x[1] = 33;
     start.x[4] = DATA;
@@ -1290,16 +1321,48 @@ static void check_compiled_chain_index(const char *path)
     puts("CPU: compiled guest chain slot address, absent segment/page and denied page passed");
 }
 
+static void check_compiled_thread_data(const char *path)
+{
+    uint32_t code[64];
+    const size_t words = read_compiled(path, code);
+    memory m = fixture(code, words);
+    const uint64_t seed[] = {UINT64_C(0x11111111ffffffff), UINT64_C(0x22222222ffffffff)};
+    mp_cpu threads[2];
+    for (unsigned i = 0; i < 2; ++i) {
+        threads[i] = (mp_cpu){.pc = TEXT, .x = {seed[i]}, .tpidr_el0 = UINT64_MAX,
+                              .tpidrro_el0 = DATA + i * 32};
+        assert(run(&threads[i], &m, words) == MP_CPU_SVC);
+        /* Don't let a stale input or previously read base survive the yield. */
+        memset(threads[i].x, 0, sizeof threads[i].x);
+    }
+    assert(!m.reads && m.writes == 2);
+    for (unsigned i = 0; i < 2; ++i) {
+        for (int mode = -1; mode <= 1; ++mode)
+            for (size_t n = 0; n <= words; ++n)
+                compare_backend(m, threads[i], n, mode);
+        assert(run(&threads[i], &m, words) == MP_CPU_EXIT);
+        assert(threads[i].x[0] == seed[i] + 1 && threads[i].tpidrro_el0 == DATA + i * 32);
+    }
+    assert(m.reads == 2 && m.writes == 2);
+    memory denied = m;
+    denied.writable = 47; /* Last byte of the second slot is read-only. */
+    mp_cpu c = {.pc = TEXT, .x = {42}, .tpidrro_el0 = DATA + 32};
+    assert(run(&c, &denied, words) == MP_CPU_FAULT && denied.writes == 3);
+    assert(!memcmp(denied.data, m.data, sizeof m.data));
+    puts("CPU: compiled ARM64 TPIDRRO guest slots across yield and denied store passed");
+}
+
 int main(int argc, char **argv)
 {
-    if (argc >= 2 && argc <= 8) {
+    if (argc >= 2 && argc <= 9) {
         check_compiled_vector(argv[1]);
         if (argc >= 3) check_compiled_slot(argv[2]);
         if (argc >= 4) check_compiled_frame(argv[3]);
         if (argc >= 5) check_compiled_metadata(argv[4]);
         if (argc >= 6) check_compiled_rebase(argv[5]);
         if (argc >= 7) check_compiled_clock_flag(argv[6]);
-        if (argc == 8) check_compiled_chain_index(argv[7]);
+        if (argc >= 8) check_compiled_chain_index(argv[7]);
+        if (argc == 9) check_compiled_thread_data(argv[8]);
         return 0;
     }
     check_nested();
@@ -1314,6 +1377,7 @@ int main(int argc, char **argv)
     check_addressing();
     check_indirect();
     check_thread_pointer();
+    check_thread_data();
     check_frames();
     check_pairs();
     check_pair_faults();

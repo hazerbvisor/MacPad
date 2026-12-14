@@ -24,7 +24,9 @@ Keep this test small and deterministic. Add a separate test for each subsequent 
 
 The original mailbox trace still uses the contiguous interpreter path to keep its protocol test independent. The second smoke check uses the mapped interpreter and explicit RX and RW regions. It runs two synthetic programs at identical guest addresses with private stacks, a nested call spanning scheduler yields, and distinct guest thread-pointer values across a service call. Separate faulting tasks attempt a store across a writable/read-only region boundary, an unmapped instruction fetch, and a service read spanning the end of its stack. The test checks that neither side of the invalid write changes and that the healthy tasks still exit with their own results.
 
-Run `make test` or the iPad **Run guest self-test** to exercise both paths. The region model is deliberately small and does not model the macOS VM subsystem. The linked probe below adds an original test program’s initial argument frame, and the interpreter keeps a virtual thread-pointer register per CPU. Real Darwin TLS layout and thread startup remain unimplemented. Guest addresses remain separate from host pointers.
+Run `make test` or the iPad **Run guest self-test** to exercise both paths. A second run within the memory check schedules two threads in **one** guest address space. Each stores its own 64-bit value via TPIDRRO_EL0, clears the working registers, yields inside a call and reloads the correct slot after both threads have run. Check the updated slots, restored stacks and return values. These slots are distinct, not protected from other threads sharing the same memory.
+
+The region model is deliberately small and does not model the macOS VM subsystem. The linked probe below adds an original test program’s initial argument frame, and the interpreter keeps a virtual thread-pointer register per CPU. Real Darwin TLS layout and thread startup remain unimplemented. Guest addresses remain separate from host pointers.
 
 ### 2. Real executable startup and dynamic linking
 

@@ -10,7 +10,7 @@ enum opcode {
     MOVE_WIDE, MOVE_REG, ARITH_IMM, ARITH_REG, ARITH_UXTW, LOGICAL_REG, UBFM, MUL, NOP,
     BRANCH, COMPARE_BRANCH, RETURN, SERVICE, UNKNOWN,
     TRANSFER, CALL, SUB_FLAGS, SUB_FLAGS_REG, COND_BRANCH, PC_RELATIVE, BRANCH_REG, CALL_REG,
-    READ_TPIDR, WRITE_TPIDR, TRANSFER_PAIR, TRANSFER_IMM9, TEST_BRANCH, LOGICAL_IMM
+    READ_TPIDR, WRITE_TPIDR, READ_TPIDRRO, TRANSFER_PAIR, TRANSFER_IMM9, TEST_BRANCH, LOGICAL_IMM
 };
 enum { BLOCK_LIMIT = 64, ZERO = 31, TEMP = 9, RHS = 10 };
 
@@ -228,6 +228,7 @@ static enum opcode decode_mapped(uint32_t w)
 {
     if ((w & 0xffffffe0u) == 0xd53bd040u) return READ_TPIDR;
     if ((w & 0xffffffe0u) == 0xd51bd040u) return WRITE_TPIDR;
+    if ((w & 0xffffffe0u) == 0xd53bd060u) return READ_TPIDRRO;
     if ((w & 0x3f800000u) == 0x39000000u) return TRANSFER;
     /* Scalar unsigned data, signed byte offset. Bit 21 excludes register
        offsets and atomics; mode 2 is the separate unprivileged family. */
@@ -448,6 +449,9 @@ mp_cpu_stop mp_cpu_run_mapped_with_backend(mp_cpu *cpu, size_t budget,
             }
             case READ_TPIDR:
                 if ((w & 31) != ZERO) cpu->x[w & 31] = cpu->tpidr_el0;
+                break;
+            case READ_TPIDRRO:
+                if ((w & 31) != ZERO) cpu->x[w & 31] = cpu->tpidrro_el0;
                 break;
             case WRITE_TPIDR:
                 cpu->tpidr_el0 = reg(cpu, w & 31);

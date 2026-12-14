@@ -57,7 +57,8 @@ test or treat inspection as authorization to execute it.
 ## Reusable tests
 
 - [x] **Original loader input test:** pair the [startup frame](../startup/README.md) with an original ARM64 stack reader. Start with only PC/SP, poison X0–X3, and validate the header, `argv[1]` and apple vector in guest code. Corrupt a terminator and supply an unmapped pointer separately. Require rejection or a bounded fault, not a host crash. This needs no Apple files.
-- [ ] Reuse one fresh token per run. Two threads must retain different TLS values across a yield. Read the token from a guest-only read-only mount; writes and path escapes must fail. Echo it through a named guest service; after shutdown, stale rights must fail within a deadline.
+- [x] **Shared-map thread fixture:** `make demo` checks distinct [guest thread data](../cpu/README.md) through a yield and return in two scheduled contexts. This is not Darwin thread creation.
+- [ ] Reuse one fresh token per run, including through both thread contexts. Read the token from a guest-only read-only mount; writes and path escapes must fail. Echo it through a named guest service; after shutdown, stale rights must fail within a deadline.
 - [ ] On a [signed physical iPad build](https://developer.apple.com/documentation/xcode/running-your-app-on-simulated-or-physical-devices), have guest input change the displayed token once per key event. Verify resize, resume, cancellation and a clean restart. Use the interpreter with ordinary app permissions. A host redraw or unsigned CI build does not satisfy [desktop acceptance](bringup.md).
 
 

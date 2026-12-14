@@ -13,6 +13,7 @@ typedef struct {
     uint64_t x[31], sp, pc;
     uint32_t nzcv; /* Bits 31:28, retained across mapped execution slices. */
     uint64_t tpidr_el0; /* Opaque per-guest-thread value. Never a host register. */
+    uint64_t tpidrro_el0; /* Guest thread data base; read-only to EL0. */
 } mp_cpu;
 
 typedef enum {
