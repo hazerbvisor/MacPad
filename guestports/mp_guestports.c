@@ -6,10 +6,14 @@ enum {
     NO_SPACE = 3, RESOURCE_SHORTAGE = 6, NOT_IN_SET = 12, INVALID_NAME = 15,
     INVALID_RIGHT = 17,
     SEND_INVALID_DEST = 0x10000003, SEND_TIMED_OUT = 0x10000004,
-    RCV_INVALID_NAME = 0x10004002, RCV_TIMED_OUT = 0x10004003
+    RCV_INVALID_NAME = 0x10004002, RCV_TIMED_OUT = 0x10004003,
+    BOOTSTRAP_INHERITED = 1, BOOTSTRAP_EMPTY = 2, TASK_BOOTSTRAP_PORT = 4,
+    TASK_GET_SPECIAL_PORT = 3409, MAKE_SEND_ONCE = 21, PORT_SEND_ONCE = 18,
+    PORT_SEND = 17
 };
 #define SEND_NOW UINT64_C(0x400000011) /* MQ_CALL | SEND_MSG | SEND_TIMEOUT */
 #define RECV_NOW UINT64_C(0x102)       /* RCV_MSG | RCV_TIMEOUT */
+#define KOBJECT_RPC UINT64_C(0x200000003) /* KOBJECT_CALL | SEND_MSG | RCV_MSG */
 
 static int in_range(uint32_t name, uint32_t first, uint32_t count) {
     return name >= first && !((name-first) & 0xffu) && (name-first)/0x100u < count;
@@ -34,8 +38,9 @@ int mp_guestports_open(mp_guestports *p, mp_guestinit *task, uint32_t first) {
 static void unlink_sender(mp_guestports *client) {
     mp_guestports *service = client->receiver;
     if (!service) return;
-    mp_ipc_revoke_send(service->task->bus, service->task->self.task,
-                       client->remote.port, client->remote.task);
+    if (client->remote_refs)
+        mp_ipc_revoke_send(service->task->bus, service->task->self.task,
+                           client->remote.port, client->remote.task);
     service->sender = NULL;
     client->receiver = NULL;
 }
@@ -100,8 +105,8 @@ static int started(const mp_guestports *p) {
            mp_ipc_check_send(t->bus, t->kernel, t->self.port, t->self.task) == MP_IPC_OK;
 }
 
-int mp_guestports_bind_send(mp_guestports *client, uint32_t alias,
-                            mp_guestports *service, uint32_t receive_name) {
+static int bind_remote(mp_guestports *client, uint32_t alias,
+                       mp_guestports *service, uint32_t receive_name, int inherited) {
     if (!started(client) || !started(service) || service->sender || client->remote.name ||
         client->task->bus != service->task->bus || client->task->kernel != service->task->kernel ||
         client->task->self.task == service->task->self.task || !alias || alias == UINT32_MAX ||
@@ -116,11 +121,30 @@ int mp_guestports_bind_send(mp_guestports *client, uint32_t alias,
     /* Do not adopt somebody else's prior grant. No checks can fail after
      * the single bus mutation, so failures cannot leave an orphan grant. */
     if (mp_ipc_check_send(bus, b->task, b->port, sender) != MP_IPC_DENIED ||
-        mp_ipc_grant_send(bus, b->task, b->port, sender) != MP_IPC_OK) return 0;
+        (!inherited && mp_ipc_grant_send(bus, b->task, b->port, sender) != MP_IPC_OK))
+        return 0;
     client->remote = (mp_darwinmsg_name_t){sender, alias, b->port};
-    client->remote_refs = 1;
+    client->remote_refs = inherited ? 0 : 1;
     client->receiver = service;
     service->sender = client;
+    return 1;
+}
+
+int mp_guestports_bind_send(mp_guestports *client, uint32_t alias,
+                            mp_guestports *service, uint32_t receive_name) {
+    return bind_remote(client, alias, service, receive_name, 0);
+}
+
+int mp_guestports_inherit_bootstrap(mp_guestports *client, uint32_t alias,
+                                    mp_guestports *service, uint32_t receive_name) {
+    if (!client || client->bootstrap) return 0;
+    if (service) {
+        if (!bind_remote(client, alias, service, receive_name, 1)) return 0;
+        client->bootstrap = BOOTSTRAP_INHERITED;
+    } else {
+        if (alias || receive_name || !started(client)) return 0;
+        client->bootstrap = BOOTSTRAP_EMPTY;
+    }
     return 1;
 }
 
@@ -170,7 +194,17 @@ static mp_darwin_result release(mp_guestports *p, mp_cpu *cpu, int receive) {
         if (!p->remote_refs) return result(cpu, INVALID_NAME);
         if (receive) return result(cpu, INVALID_RIGHT); /* never owns this queue */
         if (p->receiver && !remote_live(p)) return MP_DARWIN_UNSUPPORTED;
-        if (!--p->remote_refs) unlink_sender(p);
+        if (p->receiver && p->remote_refs == 1) {
+            if (p->bootstrap == BOOTSTRAP_INHERITED) {
+                /* Only the task's retained bootstrap source survives. */
+                if (mp_ipc_revoke_send(p->task->bus, p->receiver->task->self.task,
+                                       p->remote.port, p->remote.task) != MP_IPC_OK)
+                    return MP_DARWIN_UNSUPPORTED;
+            } else {
+                unlink_sender(p);
+            }
+        }
+        --p->remote_refs;
         return result(cpu, 0);
     }
     size_t i = find(p, name);
@@ -343,9 +377,65 @@ static mp_darwin_result events(mp_guestports *p, mp_cpu *cpu,
     return bsd(cpu, 1, 0);
 }
 
+/* task.defs routine 3409: fixed little-endian Request, then a single
+ * send-right descriptor in Reply (3409+100). No arbitrary kobject calls.
+ * Combined call into self's empty owned reply queue only; the private
+ * kernel consumes the send-once reply in this same serialized operation.
+ * This does not add transferable rights to ordinary guest messages. */
+static mp_darwin_result bootstrap_get(mp_guestports *p, mp_cpu *cpu,
+                                      mp_guestports_span span, void *ctx) {
+    enum { REQUEST = 36, REPLY = 40, TOTAL = REPLY + MP_DARWINMSG_TRAILER };
+    const mp_guestinit *t = p->task;
+    const uint64_t *x = cpu->x;
+    const uint64_t rq_bits = MP_DARWINMSG_COPY_SEND | (MAKE_SEND_ONCE << 8);
+    const uint64_t nr = (uint64_t)t->reply.name << 32;
+    if (!p->bootstrap || !x[0] || (x[0] & 3) || x[7] ||
+        x[2] != (rq_bits | ((uint64_t)REQUEST << 32)) ||
+        x[3] != (nr | t->self.name) || x[4] != ((uint64_t)TASK_GET_SPECIAL_PORT << 32) ||
+        x[5] != nr || x[6] < TOTAL || x[6] > MP_GUESTDATA_CAPACITY ||
+        (x[6] & 3) || x[6]-1 > UINT64_MAX-x[0] ||
+        mp_ipc_check_send(t->bus, t->kernel, t->self.port, t->self.task) != MP_IPC_OK ||
+        mp_ipc_receive_ready(t->bus, t->self.task, t->reply.port) != MP_IPC_EMPTY)
+        return MP_DARWIN_UNSUPPORTED;
+    uint8_t *out = span(ctx, x[0], (size_t)x[6], 1);
+    if (!out || le64(out) != x[2] || le64(out+8) != x[3] || le64(out+16) != x[4] ||
+        le64(out+24) != UINT64_C(0x0000000100000000) ||
+        out[32] != TASK_BOOTSTRAP_PORT || out[33] || out[34] || out[35])
+        return MP_DARWIN_UNSUPPORTED;
+    uint32_t name = 0;
+    if (p->bootstrap == BOOTSTRAP_INHERITED) {
+        const mp_guestports *dst = p->receiver;
+        if (!dst || p->remote_refs == UINT8_MAX) return MP_DARWIN_UNSUPPORTED;
+        size_t i = 0;
+        while (i < dst->count && dst->names[i].port != p->remote.port) ++i;
+        if (i == dst->count || !dst->refs[i] || !live_send(dst, &dst->names[i]))
+            return MP_DARWIN_UNSUPPORTED;
+        if (p->remote_refs) {
+            if (!remote_live(p)) return MP_DARWIN_UNSUPPORTED;
+        } else {
+            /* Not the sender's right until validated copyout. Don't adopt a
+             * grant provided by another authority. No failure after grant. */
+            uint32_t owner = dst->task->self.task;
+            if (mp_ipc_check_send(t->bus, owner, p->remote.port, t->self.task) != MP_IPC_DENIED ||
+                mp_ipc_grant_send(t->bus, owner, p->remote.port, t->self.task) != MP_IPC_OK)
+                return MP_DARWIN_UNSUPPORTED;
+        }
+        ++p->remote_refs;
+        name = p->remote.name;
+    }
+    store64(out, UINT64_C(0x80000000) | (PORT_SEND_ONCE << 8) | ((uint64_t)REPLY << 32));
+    store64(out+8, nr);
+    store64(out+16, (uint64_t)(TASK_GET_SPECIAL_PORT+100) << 32);
+    store64(out+24, 1 | ((uint64_t)name << 32)); /* count, descriptor name */
+    store64(out+32, (uint64_t)PORT_SEND << 48); /* pad, disposition, PORT_DESCRIPTOR=0 */
+    store64(out+40, (uint64_t)MP_DARWINMSG_TRAILER << 32); /* format 0 */
+    return result(cpu, 0);
+}
+
 static mp_darwin_result message(mp_guestports *p, mp_cpu *cpu,
                                 mp_guestports_span span, void *ctx) {
     const uint64_t *x = cpu->x;
+    if (x[1] == KOBJECT_RPC) return bootstrap_get(p, cpu, span, ctx);
     const int sending = x[1] == SEND_NOW;
     /* Only nonblocking, non-vector, single-direction calls. Require zero
      * in every unused word/half-word, including descriptors and priority. */

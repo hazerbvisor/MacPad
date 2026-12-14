@@ -226,3 +226,53 @@ void mp_test_peers(const uint8_t *app, size_t size, const uint8_t *loader, size_
     printf("guest peers: %zu arithmetic leaves matched interpreter, no misses\n", stats.accepted);
 #endif
 }
+
+void mp_test_bootstrap_route(const uint8_t *app, size_t size, const uint8_t *loader,
+                              size_t len, uint64_t slide) {
+#ifdef MP_PEERS_REPLAY
+    stats = (mp_replay_stats){0};
+#endif
+    mp_ipc_t bus = {0};
+    node *s = start(&bus, SERVER, 0x7113, 71, app, size, loader, len, slide);
+    node *c = start(&bus, CLIENT, 0x5203, 17, app, size, loader, len, slide);
+    mp_guestports *service = &s->r.endpoints, *client = &c->r.endpoints;
+    CHECK(!until(s, MP_GUESTPORTS_INSERT) && !until(c, MP_GUESTPORTS_INSERT));
+    const uint32_t name = service->names[0].name, port = service->names[0].port;
+    const uint32_t local = client->names[0].name;
+    const uint32_t alias = slide == UINT64_C(0x300000000) ? 0x864103 : 0xf8108403;
+    CHECK(mp_guestports_inherit_bootstrap(client, alias, service, name));
+    CHECK(!client->remote_refs && mp_ipc_check_send(&bus, SERVER, port, CLIENT)==MP_IPC_DENIED);
+    CHECK(mp_guestports_bind_send(service, ALIAS, client, local));
+    CHECK(until(s, MP_GUESTPORTS_KEVENT)==1);
+    for (unsigned i=1; i<=2; ++i) {
+        CHECK(!until(c, MP_GUESTPORTS_MSG2) && c->r.event.trap.raw_x16==MP_GUESTPORTS_MSG2 &&
+              c->r.cpu.x[1]==UINT64_C(0x200000003) && client->remote_refs==i);
+        CHECK(mp_ipc_check_send(&bus, SERVER, port, CLIENT)==MP_IPC_OK &&
+              mp_ipc_receive_ready(&bus, CLIENT, c->r.ports.reply.port)==MP_IPC_EMPTY &&
+              mp_ipc_receive_ready(&bus, SERVER, port)==MP_IPC_EMPTY);
+    }
+    CHECK(!until(c, MP_GUESTPORTS_DEALLOC) && client->remote_refs==1);
+    CHECK(!until(c, MP_GUESTPORTS_INSERT) && client->remote_refs==2);
+    CHECK(!until(c, MP_GUESTPORTS_DEALLOC) && client->remote_refs==1);
+    CHECK(until(c, MP_GUESTPORTS_MOD_REFS)==17 &&
+          until(c, MP_GUESTPORTS_MSG2)==0x10004002);
+    for (unsigned i=2; i; --i) {
+        CHECK(!until(c, MP_GUESTPORTS_MSG2) && service->events.armed);
+        packet(&bus, s, CLIENT, local+i);
+        CHECK(until(s, MP_GUESTPORTS_KEVENT)==1 && !service->events.armed);
+        CHECK(!until(s, MP_GUESTPORTS_KEVENT) && !until(s, MP_GUESTPORTS_MSG2));
+        CHECK(!until(s, MP_GUESTPORTS_MSG2));
+        packet(&bus, c, SERVER, local+i+7);
+        CHECK(!until(c, MP_GUESTPORTS_MSG2));
+    }
+    CHECK(!until(s, MP_GUESTPORTS_CLOSE) && !client->receiver && client->remote_refs==1);
+    CHECK(until(c, 0)==MP_ROUTE_EXITED && c->r.process.status==42 && !client->remote_refs);
+    CHECK(until(s, 0)==MP_ROUTE_EXITED && s->r.process.status==42);
+    finish(s);
+    finish(c);
+    for (int i=0; i<MP_IPC_MAX_PORTS; ++i) CHECK(!bus.ports[i].id);
+#ifdef MP_PEERS_REPLAY
+    CHECK(stats.accepted && !stats.declined);
+    printf("guest bootstrap: %zu arithmetic leaves matched interpreter, no misses\n", stats.accepted);
+#endif
+}

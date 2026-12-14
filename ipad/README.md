@@ -50,14 +50,45 @@ xcodebuild -project ipad/MacPad.xcodeproj -scheme MacPad \
     CODE_SIGNING_ALLOWED=NO build
 ```
 
-## Device verification checklist
+## Verify on a physical iPad
 
-1. Record the tested commit, iPad model and OS version without a device identifier. Launch in landscape, rotate to portrait, and narrow the window. The report should remain readable at accessibility text sizes.
-2. Before running anything, confirm the guest result is **Not run**. Tap **Check host**. The guest result must not change. On a physical M4 iPad, expect ARM64 and either **Pixel verified** or a specific diagnostic.
-3. Tap **Run guest self-test**, then **Run guest again**. Observe a fresh result each time and confirm the host report stays unchanged. Repeat after backgrounding. Verify that no macOS boot or JIT capability is reported.
-4. Share the host report into a private note if desired and verify it contains no device identifier or file paths.
-5. Tap **Check guest display** and inspect all four corners: red and green above blue and white. Expect **Texture verified**. Tap **Redraw guest display**: only red and green should trade places. Rotate, then background and resume without tapping. Check that the latest pattern returns and no delayed result replaces it. Test with Metal API validation enabled. Record device and OS separately from simulator results.
-6. Optionally choose **Inspect dyld in Files** and select an authorized local loader file. Confirm that only metadata or an error appears, then cancel a second selection and check that no previous result remains. A regular text file must show an error. Confirm the loader status follows the inspection and **Session** is still **Not started**. This inspection is independent of all synthetic checks.
+Build the commit you want to verify via **Product → Run** on the paired iPad.
+Record `git rev-parse HEAD`; keep source changes out of the test build except
+local signing settings. After installation, stop debugging and reopen
+**MacPad** from the iPad Home Screen. This checks a standalone launch, not a
+simulator or a hosted Xcode build.
+
+1. Tap **Check host**. Record its environment, system and Metal result.
+2. Tap **Run guest self-test**, then **Check guest display**. Look at the
+   screen: the tiles should show red and green over blue and white. Tap
+   **Redraw guest display**; only the two top colors should swap. Record
+   the reported **Drawable** result and what you actually saw.
+3. Confirm **macOS boot → Session** still reads **Not started**. Tapping a
+   diagnostic button runs a built-in fixture. It does not send that touch to
+   the synthetic guest or to macOS.
+
+Record or share only this short result. **Share host report** just covers the
+host check. Omit serial numbers, UDIDs, accounts, signing profiles, file paths,
+system files and full device logs.
+
+```text
+Commit: <full Git SHA>; configuration: <Debug or Release>
+Device: <model>; iPadOS: <version/build>; launch: Home Screen
+Host/Metal: <environment and result>
+Synthetic guest/display: <result, drawable status, observed colors>
+Physical input delivered to guest: not available in this build
+Fresh local macOS session: not started in this build
+```
+
+**What would prove a boot later?** In a signed build that supports a real
+session, cold-launch the physical iPad app with networking off once the
+authorized local guest is ready. Record a sanitized startup trace showing the
+trusted guest build and its own `launchd`, `WindowServer` and desktop starting
+in the same session. Type a short throwaway value chosen on the spot into a
+guest app and verify its response on screen. Tie the guest input receipt and
+resulting frame to that session without logging the text or guest data.
+Simulator passes, loader metadata, host touches, texture readback and
+pre-rendered screens are not that evidence.
 
 ## Later: compare the actual runtimes
 

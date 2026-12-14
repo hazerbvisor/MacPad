@@ -7,6 +7,7 @@ case "$#:${2:-}" in
     2:--events) suffix=-events; define=-DMP_GUESTPORTS_EVENTS ;;
     2:--reset) suffix=-reset; define=-DMP_GUESTPORTS_RESET ;;
     2:--peers) suffix=-peers; define=-DMP_GUESTPORTS_PEERS; source=peers.s ;;
+    2:--bootstrap) suffix=-bootstrap; define='-DMP_GUESTPORTS_PEERS -DMP_GUESTPORTS_BOOTSTRAP'; source=peers.s ;;
     *) exit 2 ;;
 esac
 test -n "$1" || exit 2

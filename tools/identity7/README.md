@@ -8,6 +8,32 @@ and hashes. No permissions or system settings are changed. It is **not**
 a signature checker, authenticated source, approval to run software, or the
 trusted issuer required by [entryproof](../../entryproof/README.md).
 
+## Owner-local precheck (no image access)
+
+On a Mac you own or have permission to inspect, run in Terminal:
+
+```sh
+uname -m; sw_vers -buildVersion; csrutil authenticated-root status
+```
+
+This prints the reported architecture, base build and authenticated-root
+setting. It does not inspect any loader or cache files. An `arm64` result and
+enabled authenticated root make the Mac a candidate reference host, not an
+attestation. The existing hosted `25G342` metadata report is also not a
+reference pin. If the exact required build isn't already available on an
+authorized Mac, stop; don't change the Mac's OS or security settings for
+this check.
+
+Before reading reference files, the owner or trusted verifier must
+independently confirm the running installation's [secure boot policy][boot]
+and [sealed system volume][ssv], and establish that the standalone loader
+and **every cache input** come directly from their authenticated active
+system mounts. macOS can serve caches from the active OS Cryptex. Its
+[seal has a separate Apple manifest][cryptex] that can change without a
+matching change to the base build. Don't use a file just because its path,
+UUID, base build or read-only mount looks right. If you cannot independently
+establish the source, don't generate a reference pin.
+
 ## Establish the reference before comparing
 
 1. A trusted owner must independently identify a known-good installation
@@ -41,6 +67,21 @@ A match means identical recorded evidence, not admission. All successful
 reports retain `status: not-admitted`. Mismatch, read error or unsupported
 profile returns 1 with no partial report. Usage errors return 2. Keep local
 metadata private as appropriate.
+
+For a local comparison dry run, after the independently reviewed fingerprint
+and explicit paths are ready, use the existing command with `--expect`:
+
+```sh
+sh tools/identity7/check.sh --expect "$trusted_sha256" --build "$trusted_build" \
+  --loader "$loader" --main "$main_cache" \
+  --member "$first_declared_child" --member "$second_declared_child"
+```
+
+Supply exactly the declared children in table order; the two above are only
+an example. No new source pin, external access, guest execution or payload
+transfer is performed. The reference observation and candidate comparison
+must remain separate. The owner may share the precheck's three lines to
+confirm availability, but no system files or full machine reports are needed.
 
 ## Retain the compared loader without reopening it
 
@@ -101,6 +142,8 @@ including a FAT slice crossing a hash block boundary and payload changes
 that leave all inventory UUIDs intact.
 
 [adhoc]: https://github.com/apple-oss-distributions/dyld/blob/fd8d0c4d52320ebf64db34f3cb280310d905c5ae/cache_builder/SubCache.cpp#L584-L623
+[boot]: https://support.apple.com/guide/security/startup-disk-security-policy-control-sec7d92dc49f/web
 [build]: https://support.apple.com/en-us/109033
+[cryptex]: https://support.apple.com/en-gb/guide/security/secc745a0845/web
 [ssv]: https://support.apple.com/guide/security/signed-system-volume-security-secd698747c9/web
 [codesign]: https://developer.apple.com/library/archive/documentation/Security/Conceptual/CodeSigningGuide/Procedures/Procedures.html

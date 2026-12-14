@@ -13,7 +13,22 @@ _mp_ports:
     cbz x0, Lbad
     mov x20, x0
     bl Lcreate
+#ifdef MP_GUESTPORTS_BOOTSTRAP
+    cmp w25, #1
+    b.eq Lalias
+    bl Lbootstrap
+    mov w26, w23
+    bl Lbootstrap
+    cmp w23, w26
+    b.ne Lbad
+    bl Ldrop                        // two gets give two refs to the same name
+    b Lalias_ok
+Lalias:
+#endif
     mov w23, #0x6303                // host grant; not a bus or receiver name
+#ifdef MP_GUESTPORTS_BOOTSTRAP
+Lalias_ok:
+#endif
     mov x0, x20
     mov x1, x23
     mov x2, x23
@@ -185,5 +200,55 @@ Lread:
     b.ne Lbad
 Lreturn:
     ret
+
+#ifdef MP_GUESTPORTS_BOOTSTRAP
+// Bootstrap acquisition only. It does not issue a private launchd RPC.
+// The linked loader created the private reply name 0x203 at mach_init.
+Lbootstrap:
+    add x0, sp, #16
+    mov x1, #3
+    movk x1, #2, lsl #32              // MACH64_SEND_KOBJECT_CALL
+    mov x2, #0x1513                   // COPY_SEND, MAKE_SEND_ONCE
+    movk x2, #36, lsl #32
+    mov w3, w20
+    movk x3, #0x203, lsl #32
+    movz x4, #3409, lsl #32           // task_get_special_port
+    movz x5, #0x203, lsl #32
+    mov w6, #64
+    mov x7, xzr
+    movz x9, #1, lsl #32              // NDR little endian
+    mov w10, #4                      // TASK_BOOTSTRAP_PORT
+    stp x2, x3, [sp, #16]
+    stp x4, x9, [sp, #32]
+    str w10, [sp, #48]
+    mov x16, #-47
+    svc #0x80
+    cbnz x0, Lbad
+    ldp x9, x10, [sp, #16]
+    movz x11, #0x1200                 // local PORT_SEND_ONCE
+    movk x11, #0x8000, lsl #16        // complex reply
+    movk x11, #40, lsl #32
+    cmp x9, x11
+    b.ne Lbad
+    cmp x10, x5
+    b.ne Lbad
+    ldr x9, [sp, #32]
+    movz x11, #3509, lsl #32
+    cmp x9, x11
+    b.ne Lbad
+    ldr w9, [sp, #40]
+    cmp w9, #1                       // single port descriptor
+    b.ne Lbad
+    ldr w23, [sp, #44]               // guest-local name from descriptor
+    cbz w23, Lbad
+    ldp x9, x10, [sp, #48]
+    movz x11, #17, lsl #48            // PORT_SEND, no pads or type bits
+    cmp x9, x11
+    b.ne Lbad
+    movz x11, #8, lsl #32             // minimal format-0 trailer
+    cmp x10, x11
+    b.ne Lbad
+    ret
+#endif
 
 #include "events.inc"

@@ -169,6 +169,42 @@ checks each translated arithmetic block on the longer two-guest slices
 against the interpreter. The short slices still use the interpreter.
 This is an offline comparison, not live JIT or an iPad measurement.
 
+## Inherited task bootstrap port
+
+Apple's published launchd [bootstrap initialization][bootstrapinit] reads the
+task's bootstrap port before querying its own service namespace. That is
+distinct from a service-name lookup. The opted-in post-handoff path supports
+the self task's [task_get_special_port request][getspecial] for
+[TASK_BOOTSTRAP_PORT (4)][specialkind] only. The ARM64 little-endian request
+uses the scalar [kernel-object mach_msg2 wrapper][miguser] with message IDs
+3409 and [3509][migreply]. Its success reply contains one
+[send-right descriptor][descr] and a minimal format-0 trailer. A task with
+an explicitly empty source receives a null descriptor. No Apple code is
+copied into this probe.
+
+The trusted scheduler can install one inherited send source with
+`mp_guestports_inherit_bootstrap`. It must name a live guest-owned
+receive right, on the same private bus, with a live send reference.
+The name stays guest-local. Knowing it gives no right: only a complete,
+writable request addressed to the caller's own task port and empty owned
+reply port can copy out a send right. Wire data must match the trap
+registers. Repeated valid calls copy a reference to the same local name;
+deallocating the last user ref revokes that grant without removing the
+retained source. No grant is adopted, restored after external revocation,
+or retargeted after receiver replacement. No request is sent to any host
+Mach port. This combined copyout does not provide general send-once,
+descriptor transfer, or task special-port setters.
+
+The `--bootstrap` fixture obtains the name from the kernel reply, uses it
+for two peer message exchanges and rejects the stale right after receiver
+replacement. Neither fixture implements lookup inside the bootstrap
+service. The public historical [bootstrap_look_up wrapper][lookupexample]
+uses a separate launchd protocol. A trace from the intended Apple
+libxpc/launchd build is needed before attempting that protocol, including
+request/reply descriptors, rights, audit trailers and blocking semantics.
+Nothing here demonstrates Apple launchd, modern lookup, an iPad boot or
+live JIT.
+
 These profiles are not Apple's launchd, dyld, XNU or a macOS boot test.
 They do not model general kqueue, multi-set membership, right transfer,
 dynamic service registration or lookup, complex messages, blocking waits,
@@ -208,3 +244,10 @@ the public design and ABI; the profile restrictions are MacPad's own.
 [options]: https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/mach/message.h#L1007-L1029
 [errors]: https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/mach/message.h#L1330-L1377
 [wire]: ../darwinmsg/
+[bootstrapinit]: https://github.com/apple-oss-distributions/launchd/blob/d448a1c8f70a61202f8705f94337f686b87c30c4/liblaunch/libbootstrap.c#L37-L44
+[getspecial]: https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/mach/task.defs#L195-L208
+[specialkind]: https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/mach/task_special_ports.h#L74-L79
+[miguser]: https://github.com/apple-oss-distributions/bootstrap_cmds/blob/main/migcom.tproj/user.c#L187-L207
+[migreply]: https://github.com/apple-oss-distributions/bootstrap_cmds/blob/main/migcom.tproj/server.c#L541-L548
+[descr]: https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/mach/message.h#L366-L397
+[lookupexample]: https://github.com/apple-oss-distributions/launchd/blob/d448a1c8f70a61202f8705f94337f686b87c30c4/liblaunch/libbootstrap.c#L172-L199

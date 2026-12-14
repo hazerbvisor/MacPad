@@ -47,7 +47,7 @@ typedef struct mp_guestports {
      * backlinks are detached before either table can be released. */
     struct mp_guestports *sender, *receiver;
     mp_darwinmsg_name_t remote;
-    uint8_t remote_refs;
+    uint8_t remote_refs, bootstrap;
 } mp_guestports;
 
 /* Opt in with a fresh output after guestinit_open. The host must reserve
@@ -74,6 +74,16 @@ int mp_guestports_enable_events(mp_guestports *p, uint32_t fd);
  * close each table on task termination before releasing either task. */
 int mp_guestports_bind_send(mp_guestports *client, uint32_t alias,
                             mp_guestports *service, uint32_t receive_name);
+
+/* Trusted scheduler only. Install TASK_BOOTSTRAP_PORT from an authorized
+ * private guest receive endpoint, with the same restrictions as bind_send.
+ * No guest-visible right exists until the self task's validated RPC copies
+ * one out. The installed right survives dropping guest user references;
+ * retiring either endpoint invalidates it. Passing NULL service and both
+ * names 0 explicitly models a task with no inherited bootstrap port.
+ * The default, without this opt-in, does not handle task special-port RPCs. */
+int mp_guestports_inherit_bootstrap(mp_guestports *client, uint32_t alias,
+                                    mp_guestports *service, uint32_t receive_name);
 
 /* Dispatch a real SVC stop once. The scheduler supplies caller, not guest
  * registers. Handle only after both startup rights exist. Mach replies
