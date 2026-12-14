@@ -1,43 +1,60 @@
 # Isolated entry-instruction proof
 
-Run `sh entryproof/test.sh`. The only issuer in this repository is private to
-the test. It uses a self-authored sparse byte vector, **not a Mach-O or a
-system file**. There is no filename argument, device hook or default issuer.
+Run `sh entryproof/test.sh` with a C11 compiler and Python 3. The tests
+supply their own original data. There is **no default authority**, guest
+file argument, device hook or route from the metadata inspector to execution.
 
-`mp_entryproof_check` requires [bootplan](../bootplan) to validate the numeric
-mapping at a nonzero slide before invoking a mandatory trusted issuer. The
-issuer must independently authenticate and authorize the exact immutable
-slice, match its metadata and cache to the manifest, and supply four bytes
-at the checked slice-relative entry. The plan compares **provided** hashes;
-it does not compute or attest them. A metadata report, a UUID alone or a
-digest copied from the observed file cannot provide that trust.
-
-The private retirement check accepts only the SP-to-X0 move predicted by
+Both checks allow just the SP-to-X0 move predicted by
 [Apple's published ARM64 entry](https://github.com/apple-oss-distributions/dyld/blob/fd8d0c4d52320ebf64db34f3cb280310d905c5ae/dyld/dyldStartup.s#L85-L90).
-The interpreter fetches the issuer's word once, without data access, service
-dispatch, JIT or continuation. The check requires a one-instruction budget
-stop, PC advanced by four, X0 changed to the initial SP, and every other
-register unchanged. Other first instructions, including authentication
-instructions, fail **before** interpretation. Only relative offsets survive
-success. This is not proof of stack construction, self-rebase or boot.
+Other instructions, including authentication instructions, fail before
+interpretation. The interpreter must fetch once, stop at its one-instruction
+budget, advance PC by four, copy the initial SP to X0, and change nothing
+else. No data accesses, host executable mappings, service dispatch, JIT or
+continuation. Only relative offsets survive success; failures clear output.
+This is not proof of stack contents, self-rebase, live dyld or macOS boot.
 
-## Why the observed macOS profile cannot pass
+## Plain ARM64
 
-The [25G342 host inventory](https://github.com/hazerbvisor/MacPad/actions/runs/49176876951/job/151280328549)
-was metadata only. Current plan policy rejects raw subtype `0x80000002`,
-header flag `MH_TWOLEVEL` and the `SG_NORELOC` segment independently. It
-cannot represent all format-12 chain requirements. Do not remove those
-fields, cast ARM64e to ARM64, or feed a system image to the test.
+`mp_entryproof_check` requires [bootplan](../bootplan) to validate an
+independently pinned numeric mapping at a nonzero slide. The trusted issuer
+must authenticate and authorize the exact immutable slice, match its metadata
+and cache to the manifest, and supply the four unchanged entry bytes.
+The plan compares provided hashes; it cannot attest them. The test uses a
+sparse byte vector, not a Mach-O or a system file. The ARM64e profile below
+is **still rejected** by this plan and the normal runtime.
 
-A future **one-word-only** route needs a trusted local verifier and its own
-exact profile policy, not broader full-process privileges. Authenticate the
-selected FAT slice, OS build and cache set against independent pins; check
-the seven segments, commands, permissions, 16 KiB layout and USERLAND24
-metadata without rewriting pointers. Verify the entire aligned thread entry
-lies in file-backed RX code. For this observation the entry offset is
-`0x49c0` **within the slice**; derive it again, check all additions, and
-apply the FAT offset only to the file read and the guest slide only to PC.
-Check for mapping collisions and preserve the original bytes. Only then
-could an authorized owner issue the word to the isolated check. Neither a
-real verifier nor that ARM64e route is present. Supporting later instructions
-and authenticated relocations is a separate, still-unmet requirement.
+## Seven-segment ARM64e
+
+`mp_entryproof7_check` is a separate, interpreter-only check. A trusted local
+owner must authorize this operation on an immutable whole wrapper and verify
+its build, wrapper, selected slice and complete ordered cache set against
+independent, authenticated expectations. This includes verifying guest
+reservations. The [identity7](../tools/identity7/) content comparison can
+supply a snapshot, **not** permission: a report, UUID or fingerprint obtained
+from the candidate is not a trust anchor. The only authority here is private
+to the original test. No Apple image has been admitted or run.
+
+After explicit authorization the check reparses those same bytes. It requires
+one ARM64 slice, raw subtype `0x80000002`, flags `0x85`, the seven ordered
+segments and section attributes, a file-backed RX thread entry, bounded
+auxiliary commands and a read-only [chain census](../bootloader/) across
+five USERLAND24 pages. It neither rewrites slots nor treats signed pointers
+as plain. The app, full cache, loader and stack reservations must be 16 KiB
+aligned, nonoverlapping and below the 48-bit ceiling. Nothing is mapped.
+
+The [25G342 inventory](https://github.com/hazerbvisor/MacPad/actions/runs/49263406249/job/151671052534)
+is a metadata reference only. The policy deliberately narrows some details
+(e.g. command lengths and section layout) and may refuse a real file.
+The entry is derived again and checked against the pin, never hardcoded to
+the observed `0x49c0`. The FAT offset adjusts the byte read, not the guest
+PC; the slide adjusts the guest PC, not the read. The callback cannot choose
+the instruction.
+
+`fixture7.py` constructs original thin and FAT wrappers with entry `0x4230`
+and three inert cache members. It checks fixed identity7 fingerprints,
+rejects changes to each input, replaces and removes every path, then embeds
+the retained bytes, identity and cache bounds into the temporary C test.
+The test compares against a separate original, checks four slides, and
+exercises denials for missing trust, changed references, invalid reservations,
+malformed metadata, unsupported chain slots and all single-bit entry changes.
+No system files, signature validation or cache mapping are involved.

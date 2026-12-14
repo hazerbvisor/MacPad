@@ -6,9 +6,21 @@ sh tests/bootrestart/test.sh --qemu  # also replay the emitted AArch64 arithmeti
 ```
 
 The requirements match [bootcache](../bootcache/): Clang (including its
-AArch64 assembler), ld64.lld, Python 3, a C11 compiler, and optionally
-`AARCH64_CC` plus `QEMU`. The test builds all translation units with
+AArch64 assembler), ld64.lld, Python 3, a C11 compiler, and for `--qemu`
+a static AArch64 toolchain (`AARCH64_CC`, default `aarch64-linux-gnu-gcc`)
+and a user-mode runner (`QEMU`, default `qemu-aarch64`).
+The test builds all translation units with
 `MP_BOOTROUTE_CACHE_TEST`. It does not enable a route in the iPad app.
+
+The Linux smoke job runs `--qemu` independently of the macOS jobs. It
+compares **each** app/layout's arithmetic call count to the interpreter
+capture from that build, including repeated blocks. The replay must
+produce all eight results and the complete control summary. A second
+build with one required translation removed must reject the missing
+block even when interpreter fallback produces the same exit code.
+This is offline replay of an original fixture, not evidence of live JIT,
+an Apple loader instruction or a device boot. The macOS and unsigned
+iPad build checks must still pass on the same revision.
 
 ## What runs
 

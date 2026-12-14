@@ -36,7 +36,7 @@ case. Neither a match nor an absent loader predicts whether macOS will boot.
   header extents 400–1024 bytes. Requires ordinary mappings and corresponding
   per-mapping slide records to agree. Checks file and VM spans, first mapping
   against each member's own declared base, and non-overlap across members.
-  Allows VM gaps. Reports the version word only for nonempty slide ranges
+  Allows VM gaps. By default reports only the version for nonempty slide ranges
   inside final read-only linkedit. `auth_data` is a mapping flag, not an
   inspection of pointer contents. No slide or fixup is applied.
 - Uses 24-byte records through header extent 456 and 56-byte records after
@@ -46,7 +46,7 @@ case. Neither a match nor an absent loader predicts whether macOS will boot.
 - When present, requires the loader header, commands and four-byte entry span
   in the same RX-labeled mapping; checks the adjusted `LC_UNIXTHREAD` PC
   when present. Does not verify section membership, instructions, code
-  signatures, hashes, cache paths, slide contents or authenticity. Unsupported
+  signatures, hashes, cache paths, fixup words or authenticity. Unsupported
   layouts can fail even for valid files. Build is a caller label.
 - Uses the [preflight reader](macpad_preflight.py): maximum 32 bytes per
   read, 64 KiB per file, final symlinks rejected. Files inspected sequentially
@@ -55,6 +55,24 @@ case. Neither a match nor an absent loader predicts whether macOS will boot.
   2 on invalid arguments. No cache payload copy, execution, or host mapping.
 
 `sh tools/test.sh` runs the isolated command on original inert metadata only.
+
+## Optional v5 page-start checks
+
+Add `--check-v5` to the complete-set command for a narrow macOS arm64e
+check. Every writable-maximum data row must have v5 slide information;
+other rows must not. The tool checks page size (16 KiB), count, exact
+table size, value-add (main VM base, not the child's), and every first
+offset or no-rebase marker. Packed tables may be unaligned. It returns
+a versioned `slide_v5` summary with mapping, page and nonempty-page counts.
+At least one data row is required. It still does not follow pointer chains.
+
+This mode rejects `--list-only`, mixed versions, invalid rows and inputs
+exceeding the **unchanged** 64 KiB metadata budget per file, rather than
+sampling starts or silently skipping checks. It does not change the
+default inventory or identity7 observations. See the separate
+[C metadata reader](../cachemeta/README.md#separate-arm64e-v5-metadata-reader)
+for the narrower 552-byte universal profile, independent sparse tests
+and references to Apple's format and builder. Neither path admits a cache.
 
 ## Format sources
 

@@ -77,7 +77,16 @@ private struct LoaderDiagnostics: View {
 
     var body: some View {
         Section {
-            Label("macOS loader", systemImage: "doc.text.magnifyingglass")
+            Label("macOS boot", systemImage: "desktopcomputer")
+                .font(.title2.weight(.semibold))
+            LabeledContent("Session", value: "Not started")
+            LabeledContent("Loader", value: inspecting ? "Inspecting…" : result?.gate ?? "Not inspected")
+            Text("This build can inspect a loader, but cannot start macOS. It does not verify a matching shared cache.")
+                .foregroundStyle(.secondary)
+        }
+
+        Section {
+            Label("Loader inspection", systemImage: "doc.text.magnifyingglass")
                 .font(.title2.weight(.semibold))
             Button("Inspect dyld in Files") {
                 result = nil

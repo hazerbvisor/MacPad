@@ -11,17 +11,22 @@ enum {
 #define SEND_NOW UINT64_C(0x400000011) /* MQ_CALL | SEND_MSG | SEND_TIMEOUT */
 #define RECV_NOW UINT64_C(0x102)       /* RCV_MSG | RCV_TIMEOUT */
 
-int mp_guestports_open(mp_guestports *p, mp_guestinit *task, uint32_t first) {
-    if (!p || !task || !task->bus || !first ||
-        first >= UINT32_MAX - (MP_IPC_MAX_PORTS - 1u) * 0x100u) return 0;
-    mp_guestports fresh = {.task = task};
-    for (uint32_t i = 0; i < MP_IPC_MAX_PORTS; ++i) {
-        uint32_t name = first + 0x100u*i;
-        if (name == task->self.name || name == task->reply.name) return 0;
-        fresh.names[i] = (mp_darwinmsg_name_t){task->self.task, name, 0};
-    }
-    *p = fresh;
+static int in_range(uint32_t name, uint32_t first, uint32_t count) {
+    return name >= first && !((name-first) & 0xffu) && (name-first)/0x100u < count;
+}
+
+int mp_guestports_open_range(mp_guestports *p, mp_guestinit *task,
+                             uint32_t first, uint32_t limit) {
+    if (!p || !task || !task->bus || !first || !limit ||
+        first + (uint64_t)(limit-1)*0x100u >= UINT32_MAX ||
+        in_range(task->self.name, first, limit) || in_range(task->reply.name, first, limit))
+        return 0;
+    *p = (mp_guestports){.task=task, .first=first, .limit=limit};
     return 1;
+}
+
+int mp_guestports_open(mp_guestports *p, mp_guestinit *task, uint32_t first) {
+    return mp_guestports_open_range(p, task, first, MP_IPC_MAX_PORTS);
 }
 
 void mp_guestports_close(mp_guestports *p) {
@@ -48,34 +53,88 @@ static mp_darwin_result allocate(mp_guestports *p, mp_cpu *cpu,
     uint64_t addr = cpu->x[2];
     if ((cpu->x[1] != RIGHT_RECEIVE && cpu->x[1] != RIGHT_SET) || !addr || (addr & 3))
         return MP_DARWIN_UNSUPPORTED;
-    if (p->count == MP_IPC_MAX_PORTS) return result(cpu, NO_SPACE);
+    if (p->issued == p->limit) return result(cpu, NO_SPACE);
+    size_t i = 0;
+    while (i < p->count && (!p->closed[i] || p->refs[i])) ++i;
+    if (i == MP_IPC_MAX_PORTS) return result(cpu, NO_SPACE);
     /* Borrow the entire write span first: no partial copyout, orphan
      * receive right or consumed bus ID on a failed write. */
     uint8_t *out = span(ctx, addr, 4, 1);
     if (!out) return MP_DARWIN_UNSUPPORTED;
-    mp_darwinmsg_name_t *binding = &p->names[p->count];
+    mp_darwinmsg_name_t fresh = {p->task->self.task, p->first + 0x100u*p->issued, 0};
     if (cpu->x[1] == RIGHT_RECEIVE) {
-        mp_ipc_status_t rc = mp_ipc_create(p->task->bus, binding->task,
-                                            QUEUE_DEPTH, &binding->port);
+        mp_ipc_status_t rc = mp_ipc_create(p->task->bus, fresh.task, QUEUE_DEPTH, &fresh.port);
         if (rc == MP_IPC_LIMIT) return result(cpu, RESOURCE_SHORTAGE);
         if (rc != MP_IPC_OK) return MP_DARWIN_INVALID;
     }
-    for (unsigned i = 0; i < 4; ++i) out[i] = (uint8_t)(binding->name >> (8*i));
-    ++p->count;
+    for (unsigned j = 0; j < 4; ++j) out[j] = (uint8_t)(fresh.name >> (8*j));
+    p->names[i] = fresh;
+    p->closed[i] = 0;
+    ++p->issued;
+    if (i == p->count) ++p->count;
     return result(cpu, 0);
 }
 
+static int live_send(const mp_guestports *p, const mp_darwinmsg_name_t *b) {
+    return mp_ipc_check_send(p->task->bus, b->task, b->port, b->task) == MP_IPC_OK;
+}
+
 static mp_darwin_result insert(mp_guestports *p, mp_cpu *cpu) {
-    if (cpu->x[1] != cpu->x[2] || cpu->x[3] != MAKE_SEND)
+    const uint64_t how = cpu->x[3];
+    if (cpu->x[1] != cpu->x[2] || (how != MAKE_SEND && how != MP_DARWINMSG_COPY_SEND))
         return MP_DARWIN_UNSUPPORTED;
     size_t i = find(p, cpu->x[1]);
-    /* This single-grant bus cannot faithfully count a second MAKE_SEND. */
-    if (i == p->count || !p->names[i].port || p->made_send[i]) return MP_DARWIN_UNSUPPORTED;
+    if (i == p->count || !p->names[i].port || p->refs[i] == UINT8_MAX)
+        return MP_DARWIN_UNSUPPORTED;
     const mp_darwinmsg_name_t *b = &p->names[i];
-    mp_ipc_status_t rc = mp_ipc_grant_send(p->task->bus, b->task, b->port, b->task);
-    if (rc == MP_IPC_LIMIT) return result(cpu, RESOURCE_SHORTAGE);
-    if (rc != MP_IPC_OK) return MP_DARWIN_UNSUPPORTED;
-    p->made_send[i] = 1;
+    /* A new reference is not a new bus grant. Never restore a revoked
+     * right through COPY_SEND or a repeated MAKE_SEND. */
+    if (p->refs[i]) {
+        if (!live_send(p, b)) return MP_DARWIN_UNSUPPORTED;
+    } else {
+        if (how != MAKE_SEND) return MP_DARWIN_UNSUPPORTED;
+        mp_ipc_status_t rc = mp_ipc_grant_send(p->task->bus, b->task, b->port, b->task);
+        if (rc == MP_IPC_LIMIT) return result(cpu, RESOURCE_SHORTAGE);
+        if (rc != MP_IPC_OK) return MP_DARWIN_UNSUPPORTED;
+    }
+    ++p->refs[i];
+    return result(cpu, 0);
+}
+
+/* launchd's service reset: drop the receiver, then drop the resulting
+ * dead name. No notifications or transfer of the receive right. */
+static mp_darwin_result release(mp_guestports *p, mp_cpu *cpu, int receive) {
+    const uint64_t name = cpu->x[1];
+    if (name > UINT32_MAX || (receive && (cpu->x[2] != RIGHT_RECEIVE ||
+        (cpu->x[3] != UINT32_MAX && cpu->x[3] != UINT64_MAX))))
+        return MP_DARWIN_UNSUPPORTED;
+    if (!name || name == UINT32_MAX) return result(cpu, receive ? INVALID_NAME : 0);
+    size_t i = find(p, name);
+    if (i == p->count)
+        return in_range((uint32_t)name, p->first, p->issued) ?
+            result(cpu, INVALID_NAME) : MP_DARWIN_UNSUPPORTED;
+    if (p->closed[i]) {
+        if (!p->refs[i]) return result(cpu, INVALID_NAME);
+        if (receive) return result(cpu, INVALID_RIGHT);
+        --p->refs[i];
+        return result(cpu, 0);
+    }
+    mp_darwinmsg_name_t *b = &p->names[i];
+    if (!b->port) return MP_DARWIN_UNSUPPORTED; /* no set destruction */
+    if (p->refs[i] && !live_send(p, b)) return MP_DARWIN_UNSUPPORTED;
+    if (receive) {
+        if (mp_ipc_destroy(p->task->bus, b->task, b->port) != MP_IPC_OK)
+            return MP_DARWIN_UNSUPPORTED;
+        b->port = 0;
+        p->member_of[i] = 0;
+        p->closed[i] = 1; /* any send refs now denote a dead name */
+    } else {
+        if (!p->refs[i]) return result(cpu, INVALID_RIGHT);
+        if (p->refs[i] == 1 &&
+            mp_ipc_revoke_send(p->task->bus, b->task, b->port, b->task) != MP_IPC_OK)
+            return MP_DARWIN_UNSUPPORTED;
+        --p->refs[i];
+    }
     return result(cpu, 0);
 }
 
@@ -96,7 +155,7 @@ static mp_darwin_result move_member(mp_guestports *p, mp_cpu *cpu) {
     if (after) {
         size_t set = find(p, after);
         if (set == p->count) return MP_DARWIN_UNSUPPORTED;
-        if (p->names[set].port) return result(cpu, INVALID_RIGHT);
+        if (p->closed[set] || p->names[set].port) return result(cpu, INVALID_RIGHT);
     } else if (!p->member_of[i]) {
         return result(cpu, NOT_IN_SET);
     }
@@ -178,7 +237,7 @@ static mp_darwin_result events(mp_guestports *p, mp_cpu *cpu,
         const uint64_t id = le64(in), flags = le64(in+8), cookie = le64(in+24);
         size_t set = find(p, id);
         if ((flags != add && flags != del) || le64(in+16) || set == p->count ||
-            p->names[set].port || (flags == add && q->set && q->set != id))
+            p->closed[set] || p->names[set].port || (flags == add && q->set && q->set != id))
             return MP_DARWIN_UNSUPPORTED;
         uint8_t *out = span(ctx, x[3], EVENT_SIZE, 1);
         if (!out) return MP_DARWIN_UNSUPPORTED;
@@ -208,7 +267,7 @@ static mp_darwin_result events(mp_guestports *p, mp_cpu *cpu,
     if (!out) return MP_DARWIN_UNSUPPORTED;
     if (!q->set || !q->armed) return bsd(cpu, 0, 0);
     size_t set = find(p, q->set);
-    if (set == p->count || p->names[set].port) return MP_DARWIN_INVALID;
+    if (set == p->count || p->closed[set] || p->names[set].port) return MP_DARWIN_INVALID;
     size_t i = ready_member(p, set);
     if (i == p->count) return bsd(cpu, 0, 0);
     store64(out, q->set);
@@ -236,9 +295,9 @@ static mp_darwin_result message(mp_guestports *p, mp_cpu *cpu,
     if (size < MP_DARWINMSG_HEADER + (sending ? 0u : MP_DARWINMSG_TRAILER) ||
         size > (sending ? MP_DARWINMSG_MAX_SEND : MP_GUESTDATA_CAPACITY) ||
         (size & 3) || size-1 > UINT64_MAX-x[0]) return MP_DARWIN_UNSUPPORTED;
-    size_t i = find(p, sending ? x[3] : x[5] >> 32);
-    if (i == p->count) return MP_DARWIN_UNSUPPORTED;
-    const mp_darwinmsg_name_t *b = &p->names[i];
+    const uint32_t name = (uint32_t)(sending ? x[3] : x[5] >> 32);
+    size_t i = find(p, name);
+    if (i == p->count && !in_range(name, p->first, p->issued)) return MP_DARWIN_UNSUPPORTED;
     const size_t n = (size_t)size;
     uint8_t *bytes = span(ctx, x[0], n, !sending);
     if (!bytes) return MP_DARWIN_UNSUPPORTED;
@@ -247,10 +306,13 @@ static mp_darwin_result message(mp_guestports *p, mp_cpu *cpu,
     mp_guestdata_t memory = {0};
     if (mp_guestdata_add(&memory, x[0], n, sending ? MP_GUESTDATA_RO : MP_GUESTDATA_RW,
                          bytes) != MP_GUESTDATA_OK) return MP_DARWIN_INVALID;
+    if (sending && (le64(bytes) != x[2] || le64(bytes+8) != x[3] || le64(bytes+16) != x[4]))
+        return MP_DARWIN_UNSUPPORTED;
+    if (i == p->count || p->closed[i])
+        return result(cpu, sending ? SEND_INVALID_DEST : RCV_INVALID_NAME);
+    const mp_darwinmsg_name_t *b = &p->names[i];
     if (sending) {
-        if (le64(bytes) != x[2] || le64(bytes+8) != x[3] || le64(bytes+16) != x[4])
-            return MP_DARWIN_UNSUPPORTED;
-        if (!p->made_send[i]) return result(cpu, SEND_INVALID_DEST);
+        if (!p->refs[i]) return result(cpu, SEND_INVALID_DEST);
         mp_ipc_status_t rc = mp_darwinmsg_send(p->task->bus, &memory, b->task, b,
                                                 x[0], size, MP_DARWINMSG_SEND);
         if (rc == MP_IPC_FULL) return result(cpu, SEND_TIMED_OUT);
@@ -299,6 +361,8 @@ mp_darwin_result mp_guestports_handle(mp_guestports *p, uint32_t caller,
     if (trap->raw_x16 == MP_GUESTINIT_TASK_SELF) return result(cpu, t->self.name);
     if (cpu->x[0] != t->self.name) return MP_DARWIN_UNSUPPORTED;
     if (trap->raw_x16 == MP_GUESTPORTS_ALLOCATE) return allocate(p, cpu, span, ctx);
+    if (trap->raw_x16 == MP_GUESTPORTS_DEALLOC) return release(p, cpu, 0);
+    if (trap->raw_x16 == MP_GUESTPORTS_MOD_REFS) return release(p, cpu, 1);
     if (trap->raw_x16 == MP_GUESTPORTS_MOVE) return move_member(p, cpu);
     if (trap->raw_x16 == MP_GUESTPORTS_INSERT) return insert(p, cpu);
     return MP_DARWIN_UNSUPPORTED;

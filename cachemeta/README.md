@@ -79,3 +79,45 @@ The metadata tests use zero bytes for the section body and never interpret
 them. The separate [guest mapper](../cachemap/) adds independent fixture
 reference checks before interpreting its own original probe. This
 does not validate real cache layouts, boot a system or implement dyld restart.
+
+## Separate arm64e v5 metadata reader
+
+`mp_cache_v5_inspect` addresses a specific incompatibility: the inert API
+above rejects nonempty parallel mapping tables and requires each child to
+repeat the main region. The modern split builder emits **both** 32-byte
+ordinary and 56-byte mapping-with-slide records, and puts a child's own VM
+start with zero size and maximum slide in that child's header. The main
+file records the bounds and each member's UUID and VM offset.
+[Builder and child types](https://github.com/apple-oss-distributions/dyld/blob/fd8d0c4d52320ebf64db34f3cb280310d905c5ae/cache_builder/SubCache.cpp#L1320-L1462),
+[table offsets and regions](https://github.com/apple-oss-distributions/dyld/blob/fd8d0c4d52320ebf64db34f3cb280310d905c5ae/cache_builder/SubCache.cpp#L1490-L1646).
+
+The separate reader takes an immutable, main-first set of caller-supplied
+sizes and a bounded read callback (1–32 bytes). It checks the two arrays
+agree, file continuity, member identity labels, declared signature extents,
+and disjoint VM spans and slide tables. It accepts the 552-byte macOS
+arm64e universal profile, including development mains with production
+shared members and matching-flavor stubs. At least one writable-maximum
+mapping with v5 information is required. A slide table must fit the same
+member's final read-only mapping. The v5 count and value-add must match
+the data row and the main base respectively. Each 16 KiB page start is
+either 0xffff or an eight-byte-aligned **byte** offset to a full slot.
+The tables themselves may be packed without eight-byte alignment.
+[Runtime bounds](https://github.com/apple-oss-distributions/dyld/blob/fd8d0c4d52320ebf64db34f3cb280310d905c5ae/dyld/SharedCacheRuntime.cpp#L218-L271),
+[slide location](https://github.com/apple-oss-distributions/dyld/blob/fd8d0c4d52320ebf64db34f3cb280310d905c5ae/dyld/SharedCacheRuntime.cpp#L330-L389),
+[v5 format](https://github.com/apple-oss-distributions/dyld/blob/fd8d0c4d52320ebf64db34f3cb280310d905c5ae/include/mach-o/dyld_cache_format.h#L533-L549),
+[page starts](https://github.com/apple-oss-distributions/dyld/blob/fd8d0c4d52320ebf64db34f3cb280310d905c5ae/cache_builder/SubCache.cpp#L2157-L2189),
+[chunk alignment](https://github.com/apple-oss-distributions/dyld/blob/fd8d0c4d52320ebf64db34f3cb280310d905c5ae/cache_builder/Chunk.cpp#L181-L184),
+[table length](https://github.com/apple-oss-distributions/dyld/blob/fd8d0c4d52320ebf64db34f3cb280310d905c5ae/cache_builder/NewSharedCacheBuilder.cpp#L4785-L4810).
+
+MacPad limits this profile to 2–128 files, 32 rows per member, 1,024 rows
+overall, 32 GiB each for total declared file bytes and the VM region, and
+thus at most 4 MiB of page starts. `mp_cache_v5_locate` resolves one
+nonempty slid span to a member index and 64-bit file offset without
+reading its bytes; a gap or crossing a mapping boundary fails.
+
+`sh cachemeta/test.sh` also exercises this profile on original sparse
+metadata, including offsets above 4 GiB and every possible 16-bit start.
+No suffix, payload page, fixup chain or signature contents are needed.
+This is **not** cryptographic verification, rebasing, pointer signing,
+guest admission or permission to map or execute. It neither changes
+the older tests' admission policy nor establishes boot compatibility.

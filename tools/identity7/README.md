@@ -42,6 +42,33 @@ reports retain `status: not-admitted`. Mismatch, read error or unsupported
 profile returns 1 with no partial report. Usage errors return 2. Keep local
 metadata private as appropriate.
 
+## Retain the compared loader without reopening it
+
+For a trusted local caller only, `check.checked_snapshot(helper, *,
+expected, build, loader, main, members)` takes a trusted build of
+`profile.c`, the independent lowercase hex fingerprint, build label and
+explicit paths (children as a list or tuple). The command line has no
+snapshot mode. Do not take the helper from a candidate or guest.
+
+The immutable `wrapper` bytes include any FAT container. The API retains
+the same blocks it hashes, then checks the final whole-object and selected
+slice hashes again. The result also carries canonical `evidence_json` bytes,
+the raw 32-byte `evidence_sha256`, and the main cache's unslid `cache_base`,
+`cache_size` and `cache_max_slide` read from the first **hashed** cache block
+and cross-checked against the inventory. The v1 fingerprint is unchanged.
+Failure raises; never fall back to opening the paths again. Keep the object
+in process and do not serialize it. No cache payload is retained; later
+cache use requires separate verification of the exact bytes to be used.
+
+This is **data, not an issuer**. A trusted consumer must check authorization
+separately, rederive the layout and entry from this exact wrapper, and not
+accept a constructed object or a caller-supplied digest as proof of origin.
+A match does not establish Apple provenance. For example, [Apple's published
+cache builder][adhoc] marks the code directory ad hoc and supplies an empty
+CMS blob. This is separate from [signed-volume protection][ssv] in a verified
+boot chain. Neither the cache UUID nor a signature check of the standalone
+loader attests the source of the entire split cache.
+
 ## Scope and next gate
 
 The [C profile](../../bootloader/README.md) must identify a single ARM64
@@ -59,21 +86,21 @@ C11 and Python 3.9+ are required. Limit: 64 MiB standalone file, 32 GiB
 aggregate, 128 cache files, 256 KiB hash reads. Final symlinks and duplicate
 files fail. Metadata and hashing share a file descriptor per input. Stat
 checks across the set catch common changes, **not** an atomic snapshot.
-Use stable, trusted inputs. A future verifier must authenticate the exact
-immutable bytes it uses, not reopen these paths on the strength of a match.
+Use stable, trusted inputs. A consumer must authenticate the exact immutable
+bytes it uses, not reopen these paths on the strength of a match.
 
-For the first instruction only, a separate checked ARM64e route would need
-to rederive the entry on that snapshot, validate guest mappings and stack,
-and issue only the unchanged entry word at a nonzero guest slide. Require
-one fetch, the expected SP-to-X0 state transition, no accesses or services,
-then stop. Do not weaken the current plain-ARM64 planner or replace the
-observed word with a known opcode. Even success would not establish dyld
-self-rebase, system dependency resolution, launchd or a desktop.
+The separate [ARM64e entry proof](../../entryproof/README.md) rederives the
+entry from the immutable wrapper and validates guest placement before
+interpreting one unchanged instruction. The test connects these components
+only for original fixtures. No production authority is configured and no
+Apple loader instruction has run. Even a genuine one-word result would not
+establish dyld self-rebase, dependency resolution, launchd or a desktop.
 
 `sh tools/identity7/check.sh --test` uses only original inert metadata,
 including a FAT slice crossing a hash block boundary and payload changes
 that leave all inventory UUIDs intact.
 
+[adhoc]: https://github.com/apple-oss-distributions/dyld/blob/fd8d0c4d52320ebf64db34f3cb280310d905c5ae/cache_builder/SubCache.cpp#L584-L623
 [build]: https://support.apple.com/en-us/109033
 [ssv]: https://support.apple.com/guide/security/signed-system-volume-security-secd698747c9/web
 [codesign]: https://developer.apple.com/library/archive/documentation/Security/Conceptual/CodeSigningGuide/Procedures/Procedures.html

@@ -8,6 +8,8 @@ extern "C" {
 #endif
 
 #define MP_GUESTPORTS_ALLOCATE (UINT64_MAX - 15)
+#define MP_GUESTPORTS_DEALLOC  (UINT64_MAX - 17)
+#define MP_GUESTPORTS_MOD_REFS (UINT64_MAX - 18)
 #define MP_GUESTPORTS_MOVE     (UINT64_MAX - 19)
 #define MP_GUESTPORTS_INSERT   (UINT64_MAX - 20)
 #define MP_GUESTPORTS_MSG2     (UINT64_MAX - 46)
@@ -32,11 +34,14 @@ typedef struct {
 typedef struct {
     mp_guestinit *task;
     mp_darwinmsg_name_t names[MP_IPC_MAX_PORTS];
-    /* Within count, a set has no bus port: its members own their queues. */
+    /* A live set has no port: its members own the queues. Closing a
+     * receiver leaves a dead name until its last reference is dropped. */
     uint32_t member_of[MP_IPC_MAX_PORTS]; /* one local set name or null */
     uint8_t next_member[MP_IPC_MAX_PORTS]; /* per-set rotation after delivery */
-    uint8_t made_send[MP_IPC_MAX_PORTS];
-    size_t count;
+    uint8_t refs[MP_IPC_MAX_PORTS]; /* local send or dead-name references */
+    uint8_t closed[MP_IPC_MAX_PORTS];
+    size_t count; /* high-water mark for simultaneous name slots */
+    uint32_t first, issued, limit; /* names monotonically issued, never rebound */
     mp_guestports_events events;
 } mp_guestports;
 
@@ -44,6 +49,12 @@ typedef struct {
  * MP_IPC_MAX_PORTS consecutive indices (first + 0x100*i) in this namespace.
  * Keep the task and bus stable until close, before guestinit_close. */
 int mp_guestports_open(mp_guestports *p, mp_guestinit *task, uint32_t first);
+
+/* As above, but reserve limit distinct names first + 0x100*i. Enables
+ * repeated service resets without recycling names. Only MP_IPC_MAX_PORTS
+ * simultaneous entries can exist, including sets and retained dead names. */
+int mp_guestports_open_range(mp_guestports *p, mp_guestinit *task,
+                             uint32_t first, uint32_t limit);
 void mp_guestports_close(mp_guestports *p);
 
 /* Reserve one private app-only descriptor >=3, before issuing guest calls.

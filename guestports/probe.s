@@ -205,6 +205,8 @@ Lempty:
 
 #ifdef MP_GUESTPORTS_EVENTS
     bl Levents
+#elif defined(MP_GUESTPORTS_RESET)
+    bl Lreset
 #endif
     movz x0, #1
     add x1, sp, #8
@@ -284,4 +286,6 @@ Lmiss:
 
 #ifdef MP_GUESTPORTS_EVENTS
 #include "events.inc"
+#elif defined(MP_GUESTPORTS_RESET)
+#include "reset.inc"
 #endif

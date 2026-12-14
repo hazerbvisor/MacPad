@@ -125,6 +125,82 @@ class Inventory(unittest.TestCase):
             self.assertIsNone(obj["dyld"])
             self.invoke(self.full, 1)
 
+    def write_v5(self, pages=17):
+        """One sparse member with an auth mapping and packed, original v5 metadata."""
+        main = member(0)
+        link = (pages + 1) * PAGE
+        length = 24 + 2 * pages
+        tail = 0x42  # No eight-byte alignment requirement on the table itself.
+        link_size = (tail + length + PAGE - 1) // PAGE * PAGE
+        put(main, 232, "Q", 10 * PAGE + link + link_size)
+        self.paths[0].write_bytes(main)
+        buf = member(2)
+        for at in (552 + 32, 720 + 56):
+            put(buf, at + 8, "Q", pages * PAGE)
+        put(buf, 720 + 56 + 24, "QQ", link + tail, length)
+        for at in (552 + 64, 720 + 112):
+            put(buf, at, "QQQ", BASE + 10 * PAGE + link, link_size, link)
+        with self.paths[2].open("wb") as f:
+            f.write(buf[:PAGE])
+            f.seek(link + tail)
+            f.write(struct.pack("<III4xQ", 5, PAGE, pages, BASE))
+            f.write(struct.pack("<H", 0))
+            f.write(bytes([255, 255]) * (pages - 2))
+            f.write(struct.pack("<H", PAGE - 8))
+            f.truncate(link + link_size)
+        return link + tail
+
+    def test_v5_opt_in_and_reads(self):
+        # Existing version-only observations, including identity7, don't change.
+        self.assertNotIn("slide_v5", self.invoke(self.full))
+        self.invoke(self.full + ["--check-v5"], 1)  # old inert table has padding
+        self.invoke(self.base + ["--list-only", "--check-v5"], 2)
+        at = self.write_v5()
+        original = cache.pf.os.pread
+        spans = []
+
+        def check(fd, n, offset):
+            if offset >= PAGE:
+                self.assertLessEqual(n, 32)
+                self.assertTrue(at <= offset and offset + n <= at + 58)
+                spans.append((offset - at, n))
+            return original(fd, n, offset)
+
+        with patch.object(cache.pf.os, "pread", check):
+            old = self.invoke(self.full)
+            self.assertEqual(spans, [(0, 4)])
+            spans.clear()
+            result = self.invoke(self.full + ["--check-v5"])
+            self.assertEqual(spans, [(0, 4), (4, 20), (24, 32), (56, 2)])
+        self.assertEqual(result.pop("slide_v5"), {"profile": "arm64e-page-starts-v1",
+                                                 "mappings": 1, "pages": 17, "pages_with_starts": 2})
+        self.assertEqual(old, result)
+        self.assertEqual(result["status"], "not-admitted")
+
+    def test_v5_rejections(self):
+        at = self.write_v5()
+        for off, fmt, value in (
+            (at, "I", 3), (at + 4, "I", 4096), (at + 8, "I", 18),
+            (at + 16, "Q", BASE + 10 * PAGE), (at + 24, "H", 4),
+            (at + 56, "H", PAGE), (at + 56, "H", 0xfffe),
+            (720 + 56 + 32, "Q", 4), (720 + 56 + 32, "Q", 57),
+            (720 + 56 + 24, "QQ", (0, 0)),
+        ):
+            with self.subTest(off=off, value=value):
+                self.write_v5()
+                with self.paths[2].open("r+b") as f:
+                    f.seek(off)
+                    f.write(struct.pack("<" + fmt, *(value if isinstance(value, tuple) else (value,))))
+                self.invoke(self.full)
+                self.invoke(self.full + ["--check-v5"], 1)
+        self.paths[0].write_bytes(member(0, children=0))
+        self.assertIn("no v5", self.invoke(self.base + ["--check-v5"], 1))
+
+    def test_v5_budget(self):
+        self.write_v5(32768)
+        self.invoke(self.full)
+        self.assertIn("budget", self.invoke(self.full + ["--check-v5"], 1))
+
     def test_old_stride_and_no_children(self):
         for i, path in enumerate(self.paths):
             path.write_bytes(member(i, header=456))

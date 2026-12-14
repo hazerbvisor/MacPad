@@ -21,8 +21,26 @@ jobs:
           git checkout --detach "$GITHUB_SHA"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - run: make test
+      - name: Test the portable iPad Swift/C bridge without waiting for Xcode
+        if: runner.os == 'Linux'
+        run: sh ipad/check.sh
       - run: sh tools/identity7/check.sh --test
       - run: make clean && make test CC=clang CFLAGS='-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer'
+      - name: Replay the synthetic cache restart on Linux (offline arithmetic only)
+        if: runner.os == 'Linux'
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user lld
+          if ! command -v ld64.lld >/dev/null; then
+            for d in /usr/lib/llvm-*/bin; do
+              if test -x "$d/ld64.lld"; then export LD64="$d/ld64.lld"; break; fi
+            done
+          fi
+          sh tests/bootrestart/test.sh --qemu
+          echo 'Synthetic ARM64 replay passed. This does not establish live JIT, Apple loader execution, or macOS boot on an iPad.' >> "$GITHUB_STEP_SUMMARY"
       - name: Inspect metadata of the runner's own macOS loader (no execution)
         if: github.event_name == 'push' && runner.os == 'macOS' && runner.arch == 'ARM64'
         run: sh bootloader/host.sh

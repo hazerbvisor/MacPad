@@ -147,11 +147,18 @@ static int cache_entry(uint8_t *p, const uint8_t *entry, const uint8_t *uuid, en
 }
 
 static int capture(void *ctx, mp_cpu *cpu, const uint8_t *p, size_t n) {
-    (void)ctx;
+    ++*(size_t *)ctx;
     (void)cpu;
     for (size_t i=0; i<n; ++i) printf("%02x", (unsigned)p[i]);
     putchar('\n');
     return 0;
+}
+
+/* The interpreter predicts the exact block count per guest, not just a
+ * total. The replay reports a case only after comparing its final state. */
+static void coverage(FILE *out, unsigned layout, enum mode app, size_t count) {
+    if (!count || fprintf(out, "bootrestart: layout %u app %d: %zu arithmetic blocks\n",
+                          layout, (int)app, count) < 0) exit(1);
 }
 
 static mp_cpu run(file app, file view, file loader, file trusted, uint64_t slide, uint64_t cache_slide,
@@ -390,9 +397,16 @@ static mp_cpu run(file app, file view, file loader, file trusted, uint64_t slide
 }
 
 int main(int argc, char **argv) {
-    const int emit = argc == 12 && !strcmp(argv[1], "--capture");
-    if (emit) ++argv;
-    else if (argc != 11) return 2;
+    const int emit = (argc == 12 || argc == 13) && !strcmp(argv[1], "--capture");
+    FILE *expected = NULL;
+    if (emit) {
+        if (argc == 13) {
+            expected = fopen(argv[2], "wx");
+            if (!expected) return 1;
+            ++argv;
+        }
+        ++argv;
+    } else if (argc != 11) return 2;
     for (unsigned i=0; i<2; ++i) {
         uint64_t slide = i ? UINT64_C(0x310000000) : UINT64_C(0x300000000);
         for (enum mode m=GOOD; m<MODES; ++m) {
@@ -401,21 +415,28 @@ int main(int argc, char **argv) {
             file view = inspect ? load(argv[10]) : (file){0};
             file app = load(argv[inspect ? 9 : m == EVENTS ? 4 : m == PORTS ? 3 : 1+i]);
             file loader = load(argv[5+i]), trusted = load(argv[7+i]);
-            if (emit) run(app, view, loader, trusted, slide, i*PAGE, m, 2048, capture, NULL);
-            else {
+            if (emit) {
+                size_t count = 0;
+                run(app, view, loader, trusted, slide, i*PAGE, m, 2048, capture, &count);
+                if (expected) coverage(expected, i, m, count);
+            } else {
                 mp_cpu a = run(app, view, loader, trusted, slide, i*PAGE, m, 1, NULL, NULL);
                 if (m <= VIEW) {
 #ifdef MP_BOOTCACHE_REPLAY
                     mp_replay_stats stats = {0};
                     mp_cpu b = run(app, view, loader, trusted, slide, i*PAGE, m, 2048, mp_replay_backend, &stats);
-                    if (!stats.accepted || stats.declined) return 1;
-                    printf("bootrestart: layout %u app %d translated %zu arithmetic blocks, no misses\n",
-                           i, (int)m, stats.accepted);
+                    if (stats.declined) {
+                        fputs("bootrestart: missing translated block\n", stderr);
+                        return 1;
+                    }
 #else
                     mp_cpu b = run(app, view, loader, trusted, slide, i*PAGE, m, 71, NULL, NULL);
 #endif
                     if (a.pc != b.pc || a.sp != b.sp || a.nzcv != b.nzcv ||
                         memcmp(a.x, b.x, sizeof a.x)) return 1;
+#ifdef MP_BOOTCACHE_REPLAY
+                    coverage(stdout, i, m, stats.accepted);
+#endif
                 }
             }
             free(view.data);
@@ -424,7 +445,8 @@ int main(int argc, char **argv) {
             free(trusted.data);
         }
     }
-    if (!emit) printf("bootrestart: seal -> 536 -> 294 -> UUID -> BR X3 -> cached LC_MAIN -> "
+    if (expected && fclose(expected)) return 1;
+    if (!emit) printf("bootrestart: synthetic fixture only: seal -> 536 -> 294 -> UUID -> BR X3 -> cached LC_MAIN -> "
                       "stream/ports/events/view -> exit 42; 16 positives and %d controls\n", 2*(MODES-4));
-    return 0;
+    return ferror(stdout) || fflush(stdout) ? 1 : 0;
 }

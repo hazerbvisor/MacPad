@@ -297,6 +297,8 @@ static mp_darwin_result service(mp_bootroute *r) {
         switch (cpu->x[16]) {
         case MP_GUESTINIT_TASK_SELF:
         case MP_GUESTPORTS_ALLOCATE:
+        case MP_GUESTPORTS_DEALLOC:
+        case MP_GUESTPORTS_MOD_REFS:
         case MP_GUESTPORTS_MOVE:
         case MP_GUESTPORTS_INSERT:
         case MP_GUESTPORTS_MSG2:

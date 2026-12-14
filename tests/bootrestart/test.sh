@@ -44,19 +44,41 @@ run() {
         "$tmp/input/app" "$tmp/trusted/app"
 }
 "${CC:-cc}" $strict -I"$tmp" ${CFLAGS:--O2} "$@" -o "$tmp/check"
-run "$tmp/check"
+run "$tmp/check" > "$tmp/summary"
+cat "$tmp/summary"
 case "$mode" in
     '') exit 0 ;;
     --qemu)
         strict="$strict -DMP_REPLAY_BOOTCACHE"
-        run "$tmp/check" --capture > "$tmp/all.hex"
+        run "$tmp/check" --capture "$tmp/expected" > "$tmp/all.hex"
+        # A launcher that exits successfully but runs nothing is not a pass.
+        # Require all two layouts x four apps and the entire control summary.
+        test "$(wc -l < "$tmp/expected")" -eq 8
+        cat "$tmp/summary" >> "$tmp/expected"
         # Two linked layouts repeat arithmetic in page clearing loops.
         LC_ALL=C sort -u "$tmp/all.hex" > "$tmp/blocks.hex"
         "${CC:-cc}" $strict ${CFLAGS:--O2} cpu/mp_cpu.c jitreplay/generate.c -o "$tmp/gen"
-        "$tmp/gen" "$tmp/blocks.hex" "$tmp/leaves.S" "$tmp/table.c"
-        "${AARCH64_CC:-aarch64-linux-gnu-gcc}" $strict -O2 -static -I"$tmp" -Ijitreplay \
-            -DMP_BOOTCACHE_REPLAY "$@" jitreplay/mp_replay.c "$tmp/table.c" "$tmp/leaves.S" -o "$tmp/arm"
-        run "${QEMU:-qemu-aarch64}" "$tmp/arm"
+        build_arm() {
+            base="$tmp/$1"
+            shift
+            "$tmp/gen" "$base.hex" "$base.S" "$base.c"
+            "${AARCH64_CC:-aarch64-linux-gnu-gcc}" $strict -O2 -static -I"$tmp" -Ijitreplay \
+                -DMP_BOOTCACHE_REPLAY "$@" jitreplay/mp_replay.c "$base.c" "$base.S" -o "$base"
+        }
+        build_arm blocks "$@"
+        run "${QEMU:-qemu-aarch64}" "$tmp/blocks" > "$tmp/observed"
+        cmp "$tmp/expected" "$tmp/observed"
+        cat "$tmp/observed"
+        # Drop a required key. Normal interpreter fallback still yields 42,
+        # so fail specifically on a missing translation, not on any error.
+        sed '1d' "$tmp/blocks.hex" > "$tmp/partial.hex"
+        build_arm partial "$@"
+        if run "${QEMU:-qemu-aarch64}" "$tmp/partial" > "$tmp/negative" 2>&1; then
+            echo "bootrestart: incomplete replay unexpectedly passed" >&2
+            exit 1
+        fi
+        grep -Fxq 'bootrestart: missing translated block' "$tmp/negative"
+        echo "PASS: synthetic offline ARM64 replay matched; missing block rejected (not live JIT or macOS boot)"
         ;;
     *) echo "usage: sh tests/bootrestart/test.sh [--qemu]" >&2; exit 2 ;;
 esac

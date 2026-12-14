@@ -19,6 +19,14 @@ these queues before releasing the startup rights. The table is disabled
 by default. All names and rights are local to the virtual task and bus.
 No host Mach service, host pointer, path or symbol is exposed.
 
+For repeated [service resets][reset], use
+`mp_guestports_open_range(&route.endpoints, &route.ports, first_name, limit)`
+**instead** and reserve the whole range up front. This allows `limit`
+allocations over the session but still only `MP_IPC_MAX_PORTS` simultaneous
+entries, including sets and retained dead names. Internal slots can be
+reused; the new service always has a fresh name and an empty queue.
+Exhausting either bound returns KERN_NO_SPACE without writing the output.
+
 The app issues [SVC #0x80][arm] with a full-width sign-extended X16
 [selector][numbers]. The caller identity comes from the active process.
 The supported subset is intentionally narrow:
@@ -29,11 +37,19 @@ The supported subset is intentionally narrow:
   the current task and store the name as LE32 after validating a whole
   aligned four-byte stack span. A receive right owns a [depth-five][depth]
   queue. A set consumes a name but not a queue.
+- **-18**: [deallocate][release] one local send or dead-name reference.
+  Releasing the [last send][last] revokes that grant, not the receiver.
+- **-19**: [modify refs][release] only to [close a receive right][closeport]
+  (RIGHT_RECEIVE, delta -1). Discard membership and queued messages.
+  Any remaining sends now refer to a [dead name][dead]; the last -18
+  retires it. No set destruction, notifications or transfer of rights.
 - **-20**: [move a member][move] to one set or remove it with a null
   destination. A move never grants send access or copies packets. A
   failed move leaves the previous membership unchanged.
-- **-21**: [insert][insert] exactly one [MAKE_SEND][make] for the same
-  name. A receive right alone does not let the owner send.
+- **-21**: [insert][insert] a [MAKE_SEND][make] or [COPY_SEND][same]
+  for the same name. A receiver alone cannot send. Copies require a live
+  send right. More than 255 local references or attempts to renew a
+  revoked grant stop as unsupported rather than wrapping or regranting.
 - **-47**: unpack [mach_msg2][packing] X0–X7 for one immediate inline send
   (`0x400000011`: [MQ_CALL][mq], SEND_MSG, SEND_TIMEOUT) or receive
   (`0x102`: RCV_MSG, RCV_TIMEOUT). [Timeout][options] and unused fields
@@ -98,12 +114,26 @@ rearming on a member move, delete and stale-close behavior. Six controls
 per layout reject missing opt-in, unsupported filters, bad receipt and poll
 spans, blocking waits and nonzero deadlines. None consume pending messages.
 
+The [reset variant](reset.inc) follows the historical launchd
+[close/deallocate/allocate/make-send sequence][reset] 16 times per run, in
+two layouts with two slice sizes. It leaves a packet pending before each
+close, rejects stale sends and receives, then delivers only the replacement
+member's packet. [Direct tests](../tests/bootcombined/lifecycle.c) also cover
+reference exhaustion, revoked grants, malformed selectors and arguments,
+dead names used as sets, name range limits and collisions.
+
 This is one self-addressed guest queue profile, not Apple's launchd, dyld,
 XNU or a boot test. It does not model general kqueue, multi-set membership,
 right transfer, registration or lookup, cross-task bindings, complex
 messages, blocking waits, MIG, or an event loop. The source links describe
 the public design and ABI; the profile restrictions are MacPad's own.
 
+[reset]: https://github.com/apple-oss-distributions/launchd/blob/d448a1c8f70a61202f8705f94337f686b87c30c4/src/core.c#L6279-L6290
+[release]: https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/ipc/mach_kernelrpc.c#L185-L209
+[closeport]: https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/ipc/ipc_right.c#L1306-L1359
+[dead]: https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/ipc/ipc_right.c#L1024-L1037
+[last]: https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/ipc/ipc_right.c#L1134-L1167
+[same]: https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/ipc/ipc_object.c#L809-L838
 [change]: https://github.com/apple-oss-distributions/launchd/blob/d448a1c8f70a61202f8705f94337f686b87c30c4/src/runtime.c#L775-L824
 [poll]: https://github.com/apple-oss-distributions/launchd/blob/d448a1c8f70a61202f8705f94337f686b87c30c4/src/runtime.c#L545-L562
 [syscalls]: https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/kern/syscalls.master#L543-L544
@@ -113,7 +143,7 @@ the public design and ABI; the profile restrictions are MacPad's own.
 [timeout]: https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/kern/kern_event.c#L8459-L8488
 [note]: https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/ipc/ipc_pset.c#L1110-L1120
 [service]: https://github.com/apple-oss-distributions/launchd/blob/d448a1c8f70a61202f8705f94337f686b87c30c4/src/core.c#L6338-L6348
-[runtime]: https://github.com/apple-oss-distributions/launchd/blob/d448a1c8f70a61202f8705f94337f686b87c30c4/src/runtime.c#L723-L754
+[runtime]: https://github.com/apple-oss-distributions/launchd/blob/d448a1c8f70a61202f8705f94337f686b87c30c4/src/runtime.c#L723-L760
 [register]: https://github.com/apple-oss-distributions/launchd/blob/d448a1c8f70a61202f8705f94337f686b87c30c4/src/runtime.c#L693-L722
 [move]: https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/ipc/mach_port.c#L1381-L1457
 [receive]: https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/ipc/ipc_mqueue.c#L931-L972

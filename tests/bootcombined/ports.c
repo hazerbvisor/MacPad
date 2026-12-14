@@ -9,7 +9,8 @@ enum mode {
     BAD_OUT, ALIAS, WRONG_RIGHT, WRONG_TASK, WRONG_SOURCE, WRONG_DISPOSITION,
     WRONG_HEADER, NONZERO_TIMEOUT, SHORT_BUFFER,
     SET_SHORT, SET_SEND, EVENT_STEP, EVENT_SLICED, EVENT_DISABLED,
-    BAD_RECEIPT, BAD_FILTER, BAD_POLL, BLOCKING_POLL, TIMED_POLL, MODE_COUNT
+    BAD_RECEIPT, BAD_FILTER, BAD_POLL, BLOCKING_POLL, TIMED_POLL,
+    RESET_STEP, RESET_SLICED, MODE_COUNT
 };
 
 #define CHECK(test) do { if (!(test)) { \
@@ -37,7 +38,7 @@ static int change(uint8_t *bytes, size_t size, enum mode mode) {
         [BLOCKING_POLL] = {0x910103e5, 0xaa1f03e5},      /* null timeout */
         [TIMED_POLL] = {0xa9047fff, 0xa9047ff4}          /* nonzero seconds */
     };
-    if (mode < BAD_OUT || (mode >= EVENT_STEP && mode <= EVENT_DISABLED)) return 1;
+    if (mode < BAD_OUT || mode >= RESET_STEP || (mode >= EVENT_STEP && mode <= EVENT_DISABLED)) return 1;
     mp_image image;
     if (!mp_image_open(&image, bytes, size, 0)) return 0;
     size_t start = (size_t)(image.text_addr - image.base);
@@ -55,11 +56,14 @@ static int change(uint8_t *bytes, size_t size, enum mode mode) {
 }
 
 void mp_test_ports(const uint8_t *app, size_t size, const uint8_t *events, size_t events_size,
-                   uint8_t *loader, size_t len, uint64_t slide) {
+                   const uint8_t *reset, size_t reset_size, uint8_t *loader, size_t len, uint64_t slide) {
     for (enum mode m=SINGLE; m<MODE_COUNT; ++m) {
         mp_bootroute r = {0};
         unsigned n = 0, set_calls = 0, event_calls = 0;
-        if (m >= EVENT_STEP) { app = events; size = events_size; }
+        unsigned resets = 0;
+        int resetting = m >= RESET_STEP;
+        if (resetting) { app = reset; size = reset_size; }
+        else if (m >= EVENT_STEP) { app = events; size = events_size; }
         uint8_t *bytes = malloc(size);
         CHECK(bytes);
         memcpy(bytes, app, size);
@@ -94,15 +98,16 @@ void mp_test_ports(const uint8_t *app, size_t size, const uint8_t *events, size_
         CHECK(!mp_guestports_open(&r.endpoints, &r.ports, 0) &&
               !mp_guestports_open(&r.endpoints, &r.ports, 3) &&
               !mp_guestports_open(&r.endpoints, &r.ports, UINT32_MAX-0x700u));
-        if (m!=DISABLED) CHECK(mp_guestports_open(&r.endpoints, &r.ports, first));
+        if (resetting) CHECK(mp_guestports_open_range(&r.endpoints, &r.ports, first, 20));
+        else if (m!=DISABLED) CHECK(mp_guestports_open(&r.endpoints, &r.ports, first));
         const uint32_t descriptor = (first & 4) ? 99 : 37;
-        if (m>=EVENT_STEP && m!=EVENT_DISABLED) {
+        if (!resetting && m>=EVENT_STEP && m!=EVENT_DISABLED) {
             CHECK(!mp_guestports_enable_events(&r.endpoints, 2) &&
                   !mp_guestports_enable_events(&r.endpoints, UINT32_MAX) &&
                   mp_guestports_enable_events(&r.endpoints, descriptor) &&
                   !mp_guestports_enable_events(&r.endpoints, descriptor+1));
         }
-        const int step = m==SINGLE || m==EVENT_STEP;
+        const int step = m==SINGLE || m==EVENT_STEP || m==RESET_STEP;
         for (unsigned ticks=0; !r.stopped && ticks<4096; ++ticks) {
             const mp_bootroute_event *e = mp_bootroute_next(&r, step ? 1 : 71, NULL, NULL);
             CHECK(e);
@@ -114,6 +119,23 @@ void mp_test_ports(const uint8_t *app, size_t size, const uint8_t *events, size_
             uint64_t ret = r.cpu.x[0];
             if (e->reason==MP_ROUTE_EXITED) { CHECK(e->selector==1); break; }
             if (n == 17 && e->selector != 4) {
+                if (set_calls==20 && resetting) {
+                    const mp_guestports *ep = &r.endpoints;
+                    CHECK(ep->count == 4 && ep->issued <= 20);
+                    if (e->selector == MP_GUESTPORTS_MOD_REFS) {
+                        ++resets;
+                        CHECK(!ret && ep->closed[3] && !ep->member_of[3] && !ep->names[3].port &&
+                              ep->refs[3] == 1 &&
+                              mp_ipc_receive_ready(&bus, 1, bus.last_id) == MP_IPC_NO_PORT);
+                    }
+                    if (e->selector == MP_GUESTPORTS_ALLOCATE && !ret) {
+                        CHECK(!ep->closed[3] && !ep->refs[3] && !ep->member_of[3] &&
+                              ep->names[3].name == first + 0x100u*(3+resets) &&
+                              ep->names[3].port == peers+4+resets &&
+                              mp_ipc_receive_ready(&bus, 1, ep->names[3].port) == MP_IPC_EMPTY);
+                    }
+                    continue;
+                }
                 if (set_calls==20 && m>=EVENT_STEP) {
                     ++event_calls;
                     const mp_guestports_events *q = &r.endpoints.events;
@@ -190,8 +212,9 @@ void mp_test_ports(const uint8_t *app, size_t size, const uint8_t *events, size_
         CHECK(r.stopped && r.entered && l.sealed);
         uint8_t out[8];
         size_t used;
-        if (m==SINGLE || m==SLICED || m==EVENT_STEP || m==EVENT_SLICED) {
-            CHECK(event_calls==(m>=EVENT_STEP ? 20u : 0u) && !r.endpoints.events.active);
+        if (m==SINGLE || m==SLICED || m==EVENT_STEP || m==EVENT_SLICED || resetting) {
+            CHECK(event_calls==(!resetting && m>=EVENT_STEP ? 20u : 0u) && !r.endpoints.events.active);
+            if (resetting) CHECK(resets==16 && r.endpoints.issued==20 && r.endpoints.refs[3]==1);
             CHECK(set_calls==20 && !r.endpoints.member_of[0] &&
                   r.endpoints.member_of[3]==r.endpoints.names[1].name &&
                   mp_ipc_receive_ready(&bus, 1, r.endpoints.names[3].port)==MP_IPC_EMPTY);
@@ -221,7 +244,7 @@ void mp_test_ports(const uint8_t *app, size_t size, const uint8_t *events, size_
                   r.event.reason==MP_ROUTE_UNSUPPORTED_SERVICE);
             if (m==SET_SEND) {
                 CHECK(set_calls==3 && r.event.selector==MP_GUESTPORTS_INSERT &&
-                      !r.endpoints.made_send[1]);
+                      !r.endpoints.refs[1]);
             } else {
                 CHECK(set_calls==9 && r.event.selector==MP_GUESTPORTS_MSG2 &&
                       !r.endpoints.next_member[1] &&

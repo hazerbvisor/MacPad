@@ -27,6 +27,9 @@ HELPER = sys.argv.pop()
 PAGE = fixture.PAGE
 CPU = 0x100000C
 SUBTYPE = 0x80000002
+# Fixed v1 evidence from the original inert fixtures, before the snapshot API.
+FAT_PIN = "91472e6da7a460f8b9275facf815591e6642ab8ed4f81a10c6420b1773488865"
+THIN_PIN = "b8b984e8226bbd750e3994f48cafe8c480f304a9cbbf8d88d0c907dfc2712c5f"
 
 
 def thin():
@@ -121,6 +124,112 @@ class Identity(unittest.TestCase):
             self.assertEqual(self.invoke(0, digest)["evidence"], evidence)
             self.assertEqual(self.files[0].read_bytes(), body)
 
+    def snapshot(self, expected=FAT_PIN, build="fixture", members=None):
+        return check.checked_snapshot(HELPER, expected=expected, build=build,
+                                      loader=self.files[0], main=self.files[1],
+                                      members=self.files[2:] if members is None else members)
+
+    def test_immutable_wrapper_matches_legacy_pins(self):
+        for original, pin in ((fat(), FAT_PIN), (thin(), THIN_PIN)):
+            self.files[0].write_bytes(original)
+            with patch.object(check, "_observe", wraps=check._observe) as observation:
+                report = self.invoke(fingerprint=pin)
+                self.assertIsNone(observation.call_args.args[2])  # CLI never captures
+            with patch.object(os, "open", wraps=os.open) as opened:
+                value = self.snapshot(pin)
+                self.assertEqual([call.args[0] for call in opened.call_args_list
+                                  if call.args[0] in self.files], self.files)
+            self.assertEqual((value.cache_base, value.cache_size, value.cache_max_slide),
+                             (fixture.BASE, 16 * PAGE, PAGE))
+            self.assertIs(type(value.wrapper), bytes)
+            self.assertIs(type(value.evidence_json), bytes)
+            self.assertEqual(value.evidence_sha256, bytes.fromhex(pin))
+            self.assertEqual(hashlib.sha256(value.evidence_json).digest(), value.evidence_sha256)
+            self.assertEqual(json.loads(value.evidence_json), report["evidence"])
+            self.assertNotIn("wrapper", repr(value))
+            self.assertNotIn("container padding", repr(value))
+            with self.assertRaises(TypeError):
+                value.wrapper[0] = 0
+            with self.assertRaises(AttributeError):
+                value.wrapper = b"changed"
+            self.files[0].unlink()
+            self.files[0].write_bytes(b"replaced")
+            self.assertEqual(value.wrapper, original)
+
+    def test_snapshot_pin_required_and_all_files_bound(self):
+        with patch.object(os, "lstat", side_effect=AssertionError("must reject before I/O")):
+            for pin in (None, FAT_PIN.upper(), bytes.fromhex(FAT_PIN), "", FAT_PIN + "\n"):
+                with self.assertRaises(check.pf.Invalid):
+                    self.snapshot(pin)
+            for invalid in ("private", [self.files[2]] * check.cache.MAX_FILES):
+                with self.assertRaises(check.pf.Invalid):
+                    self.snapshot(members=invalid)
+        for change in (dict(expected="0" * 64), dict(build="25G342"),
+                       dict(members=self.files[2:3]), dict(members=self.files[3:1:-1])):
+            with self.assertRaises(check.pf.Invalid):
+                self.snapshot(**change)
+        for index, offset in ((0, -1), (0, check.CHUNK - PAGE + 4096),
+                              (1, -1), (2, -1), (3, -1)):
+            original = self.files[index].read_bytes()
+            changed = bytearray(original)
+            changed[offset] ^= 1
+            self.files[index].write_bytes(changed)
+            with self.assertRaisesRegex(check.pf.Invalid, "fingerprint mismatch"):
+                self.snapshot()
+            self.files[index].write_bytes(original)
+
+    def test_snapshot_rechecks_retained_object_and_input_set(self):
+        class Corrupt(io.BytesIO):
+            def getvalue(self):
+                data = bytearray(super().getvalue())
+                data[check.CHUNK - PAGE + 4096] ^= 1
+                return bytes(data)
+
+        with patch.object(check, "BytesIO", Corrupt):
+            with self.assertRaisesRegex(check.pf.Invalid, "retained wrapper mismatch"):
+                self.snapshot()
+
+        original = check.hashes
+        def change(reader, *args, **kwargs):
+            result = original(reader, *args, **kwargs)
+            if reader.size == 3 * PAGE:
+                self.files[0].write_bytes(thin())
+            return result
+        with patch.object(check, "hashes", change):
+            with self.assertRaisesRegex(check.pf.Invalid, "input set changed"):
+                self.snapshot()
+
+    def test_replaced_descriptor_after_profile_cannot_supply_the_entry(self):
+        replacement = self.files[0].with_name("replacement")
+        changed = fat()
+        changed[check.CHUNK - PAGE + 4096] ^= 1
+        replacement.write_bytes(changed)
+        real = check.subprocess.run
+
+        def swap(*args, **kwargs):
+            result = real(*args, **kwargs)
+            self.assertEqual(result.returncode, 0)
+            with replacement.open("rb") as other:
+                os.dup2(other.fileno(), kwargs["stdin"])
+            return result
+
+        with patch.object(check.subprocess, "run", swap):
+            with self.assertRaises(check.pf.Invalid):
+                self.snapshot()
+
+    def test_snapshot_detects_changed_hashed_range(self):
+        real = os.pread
+        main_id = os.stat(self.files[1])
+        def swapped(fd, size, at):
+            data = real(fd, size, at)
+            if at == 0 and size == PAGE and os.path.samestat(main_id, os.fstat(fd)):
+                data = data[:224] + pack("<Q", fixture.BASE + PAGE) + data[232:]
+            return data
+
+        with patch.object(os, "pread", swapped):
+            with self.assertRaisesRegex(check.pf.Invalid, "main cache region changed"):
+                self.snapshot()
+
     def test_content_not_just_uuid(self):
         digest = self.invoke()["evidence_sha256"]
         for i, at in ((0, -1), (0, check.CHUNK - PAGE + 4096), (1, -1), (2, -1), (3, -1)):
@@ -160,8 +269,8 @@ class Identity(unittest.TestCase):
         with patch.object(os, "pread", short):
             self.assertIn("short content", self.invoke(1))
         real_hashes = check.hashes
-        def change(*args):
-            report = real_hashes(*args)
+        def change(*args, **kwargs):
+            report = real_hashes(*args, **kwargs)
             if args[0].size == 3 * PAGE:
                 self.files[0].write_bytes(thin())
             return report

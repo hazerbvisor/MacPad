@@ -6,6 +6,15 @@ enum LoaderInspection: Equatable, Sendable {
     case unsupported
     case metadata(String)
 
+    /// A readable header is not a matched system or a launch attempt.
+    var gate: String {
+        switch self {
+        case .unreadable: return "File unavailable"
+        case .unsupported: return "Unsupported metadata"
+        case .metadata: return "Metadata only · not admitted for execution"
+        }
+    }
+
     var summary: String {
         switch self {
         case .unreadable:
@@ -13,7 +22,7 @@ enum LoaderInspection: Equatable, Sendable {
         case .unsupported:
             return "No readable ARM64 metadata. The file may be incomplete or unsupported."
         case .metadata(let profile):
-            return "Metadata only · not admitted for execution\n\n" + profile
+            return gate + "\n\n" + profile
         }
     }
 
@@ -54,6 +63,27 @@ enum LoaderInspection: Equatable, Sendable {
         }
     }
 
+    // Same independent format-12 shape check as the host inspector. The
+    // ordinary fixture-mapper exclusions still apply, even for a matching shape.
+    static func format12(_ slice: mp_bl_slice) -> String? {
+        guard slice.raw_subtype == 0x80000002 else { return nil }
+        let issues = slice.arm64e_issues
+        if issues == 0, slice.arm64e_starts > 0 {
+            return "Format 12: \(slice.arm64e_starts) page starts · structure only"
+        }
+        let labels: [(UInt32, String)] = [
+            (UInt32(MP_BL12_HEADER), "header or entry"),
+            (UInt32(MP_BL12_LAYOUT), "segment layout"),
+            (UInt32(MP_BL12_TABLE), "starts table"),
+            (UInt32(MP_BL12_FORMAT), "pointer format or page size"),
+            (UInt32(MP_BL12_PAGE), "page start"),
+            (UInt32(MP_BL12_COMMAND), "auxiliary commands")
+        ]
+        let reasons = labels.filter { $0.0 & issues != 0 }.map { $0.1 }
+        let detail = reasons.isEmpty ? "unconfirmed structure" : reasons.joined(separator: ", ")
+        return "Format 12: \(detail) (0x\(String(issues, radix: 16)))"
+    }
+
     private static func describe(_ pointer: UnsafePointer<mp_bl_slice>, number: UInt32) -> String {
         let slice = pointer.pointee
         let uuid = slice.has_uuid == 1 ? UUID(uuid: slice.uuid).uuidString : "missing"
@@ -81,12 +111,14 @@ enum LoaderInspection: Equatable, Sendable {
             (UInt32(MP_BL_UNPINNED), "no trusted image match")
         ]
         let blockers = labels.filter { $0.0 & slice.blockers != 0 }.map { $0.1 }
+        let format12Line = format12(slice).map { "\n" + $0 } ?? ""
         return """
         Slice \(number) · \(architecture) (0x\(String(slice.raw_subtype, radix: 16)))
         UUID: \(uuid)
         Entry file offset: \(entry)
-        Pointer formats: \(chains)
-        Known blockers: \(blockers.joined(separator: ", "))
+        Segments: \(slice.segment_count)
+        Pointer formats: \(chains)\(format12Line)
+        Fixture mapper blockers: \(blockers.joined(separator: ", "))
         """
     }
 }
