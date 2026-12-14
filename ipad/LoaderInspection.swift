@@ -84,6 +84,24 @@ enum LoaderInspection: Equatable, Sendable {
         return "Format 12: \(detail) (0x\(String(issues, radix: 16)))"
     }
 
+    /// This is the structural subset of the isolated entry check, never
+    /// permission to run it. In particular, the file's entry bytes are unread.
+    static func entryProfile(_ slice: mp_bl_slice) -> String? {
+        guard slice.raw_subtype == 0x80000002 else { return nil }
+        let reason: String
+        switch slice.entry7_status {
+        case UInt32(MP_BL7_WRAPPER): reason = "file size, slice count or alignment"
+        case UInt32(MP_BL7_FORMAT): reason = "format 12 structure or page count"
+        case UInt32(MP_BL7_HEADER): reason = "header or address range"
+        case UInt32(MP_BL7_COMMANDS): reason = "load commands"
+        case UInt32(MP_BL7_SECTIONS): reason = "section records"
+        case UInt32(MP_BL7_METADATA_ONLY):
+            return "Entry profile: layout matches · identity and cache unverified"
+        default: return "Entry profile: not checked"
+        }
+        return "Entry profile: mismatch · \(reason)"
+    }
+
     private static func describe(_ pointer: UnsafePointer<mp_bl_slice>, number: UInt32) -> String {
         let slice = pointer.pointee
         let uuid = slice.has_uuid == 1 ? UUID(uuid: slice.uuid).uuidString : "missing"
@@ -111,13 +129,14 @@ enum LoaderInspection: Equatable, Sendable {
             (UInt32(MP_BL_UNPINNED), "no trusted image match")
         ]
         let blockers = labels.filter { $0.0 & slice.blockers != 0 }.map { $0.1 }
-        let format12Line = format12(slice).map { "\n" + $0 } ?? ""
+        let details = [format12(slice), entryProfile(slice)]
+            .compactMap { $0 }.map { "\n" + $0 }.joined()
         return """
         Slice \(number) · \(architecture) (0x\(String(slice.raw_subtype, radix: 16)))
         UUID: \(uuid)
         Entry file offset: \(entry)
         Segments: \(slice.segment_count)
-        Pointer formats: \(chains)\(format12Line)
+        Pointer formats: \(chains)\(details)
         Fixture mapper blockers: \(blockers.joined(separator: ", "))
         """
     }

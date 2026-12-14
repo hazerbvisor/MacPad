@@ -14,7 +14,12 @@ static int next_word(const uint8_t *stack, size_t size, size_t *cursor, uint64_t
 
 int mp_entry_decode(const uint8_t *stack, size_t size, uint64_t base,
                     uint64_t sp, uint64_t expected_header, mp_entry_t *out) {
-    if (!stack || !out || !base || (base & 15) || (sp & 15) ||
+    return !(sp & 15) && mp_entry_decode_kernel(stack, size, base, sp, expected_header, out);
+}
+
+int mp_entry_decode_kernel(const uint8_t *stack, size_t size, uint64_t base,
+                           uint64_t sp, uint64_t expected_header, mp_entry_t *out) {
+    if (!stack || !out || !base || (base & 15) || (sp & 7) ||
         size > MP_STARTUP_MAX_STACK || size > UINT64_MAX - base ||
         sp < base || sp - base < MP_STARTUP_HEADROOM || sp - base >= size ||
         !expected_header || (expected_header & 7) || expected_header > UINT64_MAX - 31 ||

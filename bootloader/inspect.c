@@ -4,6 +4,18 @@
 #include <stdio.h>
 
 /* Do not include paths, arbitrary names, instruction words or image bytes. */
+static const char *entry_profile(uint32_t status) {
+    switch (status) {
+    case MP_BL7_WRAPPER: return "wrapper-mismatch";
+    case MP_BL7_FORMAT: return "format12-mismatch";
+    case MP_BL7_HEADER: return "header-mismatch";
+    case MP_BL7_COMMANDS: return "commands-mismatch";
+    case MP_BL7_SECTIONS: return "sections-mismatch";
+    case MP_BL7_METADATA_ONLY: return "metadata-only";
+    default: return "unchecked";
+    }
+}
+
 static void print_slice(unsigned i, const mp_bl_slice *s) {
     printf("dyld[%u] role=%" PRIu32 " raw-subtype=0x%08" PRIx32
            " platform=%" PRIu32 " minos=0x%" PRIx32 " sdk=0x%" PRIx32
@@ -13,8 +25,9 @@ static void print_slice(unsigned i, const mp_bl_slice *s) {
     for (unsigned k = 0; k < s->extra_commands && k < MP_BL_AUX_LIMIT; k++)
         printf(" cmd=0x%" PRIx32, s->extra_ids[k]);
     if (s->raw_subtype == 0x80000002u)
-        printf(" userland24-issues=0x%" PRIx32 " userland24-starts=%" PRIu32,
-               s->arm64e_issues, s->arm64e_starts);
+        printf(" userland24-issues=0x%" PRIx32 " userland24-starts=%" PRIu32
+               " entry7-profile=%s", s->arm64e_issues, s->arm64e_starts,
+               entry_profile(s->entry7_status));
     if (s->has_uuid) {
         fputs(" uuid=", stdout);
         for (unsigned j = 0; j < 16; ++j) {

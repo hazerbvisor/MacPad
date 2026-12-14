@@ -155,7 +155,7 @@ def userland24():
 
 
 profile = userland24()
-assert "userland24-issues=0x0 userland24-starts=5" in check(profile)
+assert "userland24-issues=0x0 userland24-starts=5 entry7-profile=header-mismatch" in check(profile)
 run([str(Path(TMP) / "test_arm64e"), str(path)], check=True)
 for off, fmt, value in [
     (24, "I", 1), (28, "I", 1), (184+68, "I", 0), (184+60, "I", 7),

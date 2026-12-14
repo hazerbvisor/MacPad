@@ -1,4 +1,4 @@
-"""Construct an original loader for the one-word test. Never read guest files."""
+"""Original loader variants for isolated entry proofs. Never read guest files."""
 from hashlib import sha256
 import importlib.util
 import json
@@ -75,6 +75,23 @@ def fat():
     return head.ljust(OFFSET, b"\x00") + body + b"original-test-tail"
 
 
+def startup(body, offset, target):
+    """Extend only our own __text and move its neighboring sections."""
+    data = bytearray(body)
+    text = offset + 104
+    pack_into("<QQI", data, text + 32, ENTRY - 0x180, 0x1C0, ENTRY - 0x180)
+    for index in range(1, 5):
+        base = ENTRY + 0x40 + 4 * (index - 1)
+        pack_into("<QQI", data, text + index * 80 + 32, base, 4, base)
+    # Stack handoff, alignment, cleared FP/LR, direct branch. The trap just
+    # after the prefix and at its destination must never be fetched.
+    jump = 0x14000000 | (((target - ENTRY - 16) // 4) & 0x03FFFFFF)
+    pack_into("<6I", data, offset + ENTRY, 0x910003E0, 0x927CEC1F, 0xD280001D,
+              0xD280001E, jump, 0xD4200000)
+    pack_into("<I", data, offset + target, 0xD4200000)
+    return bytes(data)
+
+
 def module(name, path):
     spec = importlib.util.spec_from_file_location(name, path)
     m = importlib.util.module_from_spec(spec)
@@ -144,10 +161,18 @@ def emit(helper):
         raise ValueError("changed test fixture")
     print(f"enum {{ PAGE = {PAGE}, ENTRY = {ENTRY}, OFFSET = {OFFSET}, THIN = {len(thin())} }};")
     array("original", wrapper)
+    # Independently pinned variants. One jumps forward to the final instruction
+    # of __text and the other backward to its first instruction.
+    forward = startup(thin(), 0, ENTRY + 0x3C)
+    backward = startup(wrapper, OFFSET, ENTRY - 0x180)
+    array("forward_reference", forward)
+    array("backward_reference", backward)
     # Fixed identity7-v1 expectations for build 'fixture' and three cache members.
     for name, body, offset, digest in [
         ("thin", thin(), 0, "66e820881dda3e12487a6885b304456b92f452eaaf4b116577a41cb82ee3720d"),
-        ("fat", wrapper, OFFSET, "e2f383b2edd70eab00c7f7c357616dc9996949e2d732fdbc8c7a2df75c6fdd5b")
+        ("fat", wrapper, OFFSET, "e2f383b2edd70eab00c7f7c357616dc9996949e2d732fdbc8c7a2df75c6fdd5b"),
+        ("forward", forward, 0, "04d18ed5a36f201349bd422542666f9aee0380138a4912eaca91e105d06b12ec"),
+        ("backward", backward, OFFSET, "9efdfaa75b49dbb28d6449a0f54ea1c1393173d03caa671eabf3fd43fbc475f7")
     ]:
         array(name + "_pin", bytes.fromhex(digest))
         saved = snapshot(check, cache, helper, body, digest, offset)
@@ -162,7 +187,7 @@ def emit(helper):
               ("file_size", "slice_offset", "slice_size", "entry_offset")))
         print("};")
         print(f"static const uint64_t {name}_cache[] = {{{saved.cache_base}, {saved.cache_size}}};")
-    print("entryproof7: verified two immutable snapshots, 8 changed-input refusals", file=sys.stderr)
+    print("entryproof7: verified four immutable snapshots, 16 changed-input refusals", file=sys.stderr)
 
 
 if __name__ == "__main__":

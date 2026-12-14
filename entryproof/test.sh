@@ -3,7 +3,7 @@ set -eu
 cd "$(dirname "$0")"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-set -- ../bootplan/mp_bootplan.c ../bootloader/mp_bootloader.c ../cpu/mp_cpu.c mp_entryproof.c
+set -- ../bootplan/mp_bootplan.c ../bootloader/mp_bootloader.c ../cpu/mp_cpu.c ../guestargs/mp_entry.c mp_entryproof.c
 # shellcheck disable=SC2086
 "${CC:-cc}" ${CFLAGS:--O2} -std=c11 -Wall -Wextra -Werror -pedantic \
     "$@" test_entryproof.c -o "$tmp/entryproof"

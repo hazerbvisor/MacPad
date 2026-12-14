@@ -29,6 +29,12 @@ typedef struct {
 int mp_entry_decode(const uint8_t *stack, size_t size, uint64_t base,
                     uint64_t sp, uint64_t expected_header, mp_entry_t *out);
 
+/* For the initial dyld KernelArgs pointer only. Accept word alignment before
+ * the guest saves the original SP and aligns its working stack. All other
+ * checks are identical. Existing callers keep their 16-byte entry contract. */
+int mp_entry_decode_kernel(const uint8_t *stack, size_t size, uint64_t base,
+                           uint64_t sp, uint64_t expected_header, mp_entry_t *out);
+
 #ifdef __cplusplus
 }
 #endif

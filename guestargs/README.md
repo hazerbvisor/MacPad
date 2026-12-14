@@ -67,6 +67,9 @@ nonempty program name, distinct nonoverlapping strings, 32 entries per
 vector, 256 bytes per string including NUL and 64 KiB maximum stack are
 MacPad fixture rules, not general Darwin limits. In particular, Apple's
 ARM64 startup saves the original SP and aligns the working SP itself.
+For that initial transition only, `mp_entry_decode_kernel` allows an 8-byte
+aligned pointer before guest alignment; it retains all other bounds and
+string checks. See the [isolated entry proof](../entryproof/README.md).
 The caller supplies the expected executable header from an independently
 validated mapping, not from the bytes being checked. Revalidate after any
 stack change. Rejection leaves the output unchanged.

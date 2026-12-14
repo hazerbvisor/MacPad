@@ -85,6 +85,17 @@ stops the ARM64e starts-table read (bits 32, 4 and 8). No auxiliary payload is
 loaded. Command presence, payload semantics, signatures and cache membership
 are **not** verified.
 
+The CLI’s `entry7-profile` and the iPad’s **Entry profile** apply the
+[entry proof](../entryproof/)’s narrower metadata policy during the same
+bounded read. It requires one ARM64-family slice at a 16 KiB-aligned file
+offset, a wrapper up to 64 MiB, five starts, and the expected header,
+load commands and section records. These are MacPad limits, not macOS
+requirements. The `metadata-only` result does not inspect code, individual
+slots or a cache. `text_offset` and `text_size` bound the file-backed
+`__TEXT,__text` section within the slice and remain zero without a valid
+entry there. The proof always recomputes this profile on the independently
+authorized bytes; it cannot take a Files or CLI report as authorization.
+
 For explicit immutable local buffers only, `mp_bootloader_count_arm64e` reparses
 the metadata, requires one ARM-family candidate, walks strictly forward within
 each declared page, and counts plain, tagged (subset of plain) and authenticated

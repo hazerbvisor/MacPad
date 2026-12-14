@@ -15,6 +15,7 @@ typedef struct {
 typedef struct {
     uint64_t text_vm, text_size, text_file;
     int text, link, id, version, thread, uuid, code;
+    int bad_commands7, bad_sections7;
     /* Five linkedit_data blobs, two SYMTAB arrays, six DYSYMTAB arrays. */
     struct { uint64_t off, bytes; } spans[13];
     unsigned used;
@@ -63,6 +64,26 @@ static int named(const uint8_t *field, const char *literal) {
     char buf[16] = {0};
     memcpy(buf, literal, strlen(literal)); /* fixed literals, <= 16 bytes */
     return !memcmp(field, buf, 16);
+}
+
+/* The entry proof has a narrower policy than the format-12 census.
+ * Check these records during the same bounded inventory, without a second
+ * parser or any access to section contents. Cardinalities checked below. */
+static int section7(const mp_bl_segment *seg, const uint8_t *name,
+                    unsigned i, unsigned j, const uint8_t *q, uint64_t *end) {
+    static const uint32_t attributes[7][5] = {
+        {0x80000400u, 0, 2, 0, 0}, {0}, {0}, {0, 0, 1, 1}, {0, 0, 1, 1}, {0}, {0}
+    };
+    const uint64_t addr = wide(q + 32, 0), n = wide(q + 40, 0);
+    const uint32_t off = u32(q + 48), align = u32(q + 52);
+    if (memcmp(q + 16, name, 16) || !n || addr < *end ||
+        !inside(seg->vmaddr, seg->vmsize, addr, n) ||
+        align > 31 || addr % (UINT64_C(1) << align) ||
+        seg->attributes[j] != attributes[i][j] || u32(q + 56) || u32(q + 60) ||
+        (attributes[i][j] == 1 ? off != 0 : off != addr) ||
+        (!i && !j && !named(q, "__text"))) return 0;
+    *end = addr + n;
+    return 1;
 }
 
 static int segment(reader *r, mp_bl_slice *s, state *st, uint64_t at, uint32_t n) {
@@ -114,20 +135,26 @@ static int segment(reader *r, mp_bl_slice *s, state *st, uint64_t at, uint32_t n
                  (index == 2 && named(p, "__DATA") && !m->flags))) {
         s->blockers |= MP_BL_LAYOUT;
     }
-    uint64_t end = m->vmaddr;
+    static const unsigned expected7[] = {5, 1, 2, 4, 4, 2, 0};
+    if (index >= 7 || m->sections != expected7[index]) st->bad_sections7 = 1;
+    const int detailed = s->raw_subtype == 0x80000002u && !st->bad_commands7 && !st->bad_sections7;
+    uint64_t end = m->vmaddr, end7 = index ? m->vmaddr : s->header_size;
     for (unsigned j = 0; j < m->sections; j++) {
-        uint8_t q[32];
+        uint8_t q[68];
         const uint64_t sec = at + 72 + 80 * j;
-        if (j < MP_BL_AUX_LIMIT) {
-            if (!get(r, sec + 64, q, 4)) return 0;
-            m->attributes[j] = u32(q);
+        if (detailed) {
+            if (!get(r, sec, q, sizeof q)) return 0;
+            m->attributes[j] = u32(q + 64);
+            if (!section7(m, p, index, j, q, &end7)) st->bad_sections7 = 1;
+        } else if (j < MP_BL_AUX_LIMIT) {
+            if (!get(r, sec + 64, q + 64, 4)) return 0;
+            m->attributes[j] = u32(q + 64);
         }
         if (s->raw_subtype == 0x80000002u && index >= 1 && index <= 4 && j < 4) {
-            if (!get(r, sec + 16, q, 16)) return 0;
-            if (memcmp(q, p, 16)) s->arm64e_issues |= MP_BL12_LAYOUT;
-            if (!get(r, sec + 32, q, 20)) return 0;
-            uint64_t addr = wide(q, 0), bytes = wide(q + 8, 0);
-            uint32_t off = u32(q + 16);
+            if (!detailed && !get(r, sec + 16, q + 16, 36)) return 0;
+            if (memcmp(q + 16, p, 16)) s->arm64e_issues |= MP_BL12_LAYOUT;
+            uint64_t addr = wide(q + 32, 0), bytes = wide(q + 40, 0);
+            uint32_t off = u32(q + 48);
             if (addr < end || !inside(m->vmaddr, m->vmsize, addr, bytes)) {
                 s->arm64e_issues |= MP_BL12_LAYOUT;
                 continue;
@@ -144,18 +171,20 @@ static int segment(reader *r, mp_bl_slice *s, state *st, uint64_t at, uint32_t n
             }
         }
         if (!text) continue;
-        if (!get(r, sec, q, 32)) return 0;
+        if (!detailed && !get(r, sec, q, 32)) return 0;
         if (!named(q, "__text")) continue;
-        if (st->code || !named(q + 16, "__TEXT") || !get(r, sec + 32, q, 20)) return 0;
+        if (st->code || !named(q + 16, "__TEXT") ||
+            (!detailed && !get(r, sec + 32, q + 32, 20))) return 0;
         st->code = 1;
-        st->text_vm = wide(q, 0);
-        st->text_size = wide(q + 8, 0);
-        st->text_file = u32(q + 16);
+        st->text_vm = wide(q + 32, 0);
+        st->text_size = wide(q + 40, 0);
+        st->text_file = u32(q + 48);
         if (!inside(m->vmaddr, m->vmsize, st->text_vm, st->text_size) ||
             !inside(m->fileoff, m->filesize, st->text_file, st->text_size) ||
             st->text_file - m->fileoff != st->text_vm - m->vmaddr ||
-            st->text_file < s->header_size || !get(r, sec + 64, q, 4)) return 0;
-        if (m->initprot != 5 || m->maxprot != 5 || m->fileoff || q[0] ||
+            st->text_file < s->header_size ||
+            (j >= MP_BL_AUX_LIMIT && !get(r, sec + 64, q + 64, 4))) return 0;
+        if (m->initprot != 5 || m->maxprot != 5 || m->fileoff || q[64] ||
             (st->text_vm | st->text_file | st->text_size) % 4)
             st->text_size = 0;
     }
@@ -357,6 +386,26 @@ static int spans_valid(const mp_bl_slice *s, const state *st) {
     return 1;
 }
 
+/* Only the structural subset of entryproof7. No external identity, guest
+ * reservations, pointer words or instructions are available to this check. */
+static uint32_t entry7(const mp_bl_slice *s, const state *st) {
+    static const uint32_t aux[] = {0x80000033u, 2, 0xb, 0x2a, 0x1e, 0x26, 0x29, 0x1d};
+    const uint32_t blockers = MP_BL_UNPINNED | MP_BL_ARM64E | MP_BL_LAYOUT |
+        MP_BL_COMMANDS | MP_BL_CHAINS | MP_BL_FLAGS | (s->slice_offset ? MP_BL_FAT : 0);
+    if (s->raw_subtype != 0x80000002u) return MP_BL7_UNCHECKED;
+    if (s->arm64e_issues || s->arm64e_starts != 5 || s->segment_count != 7)
+        return MP_BL7_FORMAT;
+    const mp_bl_segment *link = &s->segments[6]; /* checked endpoints */
+    if (s->flags != 0x85 || s->filetype != 7 || s->platform != 1 ||
+        !s->minos || s->sdk < s->minos || !s->has_uuid || !s->has_entry ||
+        !s->entry_in_text || s->base || s->pc != s->entry_offset ||
+        link->vmaddr + link->vmsize > MP_BL7_MAX_BYTES) return MP_BL7_HEADER;
+    if (s->blockers != blockers || st->bad_commands7 || s->extra_commands != 8 ||
+        memcmp(s->extra_ids, aux, sizeof aux) || !s->has_fixups ||
+        s->imports || s->fixups_size != 176) return MP_BL7_COMMANDS;
+    return st->bad_sections7 ? MP_BL7_SECTIONS : MP_BL7_METADATA_ONLY;
+}
+
 static int inventory(reader *r, mp_bl_slice *s, int fat, uint32_t outer) {
     uint8_t p[32];
     state st = {0};
@@ -367,6 +416,7 @@ static int inventory(reader *r, mp_bl_slice *s, int fat, uint32_t outer) {
     s->filetype = u32(p + 12);
     const uint32_t count = u32(p + 16), length = u32(p + 20);
     s->header_size = 32 + (uint64_t)length;
+    st.bad_commands7 = count != 20 || s->header_size != 2568;
     s->flags = u32(p + 24);
     s->blockers = MP_BL_UNPINNED;
     if (fat) {
@@ -386,6 +436,8 @@ static int inventory(reader *r, mp_bl_slice *s, int fat, uint32_t outer) {
         if (s->header_size - at < 8 || !get(r, at, p, 8)) return 0;
         const uint32_t cmd = u32(p), n = u32(p + 4);
         if (n < 8 || n % 8 || n > s->header_size - at) return 0;
+        if ((cmd == 5 && n != 288) || (cmd == 15 && n != 32) ||
+            (cmd == 0x32 && n != 32)) st.bad_commands7 = 1;
         switch (cmd) {
         case 0x19:
             if (!segment(r, s, &st, at, n)) return 0;
@@ -447,6 +499,8 @@ static int inventory(reader *r, mp_bl_slice *s, int fat, uint32_t outer) {
         inside(st.text_vm, st.text_size, s->pc, 4)) {
         s->entry_in_text = 1;
         s->entry_offset = st.text_file + (s->pc - st.text_vm);
+        s->text_offset = st.text_file;
+        s->text_size = st.text_size;
     } else s->blockers |= MP_BL_ENTRY;
     if (!spans_valid(s, &st)) s->arm64e_issues |= MP_BL12_COMMAND;
     /* Don't read a starts table that shares bytes with a declared blob. */
@@ -455,6 +509,7 @@ static int inventory(reader *r, mp_bl_slice *s, int fat, uint32_t outer) {
         s->blockers |= MP_BL_CHAINS;
     else if (!starts(r, s, &st)) return 0;
     shape(s);
+    s->entry7_status = entry7(s, &st);
     return 1;
 }
 
@@ -503,6 +558,12 @@ int mp_bootloader_profile(mp_bl_read read_bytes, void *user, uint64_t size, mp_b
     if (!read_bytes || !scan(&r, out)) {
         memset(out, 0, sizeof *out);
         return 0;
+    }
+    for (unsigned i = 0; i < out->count; ++i) {
+        mp_bl_slice *s = &out->slices[i];
+        if (s->raw_subtype == 0x80000002u && (out->count != 1 ||
+            size > MP_BL7_MAX_BYTES || s->slice_offset % 16384))
+            s->entry7_status = MP_BL7_WRAPPER;
     }
     out->bytes_read = MP_BL_READ_LIMIT - r.remaining;
     return 1;

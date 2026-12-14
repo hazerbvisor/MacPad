@@ -1,5 +1,5 @@
 #include "mp_entryproof7.h"
-#include "../startup/mp_startup.h"
+#include "../guestargs/mp_entry.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -189,9 +189,155 @@ static void exercise(int fat) {
     free(candidate);
 }
 
+typedef struct {
+    owner image;
+    uint64_t target;
+    const uint8_t *stack;
+} start_owner;
+
+static int check_start(void *context, const uint8_t *wrapper, size_t length,
+                       const mp_entryproof7_start_pin *pin, const mp_entryproof7_layout *layout,
+                       const uint8_t *stack, size_t stack_size) {
+    start_owner *src = context;
+    int grant = check_original(&src->image, wrapper, length, &pin->image, layout);
+    if (pin->start_offset != src->target || layout->app_start != APP ||
+        stack_size != PAGE || memcmp(src->stack, stack, stack_size)) return 0;
+    return grant;
+}
+
+static mp_entryproof_status start(const uint8_t *bytes, size_t length,
+                                  const mp_entryproof7_start_pin *pin,
+                                  const mp_entryproof7_layout *layout,
+                                  const uint8_t *stack, size_t n, start_owner *src) {
+    mp_entryproof_result result = {17, 18};
+    if (src) src->image.calls = 0;
+    const mp_entryproof_status status = mp_entryproof7_check_start(bytes, length, pin, layout,
+        stack, n, src ? check_start : NULL, src, &result);
+    if (status == MP_ENTRYPROOF_RETIRED) {
+        CHECK(result.entry_offset == ENTRY && result.next_offset == src->target);
+        CHECK(src->image.calls == 1);
+        ++passed;
+    } else {
+        CHECK(!result.entry_offset && !result.next_offset && (!src || src->image.calls <= 1));
+        ++refused;
+    }
+    return status;
+}
+
+static void exercise_start(int fat) {
+    uint8_t stack[PAGE], reference[PAGE];
+    const char *argv[] = {"probe", "7", NULL}, *env[] = {"LANG=C", NULL};
+    const char *apple[] = {"executable_path=/probe", NULL};
+    mp_startup_t frame;
+    CHECK(mp_startup_build(reference, PAGE, STACK, APP, argv, env, apple, &frame));
+    memcpy(stack, reference, PAGE);
+    const size_t n = fat ? sizeof backward_data : sizeof forward_data, off = fat ? OFFSET : 0;
+    const uint64_t target = fat ? ENTRY - 0x180 : ENTRY + 0x3c;
+    const uint64_t *cache = fat ? backward_cache : forward_cache;
+    start_owner src = {{fat ? backward_reference : forward_reference,
+                        fat ? backward_pin : forward_pin, n, 1, 0}, target, reference};
+    mp_entryproof7_start_pin pin = {fat ? backward_identity : forward_identity, target};
+    mp_entryproof7_layout l = {PAGE, APP, 2 * PAGE, cache[0], cache[1], STACK, PAGE, frame.sp};
+    uint8_t *candidate = malloc(n), *changed = malloc(n);
+    CHECK(candidate && changed);
+    memcpy(candidate, fat ? backward_data : forward_data, n);
+    memcpy(changed, src.image.reference, n);
+    CHECK(!memcmp(candidate, changed, n));
+#define START() start(candidate, n, &pin, &l, stack, PAGE, &src)
+    const uint64_t slides[] = {PAGE, UINT64_C(0x440008000), CACHE - THIN,
+                               (UINT64_C(1) << 48) - THIN};
+    for (size_t i = 0; i < sizeof slides / sizeof *slides; ++i) {
+        l.slide = slides[i];
+        CHECK(START() == MP_ENTRYPROOF_RETIRED);
+        /* The older operation always stops at +4 with this input too. */
+        CHECK(run(candidate, n, &pin.image, &l, &src.image) == MP_ENTRYPROOF_RETIRED);
+    }
+    CHECK(!memcmp(candidate, changed, n) && !memcmp(stack, reference, PAGE));
+    CHECK(start(candidate, n, &pin, &l, stack, PAGE, NULL) == MP_ENTRYPROOF_DENIED);
+    CHECK(start(candidate, n, &pin, &l, stack, PAGE - 1, &src) == MP_ENTRYPROOF_DENIED);
+    CHECK(start(candidate, n, &pin, &l, NULL, PAGE, &src) == MP_ENTRYPROOF_DENIED);
+    CHECK(start(candidate, n, NULL, &l, stack, PAGE, &src) == MP_ENTRYPROOF_DENIED);
+    CHECK(mp_entryproof7_check_start(candidate, n, &pin, &l, stack, PAGE, check_start,
+                                    &src, NULL) == MP_ENTRYPROOF_DENIED);
+    src.image.grant = 2;
+    CHECK(START() == MP_ENTRYPROOF_DENIED);
+    src.image.grant = 0;
+    CHECK(START() == MP_ENTRYPROOF_DENIED);
+    src.image.grant = 1;
+    pin.start_offset ^= 4;
+    CHECK(START() == MP_ENTRYPROOF_DENIED);
+    pin.start_offset = target;
+    l.slide = APP;
+    CHECK(START() == MP_ENTRYPROOF_PLAN);
+    l.slide = PAGE;
+
+    /* Shift the complete vector frame one word down. Its string addresses
+     * remain valid, but the saved KernelArgs pointer must differ from SP
+     * after guest alignment. The strict mapper still rejects this stack. */
+    const size_t index = (size_t)(frame.sp - STACK) - 8;
+    memmove(reference + index, reference + index + 8, 9 * 8);
+    memcpy(stack, reference, PAGE);
+    l.sp -= 8;
+    mp_entry_t decoded;
+    CHECK(!mp_entry_decode(stack, PAGE, STACK, l.sp, APP, &decoded));
+    for (size_t i = 0; i < sizeof slides / sizeof *slides; ++i) {
+        l.slide = slides[i];
+        CHECK(START() == MP_ENTRYPROOF_RETIRED);
+    }
+    const unsigned invalid_frame[] = {0, 8, 23, 32, 48, 64};
+    for (size_t i = 0; i < sizeof invalid_frame / sizeof *invalid_frame; ++i) {
+        const size_t at = index + invalid_frame[i];
+        stack[at] ^= 1;
+        CHECK(START() == MP_ENTRYPROOF_DENIED);
+        reference[at] ^= 1;
+        CHECK(START() == MP_ENTRYPROOF_PLAN);
+        stack[at] ^= 1;
+        reference[at] ^= 1;
+    }
+    /* Isolate target bounds from opcode checks by nominating deliberately
+     * invalid controls. __const is inside RX __TEXT, but is not __text. */
+    const uint64_t invalid_target[] = {ENTRY - 0x184, ENTRY, ENTRY + 16, ENTRY + 0x40, 2 * PAGE};
+    for (size_t i = 0; i < sizeof invalid_target / sizeof *invalid_target; ++i) {
+        src.target = pin.start_offset = invalid_target[i];
+        CHECK(START() == MP_ENTRYPROOF_PLAN);
+    }
+    src.target = pin.start_offset = ENTRY + 1;
+    CHECK(START() == MP_ENTRYPROOF_DENIED && !src.image.calls);
+    src.target = pin.start_offset = UINT64_MAX - 3;
+    CHECK(START() == MP_ENTRYPROOF_DENIED && !src.image.calls);
+    src.target = pin.start_offset = ENTRY + 20;
+    CHECK(START() == MP_ENTRYPROOF_WORD);
+    src.target = pin.start_offset = target;
+    start_owner malformed = src;
+    malformed.image.reference = changed;
+    /* Keep entry valid but move __text end before the final branch. */
+    candidate[off + 104 + 40] = changed[off + 104 + 40] = 0x90;
+    CHECK(start(candidate, n, &pin, &l, stack, PAGE, &malformed) == MP_ENTRYPROOF_PLAN);
+    candidate[off + 104 + 40] = changed[off + 104 + 40] = 0xc0;
+    for (unsigned i = 0; i < 160; ++i) {
+        const size_t pos = off + ENTRY + i / 8;
+        const uint8_t mask = (uint8_t)(1u << (i % 8));
+        candidate[pos] ^= mask;
+        CHECK(START() == MP_ENTRYPROOF_DENIED);
+        changed[pos] ^= mask;
+        CHECK(start(candidate, n, &pin, &l, stack, PAGE, &malformed) == MP_ENTRYPROOF_WORD);
+        candidate[pos] ^= mask;
+        changed[pos] ^= mask;
+    }
+    CHECK(!memcmp(candidate, src.image.reference, n) && !memcmp(stack, reference, PAGE));
+    free(candidate);
+    free(changed);
+#undef START
+}
+
 int main(void) {
     exercise(0);
     exercise(1);
     printf("entryproof7: %u original thin/FAT one-word checks, %u refusals\n", passed, refused);
+    passed = refused = 0;
+    exercise_start(0);
+    exercise_start(1);
+    printf("entryproof7: original ARM64e start and one-word controls: %u passes, %u refusals\n",
+           passed, refused);
     return 0;
 }

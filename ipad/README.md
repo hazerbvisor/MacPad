@@ -21,9 +21,13 @@ The [metadata reader](../bootloader/) reads at most 64 KiB across slices.
 The result shows each ARM64-family slice's declared UUID, subtype, entry
 file offset when known, segment count, pointer formats and fixture-mapper
 blockers. For subtype `0x80000002`, it also shows format-12 page starts or
-the structural issues and their mask. This independent layout check neither
-overrides the fixture mapper nor verifies a signature or build. Even an original fixture with no layout
-issues says **not admitted for execution**. Canceling clears the old report.
+the structural issues and their mask. **Entry profile** separately reports
+whether the file meets MacPad’s stricter [seven-segment layout](../entryproof/).
+Five page starts can still accompany incompatible load commands or sections.
+A layout match says nothing about the entry instruction, signature, source
+build or cache. The inspector never reads code or pointer words and even a
+matching fixture says **not admitted for execution**. Canceling clears the
+old report.
 
 ## Run the checks
 
@@ -36,13 +40,13 @@ The host check and guest self-test run independently off the UI thread. The disp
 
 ## Build and test
 
-From the repository root with a C compiler and Swift installed:
+From the repository root with a C compiler, Swift and Python 3 installed:
 
 ```sh
 sh ipad/check.sh
 ```
 
-This portable check also runs in the Linux smoke job, independently of the macOS runner queue. It parses the UI source, runs host-report tests, and compiles and runs the Swift-to-C guest check twice, checking every BGRA upload pixel in both orientations of the top row. It also checks ARM64 and ARM64e metadata through the same Swift-to-C loader reader using original headers only, including rejection of symlinks, directories and incomplete files. It does not build SwiftUI, run the Files picker or drawable check, or exercise a physical device. To compile the app on a Mac with Xcode and the iOS SDK:
+This portable check also runs in the Linux smoke job, independently of the macOS runner queue. It parses the UI source, runs host-report tests, and compiles and runs the Swift-to-C guest check twice, checking every BGRA upload pixel in both orientations of the top row. It also checks ARM64 and ARM64e metadata through the same Swift-to-C loader reader using original metadata only, including thin and universal wrappers with zeroed payloads, entry-layout mismatches, symlinks, directories and incomplete files. It does not build SwiftUI, run the Files picker or drawable check, or exercise a physical device. To compile the app on a Mac with Xcode and the iOS SDK:
 
 ```sh
 xcodebuild -project ipad/MacPad.xcodeproj -scheme MacPad \

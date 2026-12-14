@@ -28,6 +28,15 @@ enum {
     MP_BL12_FORMAT = 8, MP_BL12_PAGE = 16, MP_BL12_COMMAND = 32
 };
 
+/* Narrower structural profile used by the isolated ARM64e entry check.
+ * A metadata match does NOT check chain words, identity, cache or code.
+ * A cleared or unrecognized result never counts as a match. */
+enum {
+    MP_BL7_UNCHECKED = 0, MP_BL7_WRAPPER, MP_BL7_FORMAT, MP_BL7_HEADER,
+    MP_BL7_COMMANDS, MP_BL7_SECTIONS, MP_BL7_METADATA_ONLY,
+    MP_BL7_MAX_BYTES = 64 * 1024 * 1024
+};
+
 typedef struct {
     uint64_t vmaddr, vmsize, fileoff, filesize;
     uint32_t maxprot, initprot, flags, sections;
@@ -41,10 +50,12 @@ typedef struct {
 typedef struct {
     uint64_t slice_offset, slice_size, header_size;
     uint64_t base, pc, entry_offset; /* unslid base, raw PC, file offset within slice */
+    /* Slice-relative RX __TEXT,__text bounds; zero unless entry_in_text. */
+    uint64_t text_offset, text_size;
     uint32_t raw_subtype, filetype, flags, platform, minos, sdk, blockers;
     uint32_t segment_count, extra_commands, imports, fixups_offset, fixups_size;
     uint32_t extra_ids[MP_BL_AUX_LIMIT];
-    uint32_t arm64e_issues, arm64e_starts;
+    uint32_t arm64e_issues, arm64e_starts, entry7_status;
     uint8_t uuid[16];
     int has_uuid, has_entry, entry_in_text, has_fixups;
     mp_bl_segment segments[MP_BL_MAX_SEGMENTS];

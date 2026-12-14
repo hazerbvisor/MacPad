@@ -22,4 +22,16 @@ swiftc -module-cache-path "$temp/module-cache" -warnings-as-errors "$@" -import-
 "$temp/guest"
 swiftc -module-cache-path "$temp/module-cache" -warnings-as-errors "$@" -import-objc-header ipad/MacPad-Bridging-Header.h \
     ipad/LoaderInspection.swift ipad/Tests/CheckLoader.swift "$temp"/*.o -o "$temp/loader"
-"$temp/loader"
+# Same original FAT layout as the isolated entry test. Blank the entire
+# payload between the header and LINKEDIT: no code or pointer words needed.
+python3 -I -B - <<'PY' > "$temp/layout"
+from runpy import run_path
+import sys
+fixture = run_path("entryproof/fixture7.py")
+data = bytearray(fixture["fat"]())
+start = fixture["OFFSET"] + 2568
+end = fixture["OFFSET"] + 8 * fixture["PAGE"]
+data[start:end] = bytes(end - start)
+sys.stdout.buffer.write(data)
+PY
+"$temp/loader" "$temp/layout"

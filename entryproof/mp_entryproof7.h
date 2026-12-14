@@ -43,6 +43,31 @@ mp_entryproof_status mp_entryproof7_check(const uint8_t *wrapper, size_t length,
                                           mp_entryproof7_authorize authorize,
                                           void *context, mp_entryproof_result *out);
 
+/* Separate opt-in proof of the ARM64 dyld assembly-to-C transition.
+ * start_offset is an independently expected slice-relative branch target;
+ * do not derive it from the candidate. The authority MUST verify that pin
+ * in addition to all checks for the one-word proof, authorize the full
+ * five-instruction operation, verify the expected main image header and
+ * authorize this same immutable stack snapshot. The app reservation starts
+ * at its header. No default authority, Files route or continuation exists. */
+typedef struct {
+    mp_entryproof7_pin image;
+    uint64_t start_offset;
+} mp_entryproof7_start_pin;
+
+typedef int (*mp_entryproof7_authorize_start)(
+    void *context, const uint8_t *wrapper, size_t length,
+    const mp_entryproof7_start_pin *pin, const mp_entryproof7_layout *layout,
+    const uint8_t *stack, size_t stack_size);
+
+/* Same lifetime and output rules as above. Validate the initial stack, then
+ * retire just the five approved words. On success next_offset identifies
+ * the branch destination; no instruction at that destination was fetched. */
+mp_entryproof_status mp_entryproof7_check_start(
+    const uint8_t *wrapper, size_t length, const mp_entryproof7_start_pin *pin,
+    const mp_entryproof7_layout *layout, const uint8_t *stack, size_t stack_size,
+    mp_entryproof7_authorize_start authorize, void *context, mp_entryproof_result *out);
+
 #ifdef __cplusplus
 }
 #endif

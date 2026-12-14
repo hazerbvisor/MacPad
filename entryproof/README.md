@@ -1,10 +1,10 @@
-# Isolated entry-instruction proof
+# Isolated loader entry proofs
 
 Run `sh entryproof/test.sh` with a C11 compiler and Python 3. The tests
 supply their own original data. There is **no default authority**, guest
 file argument, device hook or route from the metadata inspector to execution.
 
-Both checks allow just the SP-to-X0 move predicted by
+The two original one-word checks allow just the SP-to-X0 move predicted by
 [Apple's published ARM64 entry](https://github.com/apple-oss-distributions/dyld/blob/fd8d0c4d52320ebf64db34f3cb280310d905c5ae/dyld/dyldStartup.s#L85-L90).
 Other instructions, including authentication instructions, fail before
 interpretation. The interpreter must fetch once, stop at its one-instruction
@@ -58,3 +58,39 @@ The test compares against a separate original, checks four slides, and
 exercises denials for missing trust, changed references, invalid reservations,
 malformed metadata, unsupported chain slots and all single-bit entry changes.
 No system files, signature validation or cache mapping are involved.
+
+## Separate ARM64e assembly-to-C boundary
+
+`mp_entryproof7_check_start` has its **own** authorization callback. A
+one-word grant never permits this check. In addition to the seven-segment
+identity, cache and reservation requirements, an owner has to independently
+pin the exact C entry offset and authorize the same immutable guest stack
+and expected main image header. Identity7 does **not** supply that target
+or permission. No production authority or app wiring is provided.
+
+This check models the [published AArch64 dynamic entry][entry], not the
+contents of a particular macOS installation. The app reservation here begins
+at its main header. [KernelArgs validation](../guestargs/mp_entry.h) checks
+the frame, including argc, pointers, vector ends and strings. Its new initial
+entry variant allows word alignment; the existing mapped loader still
+requires 16-byte alignment. Neither maps the app or authenticates a string.
+
+The prefix and a complete target instruction must lie in file-backed
+`__TEXT,__text`. After checking the whole prefix against the expected
+operation and target, the mapped interpreter receives a single instruction
+at a time. It must preserve the original SP in X0, round the working SP
+down to 16 bytes, clear FP and LR, and take a direct, non-linking branch to
+the pinned destination outside the prefix. Every other register and the
+flags must preserve their test values after each step. Only the initial
+and final image-relative offsets survive. The test uses original thin and
+FAT wrappers with forward and backward branches, both SP alignments and
+four slides. It rejects every single-bit prefix change independently of
+the identity check.
+
+The target is **not fetched**. These register sentinels are a test of the
+assembly contract, not an initial thread state for resuming C. The actual
+[C startup][c-start], its inputs, clock, trace, self-rebase, dyld restart,
+launchd and desktop remain unverified. No Apple guest bytes are used.
+
+[entry]: https://github.com/apple-oss-distributions/dyld/blob/fd8d0c4d52320ebf64db34f3cb280310d905c5ae/dyld/dyldStartup.s#L23-L90
+[c-start]: https://github.com/apple-oss-distributions/dyld/blob/fd8d0c4d52320ebf64db34f3cb280310d905c5ae/dyld/dyldMain.cpp#L1357-L1382
