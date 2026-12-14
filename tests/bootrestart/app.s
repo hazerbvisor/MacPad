@@ -67,14 +67,10 @@ _mp_view:
     adr x10, Lname
     mov x9, #0
 Lloop:
-    add x15, x10, x9
-    ldrb w11, [x15]
-    add x15, x22, x9
-    ldrb w12, [x15]
-    add x15, x23, x9
-    ldrb w13, [x15]
-    add x15, x24, x9
-    ldrb w14, [x15]
+    ldrb w11, [x10, x9]
+    ldrb w12, [x22, x9]
+    ldrb w13, [x23, x9]
+    ldrb w14, [x24, x9]
     cmp w11, w12
     b.ne Lbad
     cmp w11, w13

@@ -118,6 +118,88 @@ static void check_widths(void)
     assert(m.reads == 5 && m.writes == 5);
 }
 
+static void check_ldrb_register(void)
+{
+    /* ARM64 register-indexed unsigned byte reads. Test all eight option
+       fields with both S values, aliases, SP, LR, ZR and all GPR indices. */
+    for (unsigned ext = 0; ext < 8; ++ext) {
+        for (unsigned scale = 0; scale < 2; ++scale) {
+            for (unsigned rt = 0; rt < 32; ++rt) {
+                for (unsigned rn = 0; rn < 32; ++rn) {
+                    for (unsigned rm = 0; rm < 32; ++rm) {
+                        const uint32_t w = 0x38600800u | (rm << 16) | (ext << 13)
+                                         | (scale << 12) | (rn << 5) | rt;
+                        mp_cpu c = {.pc = TEXT, .sp = DATA+32, .nzcv = 0xa0000000};
+                        if (rt != 31) c.x[rt] = UINT64_MAX;
+                        if (rn != 31) c.x[rn] = c.sp;
+                        size_t off = 32;
+                        if (rm != 31 && rm == rn) {
+                            /* The same value supplies both operands. */
+                            c.x[rm] = (ext & 1 ? DATA/2 : DATA) + 8;
+                            off = 16;
+                        } else if (rm != 31) {
+                            c.x[rm] = ext & 4 ? UINT64_MAX-2 : 3;
+                            if (!(ext & 1)) c.x[rm] ^= UINT64_C(0xcafebabe00000000);
+                            off = ext & 4 ? 29 : 35;
+                        }
+                        const int valid = (ext & 2) != 0;
+                        memory m = fixture(&w, 1);
+                        m.data[off] = 0xf3;
+                        mp_cpu expected = c;
+                        if (valid) {
+                            expected.pc += 4;
+                            if (rt != 31) expected.x[rt] = 0xf3;
+                        }
+                        assert(run(&c, &m, 1) == (valid ? MP_CPU_LIMIT : MP_CPU_UNSUPPORTED));
+                        assert(m.reads == (unsigned)valid && !m.writes && m.fetches == 1);
+                        assert(c.pc == expected.pc && c.sp == expected.sp &&
+                               c.nzcv == expected.nzcv && !memcmp(c.x, expected.x, sizeof c.x));
+                    }
+                }
+            }
+        }
+    }
+
+    /* First form is emitted by the original retained-cache guest. */
+    static const struct {
+        uint32_t w;
+        uint64_t base, index;
+        unsigned reads;
+    } faults[] = {
+        {0x3869694b, DATA, 64, 1},             /* outside the view */
+        {0x3869694b, DATA, UINT64_MAX, 0},     /* LSL cannot wrap */
+        {0x3869494b, UINT64_MAX, 1, 0},       /* UXTW overflow */
+        {0x3869c94b, 1, 0xfffffffeu, 0},       /* SXTW underflow */
+        {0x3869e94b, 1, UINT64_MAX-1, 0},     /* SXTX underflow */
+        {0x3869e94b, UINT64_MAX, 1, 0},       /* SXTX overflow */
+        {0x38696beb, DATA+1, 1, 0},           /* misaligned SP */
+        {0x3869695f, DATA, 64, 1}             /* ZR must not suppress a fault */
+    };
+    for (size_t i=0; i<WORDS(faults); ++i) {
+        memory m = fixture(&faults[i].w, 1);
+        mp_cpu c = {.pc = TEXT, .sp = faults[i].base};
+        c.x[9] = faults[i].index;
+        c.x[10] = faults[i].base;
+        c.x[11] = 77;
+        const mp_cpu before = c;
+        assert(run(&c, &m, 1) == MP_CPU_FAULT && m.reads == faults[i].reads && !m.writes);
+        assert(c.pc == before.pc && c.sp == before.sp && !memcmp(c.x, before.x, sizeof c.x));
+    }
+    const uint32_t others[] = {
+        0x3829694b, 0x38a9694b, 0x38e9694b, /* STRB, LDRSB X/W */
+        0x7869694b, 0xb869694b, 0xf869694b, /* LDRH, LDR W/X */
+        0x3c69694b, 0x3869614b              /* SIMD and different addressing mode */
+    };
+    for (size_t i=0; i<WORDS(others); ++i) {
+        memory m = fixture(others+i, 1);
+        mp_cpu c = {.pc = TEXT};
+        assert(run(&c, &m, 1) == MP_CPU_UNSUPPORTED && c.pc == TEXT && !m.reads && !m.writes);
+    }
+    const uint8_t legacy[] = {0x4b, 0x69, 0x69, 0x38};
+    mp_cpu c = {.pc = TEXT};
+    assert(mp_cpu_run(&c, legacy, sizeof legacy, TEXT, 1) == MP_CPU_UNSUPPORTED && c.pc == TEXT);
+}
+
 static void check_imm9(void)
 {
     /* Every signed displacement, access width, direction and mode. Hold
@@ -988,6 +1070,7 @@ static void check_lookahead(void)
         0xd53bd045, 0xd51bd040, 0xf9000081, 0xf9400081, /* TPIDR, STR, LDR */
         0xd53bd062, 0xd51bd062, /* TPIDRRO read, unsupported write */
         0xa9bf07e0, 0xa8c10fe2, 0xa9400080, /* STP, LDP, duplicate destination */
+        0x38606882, 0x38602882, /* LDRB W2,[X4,X0], reserved index extension */
         0xf81f0ffe, 0xf84107fe, 0xf8000084, 0xf8400084, /* STR!, LDR post, STUR, LDUR */
         0x927cec1f, 0x1240001f, /* AND SP, reserved AND WSP */
         0x360fffe0, 0x37f80040, /* TBZ w0,#1,-4 and TBNZ w0,#31,+8 */
@@ -1366,6 +1449,7 @@ int main(int argc, char **argv)
         return 0;
     }
     check_nested();
+    check_ldrb_register();
     check_imm9();
     check_imm9_faults();
     check_widths();

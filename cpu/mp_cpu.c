@@ -10,7 +10,8 @@ enum opcode {
     MOVE_WIDE, MOVE_REG, ARITH_IMM, ARITH_REG, ARITH_UXTW, LOGICAL_REG, UBFM, MUL, NOP,
     BRANCH, COMPARE_BRANCH, RETURN, SERVICE, UNKNOWN,
     TRANSFER, CALL, SUB_FLAGS, SUB_FLAGS_REG, COND_BRANCH, PC_RELATIVE, BRANCH_REG, CALL_REG,
-    READ_TPIDR, WRITE_TPIDR, READ_TPIDRRO, TRANSFER_PAIR, TRANSFER_IMM9, TEST_BRANCH, LOGICAL_IMM
+    READ_TPIDR, WRITE_TPIDR, READ_TPIDRRO, TRANSFER_PAIR, TRANSFER_IMM9, LDRB_REG,
+    TEST_BRANCH, LOGICAL_IMM
 };
 enum { BLOCK_LIMIT = 64, ZERO = 31, TEMP = 9, RHS = 10 };
 
@@ -230,6 +231,9 @@ static enum opcode decode_mapped(uint32_t w)
     if ((w & 0xffffffe0u) == 0xd51bd040u) return WRITE_TPIDR;
     if ((w & 0xffffffe0u) == 0xd53bd060u) return READ_TPIDRRO;
     if ((w & 0x3f800000u) == 0x39000000u) return TRANSFER;
+    /* Scalar LDRB (register) only. Require option<1>; sub-word index
+       extensions, STRB, sign-extending loads and atomics stay out. */
+    if ((w & 0xffe04c00u) == 0x38604800u) return LDRB_REG;
     /* Scalar unsigned data, signed byte offset. Bit 21 excludes register
        offsets and atomics; mode 2 is the separate unprivileged family. */
     if ((w & 0x3fa00000u) == 0x38000000u) {
@@ -296,7 +300,18 @@ static bool transfer(mp_cpu *cpu, uint32_t w, enum opcode op, mp_cpu_access read
        offset-only. The scalar imm9 is in bytes, not register-sized units. */
     unsigned mode;
     uint64_t offset;
-    if (op == TRANSFER_IMM9) {
+    bool signed_offset = true;
+    if (op == LDRB_REG) {
+        /* UXTW, LSL, SXTW, SXTX. Both S encodings shift by zero for
+           bytes. XZR/WZR is zero, even if the base register is SP. */
+        const unsigned option = (w >> 13) & 7;
+        const uint64_t index = reg(cpu, (w >> 16) & 31);
+        mode = 2;
+        signed_offset = (option & 4) != 0;
+        if (option & 1) offset = index;
+        else if (signed_offset) offset = sign_extend((uint32_t)index, 32);
+        else offset = (uint32_t)index;
+    } else if (op == TRANSFER_IMM9) {
         mode = (w >> 10) & 3;
         offset = sign_extend((w >> 12) & 511, 9);
     } else {
@@ -305,7 +320,8 @@ static bool transfer(mp_cpu *cpu, uint32_t w, enum opcode op, mp_cpu_access read
         offset = units << scale;
     }
     const uint64_t adjusted = base + offset;
-    if ((n == ZERO && (base & 15)) || ((offset >> 63) ? adjusted > base : adjusted < base))
+    const bool negative = signed_offset && (offset >> 63);
+    if ((n == ZERO && (base & 15)) || (negative ? adjusted > base : adjusted < base))
         return false;
     const uint64_t address = mode == 1 ? base : adjusted;
     if (length - 1 > UINT64_MAX - address) return false;
@@ -468,6 +484,7 @@ mp_cpu_stop mp_cpu_run_mapped_with_backend(mp_cpu *cpu, size_t budget,
             case TRANSFER:
             case TRANSFER_PAIR:
             case TRANSFER_IMM9:
+            case LDRB_REG:
                 if (!transfer(cpu, w, op, read, write, context))
                     return MP_CPU_FAULT;
                 break;

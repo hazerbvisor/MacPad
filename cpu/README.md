@@ -56,6 +56,12 @@ and retain the state and context on yields. The mapped interpreter adds:
 - Unsigned-offset integer LDR/STR (1, 2, 4 or 8 bytes, little-endian), with a
   scaled 12-bit offset. Register 31 means SP for the base and ZR for data.
   SP bases require 16-byte alignment. Ordinary bases may be unaligned.
+- [Register-offset LDRB](https://github.com/qemu/qemu/blob/v10.0.0/target/arm/tcg/a64.decode#L445-L449)
+  as used by the original [cache-view guest](../tests/bootrestart/app.s).
+  UXTW, LSL, SXTW and SXTX use a zero-bit shift for either S bit; the base
+  can be SP and the index can be ZR. This checked model faults on address
+  wrap, treating LSL as an unsigned index and SXTX as signed. No register
+  writeback, sign-extending load, other width or indexed store is enabled.
 - Integer LDUR/STUR and pre/post-indexed LDR/STR with signed byte offsets
   from −256 to +255, for 1-, 2-, 4- and 8-byte transfers. Loads zero-extend.
   Writeback is committed only after successful access. Register writeback
