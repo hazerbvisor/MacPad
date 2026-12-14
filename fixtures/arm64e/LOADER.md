@@ -64,3 +64,29 @@ Repeat links with the same linker and output basename were byte-identical.
 and this test does not inspect a production loader or execute the fixture.
 
 [port]: https://anaconda.org/conda-forge/ld64_osx-arm64
+
+## Opt-in guest self-rebase
+
+`sh fixtures/arm64e/build-loader.sh build/self7 --self-rebase7` uses
+[our assembly](self-rebase7.s), **not** the return-42 entry from
+`--profile7`. It preserves the seven-segment layout and lets the linker
+supply all five original chain words, the starts table and the thread PC.
+The builder checks this variant's exact code digest, layout and census; it
+does not run the output. The old profiles still require their original
+two instructions.
+
+The guest is limited to this fixture: a nonzero 16 KiB-aligned slide in
+the lower 48 bits, entry at +0x1000, no binds or tags, one slot per
+populated page. It bounds the load commands and fixups, walks the four
+segment records and validates all five raw words before either PACIA or
+any store. For each authenticated word it derives the address-diverse
+modifier from that slot's guest VA and the word's discriminator. It emits
+two `pacia x16, x17` instructions for **synthetic guest IA** and five
+eight-byte stores, then checks all five readbacks. A normal return of 42
+means this guest check passed; 64 means rejection. The five stores are not
+an atomic transaction. An access fault after an earlier successful store
+requires discarding the temporary guest mapping, not resuming from scratch
+against partially rebased data.
+
+No real loader, host signing key, platform entitlement or native execution
+is involved. A fixture pass is not a macOS boot.

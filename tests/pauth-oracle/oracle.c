@@ -1,6 +1,7 @@
 /* Differential test only: integer fixture addresses, never dereferenced.
  * This program runs as a freestanding guest in QEMU virt, not on the host. */
 #include "mp_guest_auth.h"
+#include "../selfrebase7/vectors.h"
 
 static void install_fixture_key(MPGuestAuth key) {
     __asm__ volatile("msr apiakeyhi_el1, %0\n"
@@ -28,19 +29,23 @@ const char *test_vectors(void) {
     uint64_t target = UINT64_C(0x100001000), slot = UINT64_C(0x100004000);
     uint16_t diversity = 0x1234;
     uint64_t seed = UINT64_C(0x0d64e0005);
-    for (unsigned i = 0; i < 512; ++i) {
+    for (unsigned i = 0; i < 516; ++i) {
         if (i == 1) {
             target += 0x200000;
             slot += 0x200000;
-        } else if (i == 2) {
+        } else if (i >= 2 && i < 6) {
+            const uint64_t base = vectors[(i - 2) / 2].base;
+            target = base + 0x1000;
+            slot = base + ((i & 1) ? 0xc000 : 0x8000);
+        } else if (i == 6) {
             target = 4;
             slot = 8;
             diversity = 0;
-        } else if (i == 3) {
+        } else if (i == 7) {
             target = UINT64_C(0xfffffffffffc);
             slot = UINT64_C(0xfffffffffff8);
             diversity = UINT16_MAX;
-        } else if (i > 3) {
+        } else if (i > 7) {
             key.key_hi = next(&seed);
             key.key_lo = next(&seed);
             target = (next(&seed) >> 16) & ~UINT64_C(3);
@@ -51,7 +56,8 @@ const char *test_vectors(void) {
         const uint64_t modifier = slot | ((uint64_t)diversity << 48);
         const uint64_t oracle = sign_oracle(target, modifier);
         if ((i == 0 && oracle != UINT64_C(0x5b38000100001000)) ||
-            (i == 1 && oracle != UINT64_C(0x4a3c000100201000)))
+            (i == 1 && oracle != UINT64_C(0x4a3c000100201000)) ||
+            (i >= 2 && i < 6 && oracle != vectors[(i - 2) / 2].ia[i & 1]))
             return "incorrect QEMU profile";
         uint64_t actual;
         if (!mp_guest_auth_sign(&key, target, slot, diversity, 0, 1, &actual) ||
@@ -71,5 +77,5 @@ const char *test_vectors(void) {
                 return "cross-context signature accepted";
         }
     }
-    return "PASS: 512 PACIA/AUTIA comparisons and 515 software rejections";
+    return "PASS: 516 PACIA/AUTIA comparisons and 519 software rejections";
 }

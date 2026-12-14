@@ -34,6 +34,14 @@ jobs:
             "Xcode 26."*) MACPAD_LD_CLASSIC=1 sh fixtures/arm64e/build-loader.sh build/arm64e-loader-profile7 --profile7 ;;
             *) sh fixtures/arm64e/build-loader.sh build/arm64e-loader-profile7 --profile7 ;;
           esac
+      - name: Run the original seven-segment guest self-rebase in isolation
+        if: runner.os == 'macOS' && runner.arch == 'ARM64'
+        run: |
+          case "$(xcodebuild -version | head -n 1)" in
+            "Xcode 26."*) MACPAD_LD_CLASSIC=1 sh fixtures/arm64e/build-loader.sh build/arm64e-self-rebase7 --self-rebase7 ;;
+            *) sh fixtures/arm64e/build-loader.sh build/arm64e-self-rebase7 --self-rebase7 ;;
+          esac
+          sh tests/selfrebase7/test.sh build/arm64e-self-rebase7/mp-arm64e-loader
       - name: Verify statically translated ARM64 blocks and dispatch
         if: runner.os == 'macOS' && runner.arch == 'ARM64'
         run: |

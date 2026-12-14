@@ -2,8 +2,8 @@
 # Observe the installed Apple linker on one self-authored input. Do not run it.
 set -eu
 if [ "$#" -lt 1 ] || [ "$#" -gt 2 ] || [ -z "$1" ] ||
-   { [ "$#" -eq 2 ] && [ "$2" != --profile7 ]; }; then
-    echo "usage: $0 OUTPUT_DIRECTORY [--profile7]" >&2
+   { [ "$#" -eq 2 ] && [ "$2" != --profile7 ] && [ "$2" != --self-rebase7 ]; }; then
+    echo "usage: $0 OUTPUT_DIRECTORY [--profile7|--self-rebase7]" >&2
     exit 2
 fi
 
@@ -21,10 +21,11 @@ out=$(CDPATH='' cd "$1" && pwd)
 tmp=$(mktemp -d "$out/.build-loader.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 profile=${2:-}
-source=main.s
-if [ "$profile" = --profile7 ]; then
-    source=profile7.s
-fi
+case "$profile" in
+    --self-rebase7) source=self-rebase7.s ;;
+    --profile7) source=profile7.s ;;
+    *) source=main.s ;;
+esac
 
 if [ -n "${LLVM_MC:-}" ]; then
     "$LLVM_MC" -triple=arm64e-apple-macos12.0 -filetype=obj "$src/$source" -o "$tmp/main.o"
@@ -34,7 +35,7 @@ fi
 
 set -- -arch arm64e -platform_version macos 12.0 12.0 \
     -dylinker -dylinker_install_name /usr/lib/dyld -e _main -fixup_chains
-if [ "$profile" = --profile7 ]; then
+if [ -n "$profile" ]; then
     # The literal has no relocations; classic ld marks TPRO_CONST SG_NORELOC.
     printf 'Original\000' > "$tmp/tpro"
     set -- "$@" -Z -data_const -no_compact_unwind -sectcreate __TPRO_CONST __const "$tmp/tpro"
@@ -51,8 +52,8 @@ if grep -Eiq '(-dylinker|-ld_classic|-fixup_chains).*(not (yet )?(supported|impl
     exit 0
 fi
 [ "$result" -eq 0 ] || exit "$result"
-if [ "$profile" = --profile7 ]; then
-    python3 -I -B "$src/check-loader.py" --profile7 "$tmp/mp-arm64e-loader"
+if [ -n "$profile" ]; then
+    python3 -I -B "$src/check-loader.py" "$profile" "$tmp/mp-arm64e-loader"
     "${CC:-cc}" -O2 -std=c11 -Wall -Wextra -Werror -pedantic -I"$src/../../bootloader" \
         "$src/../../bootloader/mp_bootloader.c" "$src/../../bootloader/mp_bootloader_fd.c" \
         "$src/check-profile7.c" -o "$tmp/check-profile7"

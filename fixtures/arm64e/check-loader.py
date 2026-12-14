@@ -79,6 +79,28 @@ def check_main(data, text, main, pc):
     return pc - text.va
 
 
+def check_rebaser(data, groups, segs, text, main, pc):
+    # Check our exact position-independent code, not a linker-dependent UUID,
+    # command order or signature. This is not image admission or a trust check.
+    digest = "c961af35bf6537ac72a6aea9ba1ff27a7f8be32becaf51cbfc734a1a7cf4ab90"
+    require(text.va == text.off == 0 and pc == main.va == main.off == 0x1000 and
+            main.size == 1176 and inside(main.off, main.size, 0, text.length) and
+            hashlib.sha256(data[main.off:main.off + main.size]).hexdigest() == digest,
+            "expected the exact self-rebasing guest entry")
+    require([s.va for s in segs] == [n * PAGE for n in (0, 1, 2, 4, 5, 6, 7)] and
+            [s.size for s in segs] == [n * PAGE for n in (1, 1, 2, 1, 1, 1, 1)] and
+            all(s.va == s.off for s in segs), "unexpected guest page layout")
+    start, size = struct.unpack("<II", get_one(groups, 0x80000034)[8:])
+    require(size == 176 and
+            struct.unpack_from("<7I", data, start) == (0, 32, 168, 168, 0, 1, 0) and
+            struct.unpack_from("<8I", data, start + 32) == (7, 0, 32, 56, 88, 112, 0, 0),
+            "unexpected self-rebase starts layout")
+    for delta, width in ((32, 24), (56, 26), (88, 24), (112, 24)):
+        require(struct.unpack_from("<I", data, start + 32 + delta)[0] == width,
+                "unexpected self-rebase segment record length")
+    return pc
+
+
 def rebases(value, target):
     """Check entire chain word, including discriminator, key and high8."""
     auth = value >> 63
@@ -150,7 +172,7 @@ def check_fixups(data, groups, segs, text, slots, target, profile7):
     return results
 
 
-def verify(data, profile7):
+def verify(data, profile7, self_rebase7=False):
     require(len(data) <= LIMIT, "fixture exceeds size limit")
     groups = commands(data)
     require(not any(tag in groups for tag in (0x80000028, 0xE, 0xC, 0x80000018, 0x8000001F,
@@ -165,7 +187,11 @@ def verify(data, profile7):
     pc, = struct.unpack_from("<Q", thread, 272)
     require(thread[16:272] == bytes(256) and thread[280:] == bytes(8), "unexpected initial thread state")
     segs, (text, main), slots = segments(data, groups)
-    target = check_main(data, text, main, pc)
+    if self_rebase7:
+        profile7 = True
+        target = check_rebaser(data, groups, segs, text, main, pc)
+    else:
+        target = check_main(data, text, main, pc)
     if profile7:
         expected = [b"__TEXT", b"__DATA_CONST", b"__AUTH_CONST", b"__DATA",
                     b"__DATA_DIRTY", b"__TPRO_CONST", b"__LINKEDIT"]
@@ -176,12 +202,14 @@ def verify(data, profile7):
 def cli():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("fixture", type=Path)
-    parser.add_argument("--profile7", action="store_true")
+    profile = parser.add_mutually_exclusive_group()
+    profile.add_argument("--profile7", action="store_true")
+    profile.add_argument("--self-rebase7", action="store_true")
     args = parser.parse_args()
     try:
         with args.fixture.open("rb") as f:
             data = f.read(LIMIT + 1)
-        segs, pc, target, records = verify(data, args.profile7)
+        segs, pc, target, records = verify(data, args.profile7, args.self_rebase7)
         print(f"PASS: thin ARM64e v0 MH_DYLINKER, LC_UNIXTHREAD PC={pc:#x}, "
               f"LC_ID_DYLINKER, {len(segs)} segments, USERLAND24, 16 KiB, zero imports")
         for auth, offset in records:

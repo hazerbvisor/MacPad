@@ -22,6 +22,6 @@ cmd = [
 ]
 result = subprocess.run(cmd, timeout=15, stdout=subprocess.PIPE, check=True)
 print(result.stdout.decode("ascii"))
-if result.stdout != b"PASS: 512 PACIA/AUTIA comparisons and 515 software rejections":
+if result.stdout != b"PASS: 516 PACIA/AUTIA comparisons and 519 software rejections":
     sys.exit("PAuth oracle failed")
 PY

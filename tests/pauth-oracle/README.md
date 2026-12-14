@@ -13,7 +13,9 @@ test keys. Using a system emulator, rather than Linux user mode, keeps
 the test keys and address profile under explicit fixture control.
 
 * The first two vectors pin the [guestauth](../../guestauth/README.md)
-  base and slide. Extremal aligned addresses and reproducible generated
+  base and slide. Four more pin the two authenticated words at both
+  [seven-segment guest slides](../selfrebase7/vectors.h).
+  Extremal aligned addresses and reproducible generated
   cases exercise both key halves, slots, targets and diversity values.
 * Each software result must exactly equal an independent QEMU `PACIA`
   result, survive QEMU `AUTIA`, and pass the software verifier.
