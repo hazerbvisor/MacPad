@@ -52,6 +52,9 @@ typedef struct {
     uint64_t base, pc, entry_offset; /* unslid base, raw PC, file offset within slice */
     /* Slice-relative RX __TEXT,__text bounds; zero unless entry_in_text. */
     uint64_t text_offset, text_size;
+    /* Slice-relative ARM_THREAD_STATE64 payload offset. Inventory reads
+     * only the PC in this record. Zero if no such record was found. */
+    uint64_t thread_state64_offset;
     uint32_t raw_subtype, filetype, flags, platform, minos, sdk, blockers;
     uint32_t segment_count, extra_commands, imports, fixups_offset, fixups_size;
     uint32_t extra_ids[MP_BL_AUX_LIMIT];

@@ -204,6 +204,7 @@ static int entry(reader *r, mp_bl_slice *s, uint64_t at, uint32_t n) {
         if (flavor == 6) {
             if (words != 68 || s->has_entry || !get(r, at + 256, p, 8)) return 0;
             s->has_entry = 1;
+            s->thread_state64_offset = at;
             s->pc = wide(p, 0);
         } else s->blockers |= MP_BL_ENTRY;
         at += 4 * (uint64_t)words;

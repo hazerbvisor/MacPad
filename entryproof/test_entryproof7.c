@@ -310,6 +310,25 @@ static void exercise_start(int fat) {
     src.target = pin.start_offset = target;
     start_owner malformed = src;
     malformed.image.reference = changed;
+    const size_t state = off + 2216 + 16;
+    /* X1-X3 are not synthetic scratch values. Each changed bit must reject
+     * against the independent owner even when the five words are intact. */
+    for (unsigned i = 0; i < 3 * 64; ++i) {
+        const size_t pos = state + 8 + i / 8;
+        candidate[pos] ^= (uint8_t)(1u << (i % 8));
+        CHECK(START() == MP_ENTRYPROOF_DENIED);
+        candidate[pos] ^= (uint8_t)(1u << (i % 8));
+    }
+    /* A deliberately matching reference must not permit unmodeled flags. */
+    for (unsigned i = 0; i < 32; ++i) {
+        const size_t pos = state + 268 + i / 8;
+        const uint8_t mask = (uint8_t)(1u << (i % 8));
+        candidate[pos] ^= mask;
+        changed[pos] ^= mask;
+        CHECK(start(candidate, n, &pin, &l, stack, PAGE, &malformed) == MP_ENTRYPROOF_PLAN);
+        candidate[pos] ^= mask;
+        changed[pos] ^= mask;
+    }
     /* Keep entry valid but move __text end before the final branch. */
     candidate[off + 104 + 40] = changed[off + 104 + 40] = 0x90;
     CHECK(start(candidate, n, &pin, &l, stack, PAGE, &malformed) == MP_ENTRYPROOF_PLAN);

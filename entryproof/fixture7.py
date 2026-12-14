@@ -83,6 +83,14 @@ def startup(body, offset, target):
     for index in range(1, 5):
         base = ENTRY + 0x40 + 4 * (index - 1)
         pack_into("<QQI", data, text + index * 80 + 32, base, 4, base)
+    # The initial thread state of the thin original is all zeros except
+    # for the entry PC. In FAT use distinct full-width integer values and
+    # flags. The file SP must not override the checked guest KernelArgs.
+    if offset:
+        state = offset + 2216 + 16  # after thread command, flavor and count
+        pack_into("<32Q", data, state,
+                  *(0x1020304050607080 + i * 0x0101010101010101 for i in range(32)))
+        pack_into("<I", data, state + 264, 0xA0000000)
     # Stack handoff, alignment, cleared FP/LR, direct branch. The trap just
     # after the prefix and at its destination must never be fetched.
     jump = 0x14000000 | (((target - ENTRY - 16) // 4) & 0x03FFFFFF)
@@ -172,7 +180,7 @@ def emit(helper):
         ("thin", thin(), 0, "66e820881dda3e12487a6885b304456b92f452eaaf4b116577a41cb82ee3720d"),
         ("fat", wrapper, OFFSET, "e2f383b2edd70eab00c7f7c357616dc9996949e2d732fdbc8c7a2df75c6fdd5b"),
         ("forward", forward, 0, "04d18ed5a36f201349bd422542666f9aee0380138a4912eaca91e105d06b12ec"),
-        ("backward", backward, OFFSET, "9efdfaa75b49dbb28d6449a0f54ea1c1393173d03caa671eabf3fd43fbc475f7")
+        ("backward", backward, OFFSET, "3c5ef1319fb5719bfa3c0a18697790f4f1541f421832ac10b25bc374717a8bc2")
     ]:
         array(name + "_pin", bytes.fromhex(digest))
         saved = snapshot(check, cache, helper, body, digest, offset)

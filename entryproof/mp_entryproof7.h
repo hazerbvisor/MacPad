@@ -61,6 +61,7 @@ typedef int (*mp_entryproof7_authorize_start)(
     const uint8_t *stack, size_t stack_size);
 
 /* Same lifetime and output rules as above. Validate the initial stack, then
+ * use the same authorized slice's integer thread state and NZCV, and
  * retire just the five approved words. On success next_offset identifies
  * the branch destination; no instruction at that destination was fetched. */
 mp_entryproof_status mp_entryproof7_check_start(

@@ -81,16 +81,32 @@ operation and target, the mapped interpreter receives a single instruction
 at a time. It must preserve the original SP in X0, round the working SP
 down to 16 bytes, clear FP and LR, and take a direct, non-linking branch to
 the pinned destination outside the prefix. Every other register and the
-flags must preserve their test values after each step. Only the initial
+flags must preserve their initial values after each step. Only the initial
 and final image-relative offsets survive. The test uses original thin and
 FAT wrappers with forward and backward branches, both SP alignments and
 four slides. It rejects every single-bit prefix change independently of
 the identity check.
 
-The target is **not fetched**. These register sentinels are a test of the
-assembly contract, not an initial thread state for resuming C. The actual
+For this five-word operation only, X0–X28, FP, LR and NZCV come from the
+same authorized [thread record][record], not sentinels. The metadata
+reader only records the offset; it still reads no register other than PC.
+Following XNU's [loader selection][selection], [integer state][state],
+[entry][pc] and [dynamic stack][sp] boundaries, the proof uses the slid PC
+and private frame SP instead of values copied blindly from the record.
+It rejects nonzero thread-format flags and never uses guest registers as
+host pointers. X1–X28 and NZCV at the branch must also agree with the
+source bytes. The thin test uses zero-valued inputs; the FAT variant has
+distinct 64-bit values, nonzero NZCV and a deliberately unusable file SP.
+
+The target is **not fetched**. This models only integer inputs, not XNU's
+entire execution state or permission to resume in C. The actual
 [C startup][c-start], its inputs, clock, trace, self-rebase, dyld restart,
 launchd and desktop remain unverified. No Apple guest bytes are used.
 
 [entry]: https://github.com/apple-oss-distributions/dyld/blob/fd8d0c4d52320ebf64db34f3cb280310d905c5ae/dyld/dyldStartup.s#L23-L90
 [c-start]: https://github.com/apple-oss-distributions/dyld/blob/fd8d0c4d52320ebf64db34f3cb280310d905c5ae/dyld/dyldMain.cpp#L1357-L1382
+[record]: https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/mach/arm/_structs.h#L128-L138
+[selection]: https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/kern/mach_loader.c#L3268-L3278
+[state]: https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/arm64/status.c#L118-L168
+[pc]: https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/kern/kern_exec.c#L893-L917
+[sp]: https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/kern/kern_exec.c#L1949-L1961

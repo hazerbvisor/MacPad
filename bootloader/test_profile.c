@@ -56,6 +56,7 @@ int main(int argc, char **argv) {
     assert(s && !mp_bootloader_slice(&out, 1) && !mp_bootloader_slice(NULL, 0));
     assert(s->blockers == MP_BL_UNPINNED && s->has_entry && s->entry_in_text);
     assert(s->entry_offset == 1024 && s->pc == UINT64_C(0x102000400));
+    assert(s->thread_state64_offset == 656); /* Only its PC was read. */
     assert(s->segment_count == 4 && mp_bootloader_segment(s, 1)->pointer_format == 6);
     assert(!mp_bootloader_segment(s, 4) && !mp_bootloader_segment(NULL, 0));
     size_t reads = file.calls;

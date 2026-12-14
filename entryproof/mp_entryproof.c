@@ -75,11 +75,11 @@ mp_entryproof_status mp_entryproof_check(const mp_bootplan_pin *pin,
 
 /* No masking the subtype or relaxing the plain-ARM64 plan, bootstrap
  * mapper or guest runtime. This second gate still issues only one word. */
-enum { PAGE7 = 16384 };
+enum { PAGE7 = 16384, THREAD7_BYTES = 68 * 4 };
 typedef struct {
     const mp_entryproof7_pin *pin;
     const mp_entryproof7_layout *layout;
-    uint64_t pc, file_entry, text_offset, text_size;
+    uint64_t pc, file_entry, text_offset, text_size, file_state;
 } location7;
 
 static int identity7(const mp_entryproof7_pin *pin, size_t length) {
@@ -136,6 +136,9 @@ static int profile7(const mp_bl_slice *s, const uint8_t *wrapper, void *context)
     location->file_entry = s->slice_offset + s->entry_offset;
     location->text_offset = s->text_offset;
     location->text_size = s->text_size;
+    if (s->thread_state64_offset >= 32 + 16 && s->thread_state64_offset <= s->header_size &&
+        THREAD7_BYTES <= s->header_size - s->thread_state64_offset)
+        location->file_state = s->slice_offset + s->thread_state64_offset;
     return 1;
 }
 
@@ -193,6 +196,30 @@ static int startup_words(const uint8_t bytes[START_BYTES], uint64_t entry, uint6
     return 1;
 }
 
+/* Only for the separately authorized five-word check. XNU takes the
+ * dynamic linker's thread state, replaces PC with the slid entry and
+ * installs SP after constructing the initial frame. A guest value is
+ * just an integer here, never a host pointer or a pre-authorized target. */
+static int thread7(const uint8_t *state, uint64_t pc, uint64_t sp, mp_cpu *out) {
+    /* This profile does not interpret opaque pointer-state flags. */
+    if (state[268] || state[269] || state[270] || state[271]) return 0;
+    mp_cpu cpu = {.pc = pc, .sp = sp, .nzcv = (uint32_t)(state[267] & 0xf0u) << 24};
+    /* X0..X28, FP and LR; never the file SP or an unslid PC. */
+    for (unsigned i = 0; i < 31; ++i)
+        for (unsigned j = 0; j < 8; ++j)
+            cpu.x[i] |= (uint64_t)state[8 * i + j] << (8 * j);
+    *out = cpu;
+    return 1;
+}
+
+/* Check the preserved arguments directly against the original bytes, not
+ * just another copy of the interpreter's initial register bank. */
+static int arguments7(const uint8_t *state, const mp_cpu *cpu) {
+    for (unsigned at = 8; at < 29 * 8; ++at)
+        if (state[at] != (uint8_t)(cpu->x[at / 8] >> (8 * (at % 8)))) return 0;
+    return (cpu->nzcv >> 24) == (state[267] & 0xf0u);
+}
+
 mp_entryproof_status mp_entryproof7_check_start(
     const uint8_t *wrapper, size_t length, const mp_entryproof7_start_pin *pin,
     const mp_entryproof7_layout *layout, const uint8_t *stack, size_t stack_size,
@@ -210,19 +237,23 @@ mp_entryproof_status mp_entryproof7_check_start(
     const uint64_t entry = pin->image.entry_offset, target = pin->start_offset;
     mp_entry_t frame;
     if (!locate7(wrapper, length, &loc) || length - loc.file_entry < START_BYTES ||
+        !loc.file_state || loc.file_state > length || length - loc.file_state < THREAD7_BYTES ||
         !in_text7(&loc, entry, START_BYTES) || !in_text7(&loc, target, 4) ||
         (target >= entry && target < entry + START_BYTES) ||
         !mp_entry_decode_kernel(stack, stack_size, layout->stack_start, layout->sp,
                                 layout->app_start, &frame))
         return MP_ENTRYPROOF_PLAN;
 
+    const uint8_t *state = wrapper + (size_t)loc.file_state;
+    mp_cpu cpu;
+    if (!thread7(state, loc.pc, frame.args.sp, &cpu)) return MP_ENTRYPROOF_PLAN;
     uint8_t bytes[START_BYTES];
     memcpy(bytes, wrapper + (size_t)loc.file_entry, sizeof bytes);
     if (!startup_words(bytes, entry, target)) return MP_ENTRYPROOF_WORD;
 
     /* Use a fresh one-word fetch window at each step. No data accesses or
      * speculative fetches. Even a correct branch cannot expose a sixth word. */
-    mp_cpu cpu = initial_cpu(loc.pc, frame.args.sp), expected = cpu;
+    mp_cpu expected = cpu;
     for (unsigned i = 0; i < 5; ++i) {
         one_word source = {.pc = expected.pc};
         memcpy(source.word, bytes + 4 * i, sizeof source.word);
@@ -239,6 +270,7 @@ mp_entryproof_status mp_entryproof7_check_start(
             cpu.tpidrro_el0 != expected.tpidrro_el0 || memcmp(cpu.x, expected.x, sizeof cpu.x))
             return MP_ENTRYPROOF_STATE;
     }
+    if (!arguments7(state, &cpu)) return MP_ENTRYPROOF_STATE;
     *out = (mp_entryproof_result){entry, target};
     return MP_ENTRYPROOF_RETIRED;
 }
