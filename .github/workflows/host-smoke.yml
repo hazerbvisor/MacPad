@@ -25,6 +25,11 @@ jobs:
       - name: Inspect metadata of the runner's own macOS loader (no execution)
         if: github.event_name == 'push' && runner.os == 'macOS' && runner.arch == 'ARM64'
         run: sh bootloader/host.sh
+      - name: Probe original ARM64e dylinker linking (no execution)
+        if: runner.os == 'macOS' && runner.arch == 'ARM64'
+        run: |
+          xcodebuild -version
+          sh fixtures/arm64e/build-loader.sh build/arm64e-loader
       - name: Verify statically translated ARM64 blocks and dispatch
         if: runner.os == 'macOS' && runner.arch == 'ARM64'
         run: |

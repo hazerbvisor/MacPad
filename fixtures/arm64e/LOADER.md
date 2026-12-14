@@ -1,0 +1,45 @@
+# Diagnostic: original ARM64e dylinker fixture
+
+`build-loader.sh` asks the selected Apple linker to link our own
+`main.s` with `-dylinker -fixup_chains`. This is a separate test from
+the LLD executable fixture. All paths it writes are under the output
+directory. The linker identity string `/usr/lib/dyld` is only metadata;
+the system path is never opened or written. No system files or libraries
+are linked into the output. We do not rewrite the output's header, run
+the output, or relax signing checks or any runtime admission rule.
+
+```sh
+# On an authorized Mac with a selected Xcode:
+xcodebuild -version
+sh fixtures/arm64e/build-loader.sh build/arm64e-loader
+```
+
+Optionally set `DEVELOPER_DIR` to an installed Xcode, or `APPLE_LD` and
+`CLANG` to already installed Apple tools. `MACPAD_LD_CLASSIC=1` selects
+classic ld explicitly where Xcode still provides it. Apple [removed
+`-ld_classic` in Xcode 27][xcode27]. The script does not install or switch
+the system's toolchain. Missing Xcode on Linux or an explicit diagnostic
+that the linker does not support the requested mode prints `SKIP`.
+Any other tool failure or unexpected output shape fails with no new fixture.
+
+A pass means that the linker's untouched output has all three properties:
+
+* arm64e ptrauth ABI v0 (`0x80000002`) thin `MH_DYLINKER`.
+* `LC_UNIXTHREAD` with ARM_THREAD_STATE64 pointing to the original
+  two-instruction function, plus `LC_ID_DYLINKER`, not `LC_MAIN`.
+* A bounded 16 KiB USERLAND24 chain (format 12), no imports, one plain
+  rebase and one IA address-diverse rebase (0x1234) to that function.
+
+Published [Apple classic ld source][source] implements the dylinker role,
+thread state and chained fixups. The script determines which combination
+the installed linker actually accepts. LLVM LLD 24.0.0 snapshot
+`f08b8b0ace1f` reports that `-dylinker` is not implemented; its output
+has `MH_EXECUTE`, subtype v1, `LC_MAIN` and `LC_LOAD_DYLINKER`, even
+though the fixup words themselves use format 12. It is not a substitute
+for the v0 loader fixture.
+
+Even a pass does not establish the seven-segment production loader
+profile, a real macOS guest boot, or any signing approval.
+
+[xcode27]: https://developer.apple.com/documentation/xcode-release-notes/xcode-27-release-notes
+[source]: https://github.com/apple-oss-distributions/ld64/tree/main/src/ld
