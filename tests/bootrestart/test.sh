@@ -28,8 +28,12 @@ cmp "$tmp/input/mp-chain-spaced" "$tmp/trusted/mp-chain-spaced"
 cmp "$tmp/input/app" "$tmp/trusted/app"
 cmp "$tmp/input.inc" "$tmp/trusted.inc"
 mode=${1:-}
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -pedantic ${CFLAGS:--O2} \
+    boottrace/mp_bootstop.c boottrace/test_stop.c -o "$tmp/test-stop"
+"$tmp/test-stop"
 strict='-std=c11 -Wall -Wextra -Werror -pedantic -DMP_BOOTROUTE_CACHE_TEST'
-set -- tests/bootrestart/main.c bootroute/mp_bootroute.c guestinit/mp_guestinit.c \
+set -- tests/bootrestart/main.c boottrace/mp_bootstop.c bootroute/mp_bootroute.c \
+    guestinit/mp_guestinit.c \
     guestprotect/mp_guestprotect.c bootsvc/mp_bootsvc.c clockpage/mp_clockpage.c \
     darwinabi/mp_darwin.c guestargs/mp_entry.c startup/mp_startup.c ipc/mp_ipc.c \
     guestports/mp_guestports.c darwinmsg/mp_darwinmsg.c darwinmsg/mp_darwinmsg_receive.c \
@@ -44,6 +48,10 @@ run() {
         "$tmp/input/app" "$tmp/trusted/app"
 }
 "${CC:-cc}" $strict -I"$tmp" ${CFLAGS:--O2} "$@" -o "$tmp/check"
+if [ "$mode" = --first-stops ]; then
+    run "$tmp/check" --first-stops
+    exit
+fi
 run "$tmp/check" > "$tmp/summary"
 cat "$tmp/summary"
 case "$mode" in
@@ -80,5 +88,5 @@ case "$mode" in
         grep -Fxq 'bootrestart: missing translated block' "$tmp/negative"
         echo "PASS: synthetic offline ARM64 replay matched; missing block rejected (not live JIT or macOS boot)"
         ;;
-    *) echo "usage: sh tests/bootrestart/test.sh [--qemu]" >&2; exit 2 ;;
+    *) echo "usage: sh tests/bootrestart/test.sh [--qemu|--first-stops]" >&2; exit 2 ;;
 esac

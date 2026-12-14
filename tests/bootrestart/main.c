@@ -1,4 +1,4 @@
-#include "../../bootroute/mp_bootroute.h"
+#include "../../boottrace/mp_bootstop.h"
 #include "../../cachemap/test_fixture.h"
 #ifdef MP_BOOTCACHE_REPLAY
 #include "../../jitreplay/mp_replay.h"
@@ -38,7 +38,8 @@ enum mode {
     GOOD, PORTS, EVENTS, VIEW, INTERRUPT, NO_REFERENCE, STALE_CACHE, UUID_LO, UUID_HI,
     WRONG_ID, WRONG_SP, WRONG_ARG, WRONG_DISK, WRONG_BASE, WRONG_PC, WRONG_TIME, LINK,
     READ_DISK, READ_OLD_STACK, WRITE_STACK, RETURN_DISK, CACHE_SVC,
-    APP_LINK, APP_ARG, NO_VIEW, STOP_VIEW, WRITE_CONFIG, WRITE_RW, GAP, REENTER, REMAP, MODES
+    CACHE_UNDEFINED, APP_LINK, APP_ARG, NO_VIEW, STOP_VIEW, WRITE_CONFIG, WRITE_RW,
+    GAP, REENTER, REMAP, MODES
 };
 
 static void put(uint8_t *p, uint64_t value, unsigned n) {
@@ -139,6 +140,7 @@ static int cache_entry(uint8_t *p, const uint8_t *entry, const uint8_t *uuid, en
     case WRITE_STACK:    put(code, 0xf90003ff, 4); break; /* STR XZR,[SP] */
     case RETURN_DISK:    put(code, 0xd61f0020, 4); break; /* BR X1 */
     case CACHE_SVC:      put(code, 0xd4001001, 4); break;
+    case CACHE_UNDEFINED: put(code, 0, 4); break;
     case APP_LINK:       put(code+sizeof cached-4,  0xd63f0220, 4); break;
     case APP_ARG:        put(code+sizeof cached-20, 0xd2800000, 4); break;
     default: break;
@@ -162,7 +164,7 @@ static void coverage(FILE *out, unsigned layout, enum mode app, size_t count) {
 }
 
 static mp_cpu run(file app, file view, file loader, file trusted, uint64_t slide, uint64_t cache_slide,
-                  enum mode m, size_t budget, mp_cpu_backend backend, void *ctx) {
+                  enum mode m, size_t budget, mp_cpu_backend backend, void *ctx, FILE *first_stops) {
     const char *args[] = {"mp-probe", "7", NULL};
     const char *env[] = {"MACPAD_PROBE=1", NULL};
     const char *apple[] = {"executable_path=/mp-probe", NULL};
@@ -173,10 +175,10 @@ static mp_cpu run(file app, file view, file loader, file trusted, uint64_t slide
     mp_bootroute r = {0};
     unsigned n = 0, restarts = 0, transfers = 0, services = 0;
 #define CHECK(test) do { if (!(test)) { \
-    fprintf(stderr, "bootrestart: mode %d line %d, services %u+%u pc=%#llx reason=%d " \
-            "X0=%#llx X16=%#llx: %s\n", (int)m, __LINE__, n, services, \
-            (unsigned long long)r.event.pc, (int)r.event.reason, \
-            (unsigned long long)r.cpu.x[0], (unsigned long long)r.cpu.x[16], #test); \
+    char report[MP_BOOTSTOP_LINE_BYTES]; \
+    fprintf(stderr, "bootrestart: mode %d line %d, services %u+%u: %s\n", \
+            (int)m, __LINE__, n, services, #test); \
+    if (mp_bootstop_format(&r, report, sizeof report)) fprintf(stderr, "%s\n", report); \
     exit(1); } } while (0)
     const int keep = m == VIEW || m >= STOP_VIEW;
     const mp_cachemap *snapshot = NULL;
@@ -378,9 +380,59 @@ static mp_cpu run(file app, file view, file loader, file trusted, uint64_t slide
                     (m == READ_DISK ? l.base : m == READ_OLD_STACK ? c.sp-8 : c.sp));
             break;
         case CACHE_SVC: CHECK(r.event.reason == MP_ROUTE_UNSUPPORTED_SERVICE); break;
+        case CACHE_UNDEFINED: CHECK(r.event.reason == MP_ROUTE_UNSUPPORTED_INSN); break;
         case APP_LINK: case APP_ARG: CHECK(r.event.reason == MP_ROUTE_BAD_HANDOFF); break;
         case INTERRUPT: break;
         default: CHECK(0);
+        }
+    }
+    /* Only a real terminal event can create a first-stop report. Exercise
+     * it after the router has dropped its map; no guest read is possible. */
+    {
+        char report[MP_BOOTSTOP_LINE_BYTES] = "untouched";
+        const size_t len = mp_bootstop_format(&r, report, sizeof report);
+        if (!r.stopped || r.event.reason == MP_ROUTE_EXITED) {
+            CHECK(!len && !strcmp(report, "untouched"));
+        } else {
+            static const char *const reason[] = {
+                [NO_REFERENCE] = "unsupported-service",
+                [STALE_CACHE] = "unsupported-service",
+                [UUID_LO] = "unexpected-return", [UUID_HI] = "unexpected-return",
+                [WRONG_ID] = "fault", [WRONG_SP] = "fault", [WRONG_ARG] = "fault",
+                [WRONG_DISK] = "fault", [WRONG_BASE] = "fault", [WRONG_PC] = "fault",
+                [WRONG_TIME] = "fault", [LINK] = "fault",
+                [READ_DISK] = "fault", [READ_OLD_STACK] = "fault", [WRITE_STACK] = "fault",
+                [RETURN_DISK] = "fault", [CACHE_SVC] = "unsupported-service",
+                [CACHE_UNDEFINED] = "unsupported-insn",
+                [APP_LINK] = "rejected-handoff", [APP_ARG] = "rejected-handoff",
+                [NO_VIEW] = "unsupported-service", [WRITE_CONFIG] = "fault",
+                [WRITE_RW] = "fault", [GAP] = "fault", [REENTER] = "fault",
+                [REMAP] = "unsupported-service"
+            };
+            char prefix[MP_BOOTSTOP_LINE_BYTES];
+            const char *phase = transfers ? "app" : restarts ? "cached-loader" : "standalone-loader";
+            CHECK(reason[m]);
+            int p = snprintf(prefix, sizeof prefix, "first-stop/v1 phase=%s reason=%s ", phase, reason[m]);
+            CHECK(p > 0 && (size_t)p < sizeof prefix && len > (size_t)p &&
+                  strlen(report) == len && !memcmp(report, prefix, (size_t)p));
+            /* Cached entry's text is exactly 256 bytes from its header.
+             * Denied read/write operands deliberately differ from the PC. */
+            if (m == READ_DISK || m == READ_OLD_STACK || m == WRITE_STACK || m == CACHE_UNDEFINED)
+                CHECK(strstr(report, " pc=cache+0x100 "));
+            if (m == CACHE_SVC) CHECK(strstr(report, " trap=cache+0x100 "));
+            if (m == NO_REFERENCE) CHECK(strstr(report, " svc=bsd:74"));
+            if (m == STALE_CACHE || m == REMAP) CHECK(strstr(report, " svc=bsd:536"));
+            if (m == RETURN_DISK || m == REENTER)
+                CHECK(strstr(report, " target=outside access=fetch "));
+            if (m == APP_LINK || m == APP_ARG)
+                CHECK(strstr(report, " target=app+0x") && strstr(report, " access=fetch "));
+            char second[MP_BOOTSTOP_LINE_BYTES] = "unchanged";
+            CHECK(!mp_bootstop_format(&r, second, len) && !strcmp(second, "unchanged"));
+            CHECK(mp_bootroute_next(&r, 17, NULL, NULL) == &r.event &&
+                  mp_bootstop_format(&r, second, len+1) == len && !strcmp(report, second));
+            if (first_stops)
+                CHECK(fprintf(first_stops, "synthetic bootrestart layout=%u mode=%d: %s\n",
+                              (unsigned)!!cache_slide, (int)m, report) >= 0);
         }
     }
     if (keep) CHECK(!memcmp(app.data, view.data, app.size));
@@ -397,6 +449,8 @@ static mp_cpu run(file app, file view, file loader, file trusted, uint64_t slide
 }
 
 int main(int argc, char **argv) {
+    const int show_stops = argc == 12 && !strcmp(argv[1], "--first-stops");
+    if (show_stops) { ++argv; --argc; }
     const int emit = (argc == 12 || argc == 13) && !strcmp(argv[1], "--capture");
     FILE *expected = NULL;
     if (emit) {
@@ -417,20 +471,21 @@ int main(int argc, char **argv) {
             file loader = load(argv[5+i]), trusted = load(argv[7+i]);
             if (emit) {
                 size_t count = 0;
-                run(app, view, loader, trusted, slide, i*PAGE, m, 2048, capture, &count);
+                run(app, view, loader, trusted, slide, i*PAGE, m, 2048, capture, &count, NULL);
                 if (expected) coverage(expected, i, m, count);
             } else {
-                mp_cpu a = run(app, view, loader, trusted, slide, i*PAGE, m, 1, NULL, NULL);
+                mp_cpu a = run(app, view, loader, trusted, slide, i*PAGE, m, 1, NULL, NULL,
+                               show_stops ? stdout : NULL);
                 if (m <= VIEW) {
 #ifdef MP_BOOTCACHE_REPLAY
                     mp_replay_stats stats = {0};
-                    mp_cpu b = run(app, view, loader, trusted, slide, i*PAGE, m, 2048, mp_replay_backend, &stats);
+                    mp_cpu b = run(app, view, loader, trusted, slide, i*PAGE, m, 2048, mp_replay_backend, &stats, NULL);
                     if (stats.declined) {
                         fputs("bootrestart: missing translated block\n", stderr);
                         return 1;
                     }
 #else
-                    mp_cpu b = run(app, view, loader, trusted, slide, i*PAGE, m, 71, NULL, NULL);
+                    mp_cpu b = run(app, view, loader, trusted, slide, i*PAGE, m, 71, NULL, NULL, NULL);
 #endif
                     if (a.pc != b.pc || a.sp != b.sp || a.nzcv != b.nzcv ||
                         memcmp(a.x, b.x, sizeof a.x)) return 1;

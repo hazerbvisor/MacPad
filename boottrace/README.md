@@ -64,3 +64,28 @@ not establish that Apple's loader reached or requested protection.
   the color test nor an unsigned CI build demonstrates this.
 
 [cache]: https://github.com/apple-oss-distributions/dyld/blob/fd8d0c4d52320ebf64db34f3cb280310d905c5ae/dyld/dyldMain.cpp#L1370-L1379
+
+## First terminal failure of the original restart route
+
+Run `sh tests/bootrestart/test.sh --first-stops` to reproduce a bounded
+report with each of the test's original fixtures. For example:
+
+```text
+synthetic bootrestart layout=0 mode=22: first-stop/v1 phase=cached-loader reason=unsupported-insn pc=cache+0x100 access=none svc=none
+```
+
+The same formatter reports a standalone loader, cached loader or app stop
+based on the route's active execution phase. It takes a sticky terminal
+event before route close, even after its cache mapping is freed. It emits
+the image-relative instruction, trap or attempted target within the
+checked text span; for rejected handoff it can name the checked app entry
+as a **target**, not a retired instruction. A fetch into inactive code,
+unmapped space or padding reports `outside`. No registers, absolute
+addresses, instruction bytes, paths or payloads are printed; a verified
+trap may expose only a bounded canonical syscall number or a fixed class.
+No output is produced for a slice's instruction limit, caller interruption
+or normal guest exit. The outer test retains its own independent ceiling.
+
+The formatter reads no guest bytes and makes no authorization or success
+decision. Callers still need a trusted, matching image revision to
+interpret offsets. These controls do not have a route to real macOS.
