@@ -56,13 +56,17 @@ static mp_darwin_result write_stream(mp_darwin_guest *guest, mp_cpu *cpu,
     return reply(cpu, n, 0);
 }
 
+static int live(const mp_darwin_guest *guest) {
+    return guest && guest->pid && guest->pid <= INT32_MAX && !guest->exited &&
+           guest->out.size <= MP_DARWIN_CAPACITY && guest->err.size <= MP_DARWIN_CAPACITY;
+}
+
 mp_darwin_result mp_darwin_handle(mp_darwin_guest *guest, mp_cpu *cpu,
                                   mp_cpu_stop stop, mp_cpu_access fetch,
                                   mp_cpu_access read, void *context,
                                   mp_darwin_trap *trap) {
-    if (!guest || !guest->pid || guest->pid > INT32_MAX || guest->exited ||
-        guest->out.size > MP_DARWIN_CAPACITY || guest->err.size > MP_DARWIN_CAPACITY ||
-        !mp_darwin_decode(cpu, stop, fetch, context, trap)) return MP_DARWIN_INVALID;
+    if (!live(guest) || !mp_darwin_decode(cpu, stop, fetch, context, trap))
+        return MP_DARWIN_INVALID;
 
     /* Use the full register, not a truncated BSD selector: no aliases,
      * indirect calls, Mach traps or platform calls reach these cases. */
@@ -75,6 +79,32 @@ mp_darwin_result mp_darwin_handle(mp_darwin_guest *guest, mp_cpu *cpu,
         guest->status = (uint8_t)cpu->x[0];
         guest->exited = 1;
         return MP_DARWIN_EXITED;
+    default:
+        return MP_DARWIN_UNSUPPORTED;
+    }
+}
+
+mp_darwin_result mp_darwin_handle_tsd(const mp_darwin_guest *guest, mp_cpu *cpu,
+                                      mp_cpu_stop stop, mp_cpu_access fetch,
+                                      void *context, uint64_t thread_base,
+                                      mp_darwin_trap *trap) {
+    if (!live(guest) || !cpu || !thread_base || (thread_base & 7) ||
+        thread_base > UINT64_MAX - 15 ||
+        (cpu->tpidrro_el0 && cpu->tpidrro_el0 != thread_base) ||
+        !mp_darwin_decode(cpu, stop, fetch, context, trap))
+        return MP_DARWIN_INVALID;
+
+    /* No BSD reply convention here. Keep NZCV, X1 and the separate
+     * writable TPIDR_EL0 intact. Never truncate either selector. */
+    if (trap->raw_x16 != UINT64_C(0x80000000)) return MP_DARWIN_UNSUPPORTED;
+    switch (cpu->x[3]) {
+    case 2:
+        if (cpu->x[0] && cpu->x[0] != thread_base) return MP_DARWIN_UNSUPPORTED;
+        cpu->tpidrro_el0 = cpu->x[0]; /* Zero clears the guest binding. */
+        return MP_DARWIN_RESUME;
+    case 3:
+        cpu->x[0] = cpu->tpidrro_el0;
+        return MP_DARWIN_RESUME;
     default:
         return MP_DARWIN_UNSUPPORTED;
     }

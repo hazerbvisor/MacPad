@@ -11,7 +11,8 @@ struct mp_cachemap {
     mp_cachemap_info info;
     mp_cachemeta_report meta; /* Unslid; only the transfer boundary removes the slide. */
     uint64_t slide;
-    uint8_t *members[MP_CACHEMETA_FILES];
+    size_t offsets[MP_CACHEMETA_FILES];
+    uint8_t storage[]; /* Private file bytes only; holes cost no backing. */
 };
 
 /* Exact comparison is affordable for the small authored fixtures. A UUID
@@ -77,16 +78,21 @@ mp_cachemap_status mp_cachemap_open(mp_cachemap **out, const mp_cachemeta_file *
     mp_cachemap_status status = validate(files, count, pin, &report, &info);
     if (status != MP_CACHEMAP_OK) return status;
 
-    mp_cachemap *map = malloc(sizeof *map);
+    /* One allocation per task: no partially constructed member set. File
+     * lengths have already passed the per-member cap in cachemeta. */
+    size_t bytes = sizeof(mp_cachemap);
+    for (size_t i = 0; i < count; ++i) {
+        if (files[i].size > SIZE_MAX - bytes) return MP_CACHEMAP_ALLOCATION;
+        bytes += files[i].size;
+    }
+    mp_cachemap *map = malloc(bytes);
     if (!map) return MP_CACHEMAP_ALLOCATION;
     *map = (mp_cachemap){ .info = info, .meta = report, .slide = pin->bootstrap.slide };
+    size_t cursor = 0;
     for (size_t i = 0; i < count; ++i) {
-        map->members[i] = malloc(files[i].size);
-        if (!map->members[i]) {
-            mp_cachemap_close(&map);
-            return MP_CACHEMAP_ALLOCATION;
-        }
-        memcpy(map->members[i], files[i].bytes, files[i].size);
+        map->offsets[i] = cursor;
+        memcpy(map->storage + cursor, files[i].bytes, files[i].size);
+        cursor += files[i].size;
     }
     *out = map;
     return MP_CACHEMAP_OK;
@@ -94,7 +100,6 @@ mp_cachemap_status mp_cachemap_open(mp_cachemap **out, const mp_cachemeta_file *
 
 void mp_cachemap_close(mp_cachemap **map) {
     if (!map || !*map) return;
-    for (size_t i = 0; i < (*map)->meta.file_count; ++i) free((*map)->members[i]);
     free(*map);
     *map = NULL;
 }
@@ -121,7 +126,7 @@ static uint8_t *transfer(mp_cachemap *map, uint64_t address, size_t size, uint32
         } else {
             const uint64_t delta = va - m->address;
             if (size > m->size - delta || (m->init_prot & access) != access) return NULL;
-            return map->members[m->file_index] + (size_t)(m->file_offset + delta);
+            return map->storage + map->offsets[m->file_index] + (size_t)(m->file_offset + delta);
         }
     }
     return NULL;

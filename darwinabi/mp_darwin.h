@@ -57,6 +57,18 @@ mp_darwin_result mp_darwin_handle(mp_darwin_guest *guest, mp_cpu *cpu,
                                   mp_cpu_access read, void *context,
                                   mp_darwin_trap *trap);
 
+/* Opt-in ARM64 thread-data service, used INSTEAD of mp_darwin_handle
+ * for a platform stop. The caller supplies the active thread's assigned
+ * two-slot (or larger) guest area, never a base derived from this trap.
+ * thread_base must be nonzero, 8-byte aligned, stable and distinct per
+ * thread. No mapping is granted or dereferenced by this service.
+ * INVALID changes nothing, UNSUPPORTED reports only the trap. RESUME
+ * changes trap and either guest TPIDRRO_EL0 (X3=2) or X0 (X3=3). */
+mp_darwin_result mp_darwin_handle_tsd(const mp_darwin_guest *guest, mp_cpu *cpu,
+                                      mp_cpu_stop stop, mp_cpu_access fetch,
+                                      void *context, uint64_t thread_base,
+                                      mp_darwin_trap *trap);
+
 #ifdef __cplusplus
 }
 #endif

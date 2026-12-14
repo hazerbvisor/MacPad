@@ -4,7 +4,7 @@
 .p2align 2
 .globl _main
 _main:
-    cbnz x5, Lmach
+    cbnz x5, Ldiagnostic
     mov x16, #20
     svc #0x80
     b.cs Lfail
@@ -32,3 +32,23 @@ Lmach:
 Lbytes:
     .ascii "ok!"
     .byte 10
+
+Ldiagnostic:
+    tbnz x5, #0, Lmach
+    // X5=2: set a virtual thread base from X0, then discard the address.
+    mov x3, #2
+    mov x16, #0x80000000
+    svc #0x80
+    mrs x2, TPIDRRO_EL0
+    str x1, [x2, #8]
+    mov x2, #0
+    mov x0, #0
+    mov x3, #3
+    svc #0x80
+    mrs x2, TPIDRRO_EL0
+    ldr x0, [x0, #8]
+    ret
+
+.data
+.p2align 4
+    .quad 0, 0, 0, 0 // Two independent pairs of guest slots.

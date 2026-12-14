@@ -21,6 +21,13 @@ int mp_darwinfiles_init(mp_darwinfiles *table, uint32_t owner, const char *direc
                         const mp_guestfs_file_t *files, size_t count);
 void mp_darwinfiles_clear(mp_darwinfiles *table);
 
+/* Borrow a registered regular file for another virtual service in the same
+ * serialized task. The host supplies owner. Never return this descriptor to
+ * the guest. It is valid only while the handle, table and inputs remain live.
+ * On failure out is unchanged. */
+int mp_darwinfiles_view(const mp_darwinfiles *table, uint32_t owner, uint64_t fd,
+                        mp_guestfs_file_t *out);
+
 /* Pass the actual SVC stop and callbacks for its serialized task exactly
  * once. copyout must commit the entire span or nothing. No guest pointer
  * is a host pointer; file names are never sent to the host filesystem.

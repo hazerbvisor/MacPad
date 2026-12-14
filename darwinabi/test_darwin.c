@@ -11,6 +11,7 @@
 #define CODE UINT64_C(0x100002000)
 #define DATA UINT64_C(0x210000000)
 #define CARRY UINT32_C(0x20000000)
+#define PLATFORM UINT64_C(0x80000000)
 
 typedef struct {
     uint8_t text[4], data[MP_DARWIN_CAPACITY];
@@ -140,6 +141,127 @@ static void output(mapping *m) {
     puts("darwinabi: virtual PID, bounded binary output, errno/C and terminal exit passed");
 }
 
+static void thread_data(mapping *m) {
+    mp_darwin_guest guest, initial;
+    CHECK(mp_darwin_init(&guest, 73));
+    memcpy(&initial, &guest, sizeof initial);
+    mp_cpu cpu = {.sp = DATA + 128, .tpidr_el0 = 55, .nzcv = 0xf0000000};
+    cpu.x[1] = 99;
+    const struct {
+        uint64_t selector, op, arg, base;
+        mp_darwin_result result;
+    } cases[] = {
+        {PLATFORM, 3, 99, DATA, MP_DARWIN_RESUME}, /* Unbound. */
+        {PLATFORM, 2, DATA, DATA, MP_DARWIN_RESUME},
+        {PLATFORM, 2, DATA + 16, DATA, MP_DARWIN_UNSUPPORTED}, /* Peer's area. */
+        {PLATFORM, 2, DATA + 1, DATA, MP_DARWIN_UNSUPPORTED},
+        {PLATFORM, 2, (uint32_t)DATA, DATA, MP_DARWIN_UNSUPPORTED},
+        {PLATFORM, 4, 0, DATA, MP_DARWIN_UNSUPPORTED},
+        {PLATFORM, UINT64_C(0x100000002), 0, DATA, MP_DARWIN_UNSUPPORTED},
+        {PLATFORM, UINT64_C(0x100000003), 0, DATA, MP_DARWIN_UNSUPPORTED},
+        {UINT64_C(0xffffffff80000000), 2, 0, DATA, MP_DARWIN_UNSUPPORTED},
+        {20, 2, 0, DATA, MP_DARWIN_UNSUPPORTED}, /* BSD is a separate route. */
+        {PLATFORM, 3, 0, DATA + 16, MP_DARWIN_INVALID}, /* Stale context. */
+        {PLATFORM, 3, 0, DATA, MP_DARWIN_RESUME},
+        {PLATFORM, 2, 0, DATA, MP_DARWIN_RESUME}, /* Clear. */
+        {PLATFORM, 3, 123, DATA, MP_DARWIN_RESUME},
+        {PLATFORM, 2, 0, 0, MP_DARWIN_INVALID},
+        {PLATFORM, 2, DATA + 1, DATA + 1, MP_DARWIN_INVALID},
+        {PLATFORM, 2, UINT64_MAX - 7, UINT64_MAX - 7, MP_DARWIN_INVALID},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; ++i) {
+        cpu.pc = CODE;
+        cpu.x[0] = cases[i].arg;
+        cpu.x[3] = cases[i].op;
+        cpu.x[16] = cases[i].selector;
+        mp_cpu_stop stop = mp_cpu_run_mapped(&cpu, 1, fetch, NULL, NULL, m);
+        CHECK(stop == MP_CPU_SVC && cpu.pc == CODE + 4);
+        mp_cpu expected;
+        memcpy(&expected, &cpu, sizeof cpu);
+        mp_darwin_trap t = {.pc = 123};
+        CHECK(mp_darwin_handle_tsd(&guest, &cpu, stop, fetch, m, cases[i].base, &t)
+              == cases[i].result);
+        if (cases[i].result == MP_DARWIN_INVALID) {
+            CHECK(t.pc == 123);
+        } else {
+            CHECK(t.pc == CODE && t.resume_pc == cpu.pc && t.raw_x16 == cases[i].selector);
+            if (cases[i].result == MP_DARWIN_RESUME) {
+                CHECK(t.kind == MP_DARWIN_PLATFORM && t.number == INT32_MIN);
+                if (cases[i].op == 2) expected.tpidrro_el0 = cases[i].arg;
+                else expected.x[0] = expected.tpidrro_el0;
+            }
+        }
+        CHECK(!memcmp(&expected, &cpu, sizeof cpu) && !memcmp(&guest, &initial, sizeof guest));
+    }
+    cpu.x[0] = DATA;
+    cpu.x[3] = 2;
+    cpu.x[16] = PLATFORM;
+    mp_darwin_trap t = {.pc = 123};
+    CHECK(mp_darwin_handle_tsd(&guest, &cpu, MP_CPU_LIMIT, fetch, m, DATA, &t)
+          == MP_DARWIN_INVALID);
+    m->text[1] = 0;
+    CHECK(mp_darwin_handle_tsd(&guest, &cpu, MP_CPU_SVC, fetch, m, DATA, &t)
+          == MP_DARWIN_INVALID);
+    m->text[1] = 0x10;
+    guest.exited = 1;
+    CHECK(mp_darwin_handle_tsd(&guest, &cpu, MP_CPU_SVC, fetch, m, DATA, &t)
+          == MP_DARWIN_INVALID);
+    CHECK(t.pc == 123 && !cpu.tpidrro_el0);
+    guest.exited = 0;
+    CHECK(step(m, &guest, &cpu, &t) == MP_DARWIN_UNSUPPORTED && !cpu.tpidrro_el0);
+    puts("darwinabi: opt-in thread base set/get/clear; aliases, stale and foreign bases rejected");
+}
+
+static void linked_threads(mp_image *im) {
+    const uint64_t seed[] = {UINT64_C(0x12481248fedcba98), UINT64_C(0x8765432100000001)};
+    mp_cpu threads[2] = {0};
+    mp_darwin_guest guest;
+    CHECK(mp_darwin_init(&guest, 75) && im->data_size == 32);
+    /* Both contexts share the same image. Switch after each real guest SVC. */
+    for (unsigned phase = 0; phase < 3; ++phase) {
+        for (unsigned i = 0; i < 2; ++i) {
+            mp_cpu *cpu = &threads[i];
+            const uint64_t base = im->data_addr + 16 * i;
+            if (!phase) {
+                cpu->pc = im->entry;
+                cpu->x[0] = base;
+                cpu->x[1] = seed[i];
+                cpu->x[5] = 2;
+                cpu->nzcv = CARRY;
+                cpu->tpidr_el0 = i + 1;
+            }
+            const mp_cpu_stop stop = mp_cpu_run_mapped(cpu, 16, mp_image_fetch,
+                                                        mp_image_read, mp_image_write, im);
+            if (phase < 2) {
+                CHECK(stop == MP_CPU_SVC && cpu->x[3] == 2 + phase);
+                CHECK(cpu->x[0] == (phase ? 0 : base) && cpu->x[2] == 0);
+                mp_darwin_trap t;
+                CHECK(mp_darwin_handle_tsd(&guest, cpu, stop, mp_image_fetch, im, base, &t)
+                      == MP_DARWIN_RESUME);
+                CHECK(t.kind == MP_DARWIN_PLATFORM && cpu->x[0] == base);
+            } else {
+                CHECK(stop == MP_CPU_EXIT && cpu->x[0] == seed[i] && cpu->x[2] == base);
+            }
+            CHECK(cpu->tpidrro_el0 == base && cpu->tpidr_el0 == i + 1 &&
+                  cpu->x[1] == seed[i] && cpu->nzcv == CARRY);
+        }
+    }
+    /* A valid binding does not override the absence of a write callback. */
+    mp_cpu blocked = {.pc = im->entry, .x = {im->data_addr, 99, 0, 0, 0, 2}};
+    mp_darwin_trap t;
+    mp_cpu_stop stop = mp_cpu_run_mapped(&blocked, 16, mp_image_fetch, mp_image_read, NULL, im);
+    CHECK(mp_darwin_handle_tsd(&guest, &blocked, stop, mp_image_fetch, im, im->data_addr, &t)
+          == MP_DARWIN_RESUME);
+    CHECK(mp_cpu_run_mapped(&blocked, 16, mp_image_fetch, mp_image_read, NULL, im) == MP_CPU_FAULT);
+    CHECK(blocked.pc == t.resume_pc + 4 && blocked.x[2] == im->data_addr);
+    uint8_t bytes[32];
+    CHECK(mp_image_read(im, im->data_addr, bytes, sizeof bytes));
+    for (unsigned i = 0; i < 2; ++i)
+        for (unsigned b = 0; b < 8; ++b)
+            CHECK(!bytes[16 * i + b] && bytes[16 * i + 8 + b] == (uint8_t)(seed[i] >> (b * 8)));
+    puts("darwinabi: linked ARM64 guest set and read two independent thread bases across SVCs");
+}
+
 /* Run the generated fixture through the bounded interpreter, never as native code. */
 static void linked(const char *path) {
     FILE *f = fopen(path, "rb");
@@ -174,6 +296,7 @@ static void linked(const char *path) {
         CHECK(!(cpu.nzcv & CARRY));
     }
     CHECK(!g.exited && !g.out.size && !g.err.size);
+    linked_threads(&im);
     mp_image_close(&im);
     puts("darwinabi: linked ARM64 probe read PID, wrote four guest bytes, exited 42; Mach -28 stopped");
 }
@@ -182,6 +305,7 @@ int main(int argc, char **argv) {
     CHECK(argc == 1 || argc == 2);
     mapping m = {.text = {0x01, 0x10, 0x00, 0xd4}};
     selectors(&m);
+    thread_data(&m);
     output(&m);
     if (argc == 2) linked(argv[1]);
     return 0;

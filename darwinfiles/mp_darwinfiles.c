@@ -51,6 +51,16 @@ static size_t index_of(const mp_guestfs_t *fs, uint64_t fd) {
     return fs->count;
 }
 
+int mp_darwinfiles_view(const mp_darwinfiles *t, uint32_t owner, uint64_t fd,
+                        mp_guestfs_file_t *out) {
+    if (!t || !out || !owner || t->owner != owner || !t->fs.count ||
+        t->fs.count > MP_GUESTFS_MAX_FILES) return 0;
+    size_t i = index_of(&t->fs, fd);
+    if (!i || i >= t->fs.count || t->fs.files[i].owner != owner) return 0;
+    *out = t->fs.files[i];
+    return 1;
+}
+
 static mp_darwin_result open_file(mp_darwinfiles *t, mp_cpu *c, int relative,
                                    mp_cpu_access read, void *ctx) {
     if (c->x[relative + 1] || c->x[relative + 2]) return MP_DARWIN_UNSUPPORTED;
