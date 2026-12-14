@@ -242,10 +242,17 @@ static int mutate(file input, enum mode mode, uint64_t slide) {
 
 void mp_test_files(uint8_t *, size_t, uint8_t *, size_t, uint64_t);
 
+void mp_test_ports(const uint8_t *, size_t, uint8_t *, size_t, uint64_t);
+
 int main(int argc, char **argv) {
-    if (argc != 9) return 2;
+    if (argc != 10) return 2;
     for (int layout=0; layout<2; ++layout) {
         const uint64_t slide = layout ? UINT64_C(0x310000000) : UINT64_C(0x300000000);
+        file p={0}, loader_input={0};
+        if (!load(argv[9], &p) || !load(argv[3+layout], &loader_input)) return 1;
+        mp_test_ports(p.bytes, p.size, loader_input.bytes, loader_input.size, slide);
+        free(p.bytes);
+        free(loader_input.bytes);
         for (enum mode m=SINGLE; m<MODE_COUNT; ++m) {
             file a={0}, l={0};
             int app = m==APP_AT_4K ? 5 : m==APP_AT_16K ? 6 : 1+layout;
@@ -261,6 +268,7 @@ int main(int argc, char **argv) {
         free(app.bytes);
         free(loader.bytes);
     }
+    puts("PASS: guest receive right, MAKE_SEND and nonblocking mach_msg2 FIFO; two layouts and 14 controls each");
     puts("PASS: same guest loader reads two 16 KiB synthetic headers after a cache miss, "
          "seals, enters LC_MAIN and exits 42; two layouts, six positives and 14 stop controls");
     puts("PASS: one guest clock/trace, rebase, Mach rights, cache miss, seal, "

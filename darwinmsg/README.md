@@ -76,7 +76,9 @@ and the exact size equality are **fixture policy**, not claims about all
 Darwin calls. In particular, XNU takes [separate trap arguments][trap].
 MacPad returns local IPC statuses, not Darwin return codes.
 
-There is no `mach_msg2` argument packing, combined send/receive, reply
+The separate [guest endpoint layer](../guestports/) unpacks a limited
+nonblocking `mach_msg2` profile for this adapter. The adapter itself
+does not implement trap packing, combined send/receive, reply
 right, extended trailer, transferred right, descriptor, out-of-line memory,
 voucher, timer, blocking wait, MIG server, bootstrap service or XNU name
 allocation. Unsupported header bits and option combinations are rejected,

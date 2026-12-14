@@ -5,6 +5,11 @@ the existing startup and chain-walker assembly into **one original guest
 loader**. It does not run Apple code, open any guest path on the host,
 or provide macOS boot evidence.
 
+The route also supports opt-in [guest service endpoints](../guestports/).
+After handoff an app can create a private receive right, request a send
+grant and exchange nonblocking inline messages. The loader cannot use
+these calls, and the ordinary app profile remains unchanged by default.
+
 ## Caller contract
 
 Use [mp_bootroute.h](mp_bootroute.h) after mapping an original bootstrap

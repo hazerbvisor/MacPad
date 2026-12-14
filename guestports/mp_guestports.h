@@ -1,0 +1,44 @@
+#ifndef MACPAD_MP_GUESTPORTS_H
+#define MACPAD_MP_GUESTPORTS_H
+
+#include "../guestinit/mp_guestinit.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define MP_GUESTPORTS_ALLOCATE (UINT64_MAX - 15)
+#define MP_GUESTPORTS_INSERT   (UINT64_MAX - 20)
+#define MP_GUESTPORTS_MSG2     (UINT64_MAX - 46)
+
+/* The owner supplies one whole, stable guest memory window or NULL. Never
+ * treat the address itself as a host pointer. No pointer survives the call. */
+typedef uint8_t *(*mp_guestports_span)(void *ctx, uint64_t address, size_t size,
+                                      int writable);
+
+/* Private, serialized per-task state. Names never escape this task. */
+typedef struct {
+    mp_guestinit *task;
+    mp_darwinmsg_name_t names[MP_IPC_MAX_PORTS];
+    uint8_t made_send[MP_IPC_MAX_PORTS];
+    size_t count;
+} mp_guestports;
+
+/* Opt in with a fresh output after guestinit_open. The host must reserve
+ * MP_IPC_MAX_PORTS consecutive indices (first + 0x100*i) in this namespace.
+ * Keep the task and bus stable until close, before guestinit_close. */
+int mp_guestports_open(mp_guestports *p, mp_guestinit *task, uint32_t first);
+void mp_guestports_close(mp_guestports *p);
+
+/* Dispatch a real SVC stop once. The scheduler supplies caller, not guest
+ * registers. Handle only after both startup rights exist. RESUME sets only
+ * X0 and the indicated service effect; unsupported requests do not commit. */
+mp_darwin_result mp_guestports_handle(mp_guestports *p, uint32_t caller,
+                                      mp_cpu *cpu, mp_cpu_stop stop,
+                                      mp_cpu_access fetch, mp_guestports_span span,
+                                      void *ctx, mp_darwin_trap *trap);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

@@ -75,6 +75,7 @@ int mp_bootroute_open(mp_bootroute *r, const mp_bootroute_config *c) {
 
 void mp_bootroute_close(mp_bootroute *r) {
     if (!r) return;
+    mp_guestports_close(&r->endpoints);
     mp_guestinit_close(&r->ports);
     *r = (mp_bootroute){0};
 }
@@ -147,9 +148,26 @@ static void revoke_files(mp_bootroute *r) {
     r->cache_miss = 0;
 }
 
+static uint8_t *app_window(void *ctx, uint64_t addr, size_t n, int writable) {
+    mp_bootroute *r = ctx;
+    uint8_t *p = stack_span(r, addr, n);
+    if (!p) deny(r, writable ? MP_ROUTE_COPYOUT : MP_ROUTE_READ, addr, n);
+    return p;
+}
+
 static mp_darwin_result service(mp_bootroute *r) {
     mp_cpu *cpu = &r->cpu;
     mp_darwin_trap *trap = &r->event.trap;
+    if (r->entered && r->endpoints.task) {
+        switch (cpu->x[16]) {
+        case MP_GUESTINIT_TASK_SELF:
+        case MP_GUESTPORTS_ALLOCATE:
+        case MP_GUESTPORTS_INSERT:
+        case MP_GUESTPORTS_MSG2:
+            return mp_guestports_handle(&r->endpoints, r->process.pid, cpu, MP_CPU_SVC,
+                                        fetch, app_window, r, trap);
+        }
+    }
     if (r->entered)
         return mp_darwin_handle(&r->process, cpu, MP_CPU_SVC, fetch, read_guest, r, trap);
     /* Select once by the full register. The selected service independently

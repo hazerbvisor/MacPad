@@ -50,6 +50,15 @@ static uint32_t *find_sender(mp_ipc_port_t *p, uint32_t task) {
     return NULL;
 }
 
+mp_ipc_status_t mp_ipc_check_send(mp_ipc_t *bus, uint32_t owner,
+                                  uint32_t port, uint32_t recipient) {
+    if (!recipient) return MP_IPC_INVALID;
+    mp_ipc_port_t *p;
+    mp_ipc_status_t status = owned(bus, owner, port, &p);
+    if (status != MP_IPC_OK) return status;
+    return find_sender(p, recipient) ? MP_IPC_OK : MP_IPC_DENIED;
+}
+
 mp_ipc_status_t mp_ipc_grant_send(mp_ipc_t *bus, uint32_t caller,
                                   uint32_t port, uint32_t recipient) {
     if (!recipient) return MP_IPC_INVALID;

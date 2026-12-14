@@ -6,6 +6,7 @@
 #include "../darwinfiles/mp_darwinfiles.h"
 #include "../guestargs/mp_entry.h"
 #include "../guestinit/mp_guestinit.h"
+#include "../guestports/mp_guestports.h"
 #include "../guestprotect/mp_guestprotect.h"
 
 #ifdef __cplusplus
@@ -57,6 +58,9 @@ typedef struct {
     mp_cpu cpu;
     mp_guestprotect protection;
     mp_guestinit ports;
+    /* Optional app-only local queues. Enable via mp_guestports_open on
+     * &r->endpoints and &r->ports after opening the route, before running. */
+    mp_guestports endpoints;
     mp_clockpage_t page;
     mp_bootsvc_t services;
     mp_darwin_guest process;

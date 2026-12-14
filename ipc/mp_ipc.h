@@ -55,6 +55,9 @@ void mp_ipc_init(mp_ipc_t *bus);
  * No task (even the owner) may send until explicitly granted. */
 mp_ipc_status_t mp_ipc_create(mp_ipc_t *bus, uint32_t owner,
                               size_t capacity, uint32_t *out_port);
+/* Check current ownership and a live grant without sending or regranting. */
+mp_ipc_status_t mp_ipc_check_send(mp_ipc_t *bus, uint32_t owner,
+                                  uint32_t port, uint32_t recipient);
 mp_ipc_status_t mp_ipc_grant_send(mp_ipc_t *bus, uint32_t caller,
                                   uint32_t port, uint32_t recipient);
 mp_ipc_status_t mp_ipc_revoke_send(mp_ipc_t *bus, uint32_t caller,
