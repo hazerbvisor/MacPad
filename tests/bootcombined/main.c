@@ -268,7 +268,7 @@ int main(int argc, char **argv) {
         free(app.bytes);
         free(loader.bytes);
     }
-    puts("PASS: guest receive right, MAKE_SEND and nonblocking mach_msg2 FIFO; two layouts and 14 controls each");
+    puts("PASS: guest receive rights, MAKE_SEND, port-set moves and mach_msg2 FIFO; two layouts and 16 controls each");
     puts("PASS: same guest loader reads two 16 KiB synthetic headers after a cache miss, "
          "seals, enters LC_MAIN and exits 42; two layouts, six positives and 14 stop controls");
     puts("PASS: one guest clock/trace, rebase, Mach rights, cache miss, seal, "

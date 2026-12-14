@@ -129,6 +129,80 @@ Lempty:
     movk w9, #0x1000, lsl #16
     cmp w0, w9
     b.ne Lbad
+    // Allocate two independent sets and a second mailbox. The set has
+    // no queue or send grant of its own. X24/X25 sets, X26 second port.
+    mov x28, #-16
+    mov w1, #3
+    bl Lnew
+    mov w24, w0
+    mov w1, #3
+    bl Lnew
+    mov w25, w0
+    mov w1, #1
+    bl Lnew
+    mov w26, w0
+    mov x0, x20
+    mov x1, x26
+    mov x2, x26
+    movz x3, #20
+    mov x16, #-21
+    svc #0x80
+    cbnz x0, Lbad
+
+    mov x1, x21
+    mov x2, x24
+    bl Lmove
+    mov x1, x26
+    mov x2, x24
+    bl Lmove
+    mov x3, x21
+    bl Lpost
+    bl Lpost
+    mov x3, x26
+    bl Lpost
+    mov x27, x21
+    mov x5, x24
+    bl Ltake
+    mov x27, x26
+    mov x5, x24
+    bl Ltake                      // second member isn't starved
+
+    // Move the first member with one pending message. A bad destination
+    // must not displace it, or consume the packet from its new set.
+    mov x1, x21
+    mov x2, x25
+    bl Lmove
+    mov x27, xzr
+    mov x5, x24
+    bl Ltake
+    mov x0, x20
+    mov x1, x21
+    mov x2, x26
+    mov x16, #-20
+    svc #0x80
+    cmp w0, #17                   // not a set
+    b.ne Lbad
+    mov x27, x21
+    mov x5, x25
+    bl Ltake
+
+    // Detaching must leave the message available at its port, not the set.
+    mov x3, x21
+    bl Lpost
+    mov x1, x21
+    mov x2, xzr
+    bl Lmove
+    mov x0, x20
+    svc #0x80
+    cmp w0, #12                   // already detached
+    b.ne Lbad
+    mov x27, xzr
+    mov x5, x25
+    bl Ltake
+    mov x27, x21
+    mov x5, x21
+    bl Ltake
+
     movz x0, #1
     add x1, sp, #8
     movz x2, #1
@@ -148,3 +222,59 @@ Lexit:
     add sp, sp, #64
     movz x16, #1
     svc #0x80
+
+Lnew:
+    mov x0, x20
+    add x2, sp, #4
+    mov x16, x28
+    svc #0x80
+    cbnz x0, Lbad
+    ldr w0, [sp, #4]
+    cbz w0, Lbad
+    ret
+Lmove:
+    mov x0, x20
+    mov x16, #-20
+    svc #0x80
+    cbnz x0, Lbad
+    ret
+Lpost:                            // post the member's name as its payload
+    add x0, sp, #16
+    movz x1, #0x11
+    movk x1, #4, lsl #32
+    movz x2, #19
+    movk x2, #28, lsl #32
+    mov x4, x23
+    mov x5, xzr
+    mov x6, xzr
+    stp x2, x3, [sp, #16]
+    stp x4, x3, [sp, #32]
+    mov x16, #-47
+    svc #0x80
+    cbnz x0, Lbad
+    ret
+Ltake:                            // X5 = set or port, X27 = expected member or 0
+    add x0, sp, #16
+    movz x1, #0x102
+    mov x2, xzr
+    mov x3, xzr
+    mov x4, xzr
+    lsl x5, x5, #32
+    mov w6, #40
+    mov x16, #-47
+    svc #0x80
+    cbz x27, Lmiss
+    cbnz x0, Lbad
+    ldr w9, [sp, #28]
+    cmp w9, w27                   // returned header names the member
+    b.ne Lbad
+    ldr w9, [sp, #40]
+    cmp w9, w27                   // payload came from that same member
+    b.ne Lbad
+    ret
+Lmiss:
+    movz w9, #0x4003
+    movk w9, #0x1000, lsl #16
+    cmp w0, w9
+    b.ne Lbad
+    ret

@@ -7,7 +7,8 @@
 enum mode {
     SINGLE, SLICED, FULL_BUS, DISABLED, REVOKED_SELF, REVOKED_SEND, RETIRED,
     BAD_OUT, ALIAS, WRONG_RIGHT, WRONG_TASK, WRONG_SOURCE, WRONG_DISPOSITION,
-    WRONG_HEADER, NONZERO_TIMEOUT, SHORT_BUFFER, MODE_COUNT
+    WRONG_HEADER, NONZERO_TIMEOUT, SHORT_BUFFER,
+    SET_SHORT, SET_SEND, MODE_COUNT
 };
 
 #define CHECK(test) do { if (!(test)) { \
@@ -20,13 +21,15 @@ static int change(uint8_t *bytes, size_t size, enum mode mode) {
     static const uint32_t edits[][2] = {
         [BAD_OUT] = {0x910003e2, 0x911003e2},           /* SP + 1024 */
         [ALIAS] = {0x928001f0, 0x128001f0},             /* W16 instead of X16 */
-        [WRONG_RIGHT] = {0xd2800021, 0xd2800061},       /* port set */
+        [WRONG_RIGHT] = {0xd2800021, 0xd2800041},       /* send once */
         [WRONG_TASK] = {0x2a1403e0, 0x2a1503e0},        /* target is service */
         [WRONG_SOURCE] = {0x2a1503e2, 0x2a1403e2},      /* poly != name */
         [WRONG_DISPOSITION] = {0x52800283, 0x52800263}, /* COPY_SEND */
         [WRONG_HEADER] = {0xf90013e4, 0xf90013ff},      /* different in-memory ID */
         [NONZERO_TIMEOUT] = {0xd2800007, 0xd2800027},
-        [SHORT_BUFFER] = {0xd2800506, 0xd2800406}        /* 32 < 28 + 8 */
+        [SHORT_BUFFER] = {0xd2800506, 0xd2800406},       /* 32 < 28 + 8 */
+        [SET_SHORT] = {0x52800506, 0x52800406},          /* short set receive */
+        [SET_SEND] = {0x2a0003fa, 0x2a1803fa}            /* use set as port */
     };
     if (mode < BAD_OUT) return 1;
     mp_image image;
@@ -49,7 +52,7 @@ void mp_test_ports(const uint8_t *app, size_t size, uint8_t *loader, size_t len,
                    uint64_t slide) {
     for (enum mode m=SINGLE; m<MODE_COUNT; ++m) {
         mp_bootroute r = {0};
-        unsigned n = 0;
+        unsigned n = 0, set_calls = 0;
         uint8_t *bytes = malloc(size);
         CHECK(bytes);
         memcpy(bytes, app, size);
@@ -95,6 +98,26 @@ void mp_test_ports(const uint8_t *app, size_t size, uint8_t *loader, size_t len,
             CHECK(e->reason==MP_ROUTE_RESUME || e->reason==MP_ROUTE_EXITED);
             uint64_t ret = r.cpu.x[0];
             if (e->reason==MP_ROUTE_EXITED) { CHECK(e->selector==1); break; }
+            if (n == 17 && e->selector != 4) {
+                ++set_calls;
+                CHECK(set_calls <= 20);
+                if (set_calls == 3) {
+                    CHECK(r.endpoints.count==4 && !r.endpoints.names[1].port &&
+                          !r.endpoints.names[2].port && r.endpoints.names[3].port &&
+                          bus.last_id==peers+4);
+                }
+                if (set_calls == 11) {
+                    CHECK(mp_ipc_receive_ready(&bus, 1, port)==MP_IPC_OK &&
+                          mp_ipc_receive_ready(&bus, 99, port)==MP_IPC_DENIED &&
+                          mp_ipc_receive_ready(&bus, 1, r.endpoints.names[3].port)==MP_IPC_EMPTY);
+                }
+                if (set_calls == 14) {
+                    CHECK(e->selector==MP_GUESTPORTS_MOVE && ret==17 &&
+                          r.endpoints.member_of[0]==r.endpoints.names[2].name &&
+                          mp_ipc_receive_ready(&bus, 1, port)==MP_IPC_OK);
+                }
+                continue;
+            }
             switch (n++) {
             case 0: CHECK(e->selector==20 && ret==1); break;
             case 1:
@@ -135,9 +158,26 @@ void mp_test_ports(const uint8_t *app, size_t size, uint8_t *loader, size_t len,
         uint8_t out[8];
         size_t used;
         if (m==SINGLE || m==SLICED) {
+            CHECK(set_calls==20 && !r.endpoints.member_of[0] &&
+                  r.endpoints.member_of[3]==r.endpoints.names[1].name &&
+                  mp_ipc_receive_ready(&bus, 1, r.endpoints.names[3].port)==MP_IPC_EMPTY);
             CHECK(n==18 && r.process.exited && r.process.status==42 && r.cpu.sp==c.sp &&
                   r.process.out.size==1 && r.process.out.bytes[0]==token+4 &&
                   mp_ipc_receive(&bus, 1, port, out, sizeof out, &used, NULL)==MP_IPC_EMPTY);
+        } else if (m==SET_SHORT || m==SET_SEND) {
+            CHECK(n==17 && !r.process.exited && !r.process.out.size &&
+                  r.event.reason==MP_ROUTE_UNSUPPORTED_SERVICE);
+            if (m==SET_SEND) {
+                CHECK(set_calls==3 && r.event.selector==MP_GUESTPORTS_INSERT &&
+                      !r.endpoints.made_send[1]);
+            } else {
+                CHECK(set_calls==9 && r.event.selector==MP_GUESTPORTS_MSG2 &&
+                      !r.endpoints.next_member[1] &&
+                      mp_ipc_receive_ready(&bus, 1, r.endpoints.names[3].port)==MP_IPC_OK);
+                for (int j=0; j<2; ++j)
+                    CHECK(mp_ipc_receive(&bus, 1, port, out, sizeof out, &used, NULL)==MP_IPC_OK &&
+                          used==8 && out[4]==(uint8_t)first);
+            }
         } else if (m==FULL_BUS || m==REVOKED_SEND || m==RETIRED) {
             CHECK(r.process.exited && !r.process.out.size && r.process.status==(m==FULL_BUS?6:65) &&
                   n==(m==FULL_BUS?3u:6u));
@@ -155,7 +195,9 @@ void mp_test_ports(const uint8_t *app, size_t size, uint8_t *loader, size_t len,
                       used==8 && out[4]==token);
             }
         }
+        uint32_t other = r.endpoints.count==4 ? r.endpoints.names[3].port : 0;
         mp_bootroute_close(&r);
+        if (other) CHECK(mp_ipc_receive_ready(&bus, 1, other)==MP_IPC_NO_PORT);
         if (port) CHECK(mp_ipc_send(&bus, 1, port, NULL, 0)==MP_IPC_NO_PORT);
         if (replacement)
             CHECK(mp_ipc_receive(&bus, 1, replacement, out, sizeof out, &used, NULL)==MP_IPC_EMPTY);

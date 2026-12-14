@@ -25,9 +25,13 @@ The supported subset is intentionally narrow:
 
 - **-28**: return the live, cached task name. This does not count extra
   references or restore revoked grants.
-- **-16**: [allocate][allocate] a [receive right][right] for the current
-  task. Validate a whole aligned four-byte guest stack span before creating
-  the local [depth-five][depth] queue and storing the name there as LE32.
+- **-16**: [allocate][allocate] a [receive right or port set][right] for
+  the current task and store the name as LE32 after validating a whole
+  aligned four-byte stack span. A receive right owns a [depth-five][depth]
+  queue. A set consumes a name but not a queue.
+- **-20**: [move a member][move] to one set or remove it with a null
+  destination. A move never grants send access or copies packets. A
+  failed move leaves the previous membership unchanged.
 - **-21**: [insert][insert] exactly one [MAKE_SEND][make] for the same
   name. A receive right alone does not let the owner send.
 - **-47**: unpack [mach_msg2][packing] X0–X7 for one immediate inline send
@@ -39,6 +43,14 @@ The supported subset is intentionally narrow:
   or empty queues return guest [message errors][errors]; unsupported shapes
   stop without committing a queued message or a partial copyout.
 
+The two [runtime sets][sets] and [member moves][register] used by historic
+launchd motivate this subset. On [receive from a set][receive], the exported
+header identifies the **member**. The scheduler is serialized; instead of
+XNU wait queues, MacPad polls readiness starting at a per-set cursor.
+It rotates only after successful delivery. Each member remains FIFO;
+cross-member arrival order is not promised. Direct receive by a member
+name also works. Names are never rebound after port destruction.
+
 ## Evidence and limits
 
 Run `sh tests/bootcombined/test.sh` with Clang, Mach-O LLD and Python 3.
@@ -46,19 +58,24 @@ Our [linked ARM64 app](probe.s) enters through each original bootstrap layout,
 checks that the port cannot send before MAKE_SEND, then sends five changing
 payloads derived from argv and the assigned name. It receives them FIFO,
 checks the reversed header, trailer and guard bytes, writes the final
-received byte to virtual stdout and exits 42. Both single-instruction and
+received byte to virtual stdout and exits 42. Before writing it exercises two
+sets, two members, delivery rotation, moving with a queued message, invalid
+moves, detachment and direct receipt. Both single-instruction and
 larger slices are checked. [Controls](../tests/bootcombined/ports.c) include
 revocation, retirement, bad selectors, bad copyout, mismatched headers,
 queue exhaustion and preserving the first queued payload on a short buffer.
 
 This is one self-addressed guest queue profile, not Apple's launchd, dyld,
-XNU or a boot test. It does not model port sets (also [used by launchd][sets]),
+XNU or a boot test. It does not model simultaneous multi-set membership, kqueue,
 right transfer, registration or lookup, cross-task bindings, complex
 messages, blocking waits, MIG, or an event loop. The source links describe
 the public design and ABI; the profile restrictions are MacPad's own.
 
 [service]: https://github.com/apple-oss-distributions/launchd/blob/d448a1c8f70a61202f8705f94337f686b87c30c4/src/core.c#L6338-L6348
 [runtime]: https://github.com/apple-oss-distributions/launchd/blob/d448a1c8f70a61202f8705f94337f686b87c30c4/src/runtime.c#L723-L754
+[register]: https://github.com/apple-oss-distributions/launchd/blob/d448a1c8f70a61202f8705f94337f686b87c30c4/src/runtime.c#L693-L722
+[move]: https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/ipc/mach_port.c#L1381-L1457
+[receive]: https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/ipc/ipc_mqueue.c#L931-L972
 [sets]: https://github.com/apple-oss-distributions/launchd/blob/d448a1c8f70a61202f8705f94337f686b87c30c4/src/runtime.c#L188-L191
 [arm]: https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/mach/arm/syscall_sw.h#L106-L117
 [numbers]: https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/mach/syscall_sw.h#L92-L128

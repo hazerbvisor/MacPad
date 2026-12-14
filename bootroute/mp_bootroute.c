@@ -42,6 +42,11 @@ int mp_bootroute_open(mp_bootroute *r, const mp_bootroute_config *c) {
     *r = (mp_bootroute){0};
     if (!c || !c->loader || !c->app || !c->loader->file || !c->app->file)
         return 0;
+#ifdef MP_BOOTROUTE_CACHE_TEST
+    if (c->cache_pin && (!c->file_directory || !c->file_count ||
+        c->cache_pin->count != c->file_count || c->cache_pin->start != c->empty_base ||
+        c->cache_pin->size != c->empty_size)) return 0;
+#endif
     const mp_image *a = c->app;
     mp_entry_t entry;
     if (a->filetype != MP_IMAGE_EXECUTE || !a->sealed || a->dependency_count ||
@@ -75,6 +80,9 @@ int mp_bootroute_open(mp_bootroute *r, const mp_bootroute_config *c) {
 
 void mp_bootroute_close(mp_bootroute *r) {
     if (!r) return;
+#ifdef MP_BOOTROUTE_CACHE_TEST
+    mp_cachemap_close(&r->cache.map);
+#endif
     mp_guestports_close(&r->endpoints);
     mp_guestinit_close(&r->ports);
     *r = (mp_bootroute){0};
@@ -90,6 +98,19 @@ static int deny(mp_bootroute *r, mp_route_access kind, uint64_t addr, size_t n) 
 static int fetch(void *ctx, uint64_t addr, uint8_t *dst, size_t n) {
     mp_bootroute *r = ctx;
     mp_image *active = r->entered ? r->config.app : r->config.loader;
+#ifdef MP_BOOTROUTE_CACHE_TEST
+    if (r->cache.phase == MP_CACHE_READY || r->cache.phase == MP_CACHE_ACTIVE) {
+        const int ok = r->cache.phase == MP_CACHE_ACTIVE ?
+            mp_cachemap_fetch(r->cache.map, addr, dst, n) : mp_image_fetch(active, addr, dst, n);
+        if (!ok || n != 4) return deny(r, MP_ROUTE_FETCH, addr, n);
+        /* Lookahead may record a word but must never change the active map.
+         * Only a retired branch can reach a separate-map fetch boundary. */
+        r->cache.from = addr;
+        r->cache.word = (uint32_t)dst[0] | (uint32_t)dst[1] << 8 |
+                        (uint32_t)dst[2] << 16 | (uint32_t)dst[3] << 24;
+        return 1;
+    }
+#endif
     return mp_image_fetch(active, addr, dst, n) || deny(r, MP_ROUTE_FETCH, addr, n);
 }
 
@@ -103,6 +124,12 @@ static uint8_t *stack_span(mp_bootroute *r, uint64_t addr, size_t n) {
 
 static int read_guest(void *ctx, uint64_t addr, uint8_t *dst, size_t n) {
     mp_bootroute *r = ctx;
+#ifdef MP_BOOTROUTE_CACHE_TEST
+    if (r->cache.phase == MP_CACHE_ACTIVE)
+        return mp_cachemap_read(r->cache.map, addr, dst, n) || deny(r, MP_ROUTE_READ, addr, n);
+    if (r->cache.phase == MP_CACHE_READY && mp_cachemap_read(r->cache.map, addr, dst, n))
+        return 1;
+#endif
     uint8_t *p = stack_span(r, addr, n);
     if (p) { memcpy(dst, p, n); return 1; }
     if (!r->entered &&
@@ -114,6 +141,10 @@ static int read_guest(void *ctx, uint64_t addr, uint8_t *dst, size_t n) {
 
 static int write_guest(void *ctx, uint64_t addr, uint8_t *src, size_t n) {
     mp_bootroute *r = ctx;
+#ifdef MP_BOOTROUTE_CACHE_TEST
+    if (r->cache.phase == MP_CACHE_ACTIVE)
+        return mp_cachemap_write(r->cache.map, addr, src, n) || deny(r, MP_ROUTE_WRITE, addr, n);
+#endif
     uint8_t *p = stack_span(r, addr, n);
     if (p) { memcpy(p, src, n); return 1; }
     if (r->entered ? mp_image_write(r->config.app, addr, src, n) :
@@ -155,6 +186,51 @@ static uint8_t *app_window(void *ctx, uint64_t addr, size_t n, int writable) {
     return p;
 }
 
+#ifdef MP_BOOTROUTE_CACHE_TEST
+static int cache_copyin(void *ctx, uint64_t addr, uint8_t *dst, size_t n) {
+    mp_bootroute *r = ctx;
+    uint8_t *p = stack_span(r, addr, n);
+    if (!p) return deny(r, MP_ROUTE_READ, addr, n);
+    memcpy(dst, p, n);
+    return 1;
+}
+
+static mp_darwin_result unsupported(mp_bootroute *r) {
+    return mp_darwin_decode(&r->cpu, MP_CPU_SVC, fetch, r, &r->event.trap) ?
+           MP_DARWIN_UNSUPPORTED : MP_DARWIN_INVALID;
+}
+
+/* Only the first boundary into the exact pinned entry, via a real BLR
+ * from loader text, can activate the cache. A RET must restore that link
+ * and leave the guest stack intact. Neither event sets PC, LR or X0. */
+static int cache_boundary(mp_bootroute *r) {
+    const mp_cpu *cpu = &r->cpu;
+    const uint32_t w = r->cache.word;
+    unsigned reg = (w >> 5) & 31;
+    uint8_t bytes[4];
+    if (r->cache.phase == MP_CACHE_READY && cpu->pc == r->cache.info.loader.entry_va &&
+        (w & UINT32_C(0xfffffc1f)) == UINT32_C(0xd63f0000) && reg < 30 &&
+        cpu->x[reg] == cpu->pc && cpu->x[30] == r->cache.from + 4 &&
+        !(cpu->sp & 15) && stack_span(r, cpu->sp, 16) &&
+        mp_image_fetch(r->config.loader, cpu->x[30], bytes, 4) &&
+        mp_cachemap_fetch(r->cache.map, cpu->pc, bytes, 4)) {
+        r->cache.link = cpu->x[30];
+        r->cache.sp = cpu->sp;
+        r->cache.phase = MP_CACHE_ACTIVE;
+        r->event = (mp_bootroute_event){ .reason = MP_ROUTE_CACHE_CALL, .pc = cpu->pc };
+        return 1;
+    }
+    if (r->cache.phase == MP_CACHE_ACTIVE && w == UINT32_C(0xd65f03c0) &&
+        cpu->pc == r->cache.link && cpu->x[30] == r->cache.link && cpu->sp == r->cache.sp &&
+        mp_image_fetch(r->config.loader, cpu->pc, bytes, 4)) {
+        r->cache.phase = MP_CACHE_RETURNED;
+        r->event = (mp_bootroute_event){ .reason = MP_ROUTE_CACHE_RETURN, .pc = cpu->pc };
+        return 1;
+    }
+    return 0;
+}
+#endif
+
 static mp_darwin_result service(mp_bootroute *r) {
     mp_cpu *cpu = &r->cpu;
     mp_darwin_trap *trap = &r->event.trap;
@@ -162,6 +238,7 @@ static mp_darwin_result service(mp_bootroute *r) {
         switch (cpu->x[16]) {
         case MP_GUESTINIT_TASK_SELF:
         case MP_GUESTPORTS_ALLOCATE:
+        case MP_GUESTPORTS_MOVE:
         case MP_GUESTPORTS_INSERT:
         case MP_GUESTPORTS_MSG2:
             return mp_guestports_handle(&r->endpoints, r->process.pid, cpu, MP_CPU_SVC,
@@ -170,6 +247,29 @@ static mp_darwin_result service(mp_bootroute *r) {
     }
     if (r->entered)
         return mp_darwin_handle(&r->process, cpu, MP_CPU_SVC, fetch, read_guest, r, trap);
+#ifdef MP_BOOTROUTE_CACHE_TEST
+    if (r->config.cache_pin) {
+        if (r->cache.phase == MP_CACHE_ACTIVE) return unsupported(r);
+        if (cpu->x[16] == 536 && r->cache_miss)
+            return mp_cacherequest_handle(&r->cache.map, r->config.cache_pin,
+                                          &r->services, &r->files, r->process.pid,
+                                          cpu, MP_CPU_SVC, fetch, cache_copyin, r, trap);
+        if (cpu->x[16] == 294 && r->cache.map) {
+            if (r->cache.phase != MP_CACHE_EMPTY) return unsupported(r);
+            for (size_t i = 0; i < MP_GUESTFS_MAX_HANDLES; ++i)
+                if (r->files.fs.handles[i].id) return unsupported(r);
+            mp_darwin_result status = mp_cachemap_query(r->cache.map, cpu, MP_CPU_SVC,
+                                                        fetch, copyout, r, trap);
+            if (status == MP_DARWIN_RESUME && !cpu->x[0] &&
+                mp_cachemap_describe(r->cache.map, &r->cache.info)) {
+                revoke_files(r);
+                r->cache.phase = MP_CACHE_READY;
+            }
+            return status;
+        }
+        if (cpu->x[16] == 74 && r->cache.phase != MP_CACHE_RETURNED) return unsupported(r);
+    }
+#endif
     /* Select once by the full register. The selected service independently
      * rechecks the retired instruction before changing any virtual state. */
     switch (cpu->x[16]) {
@@ -202,6 +302,9 @@ static int accept_handoff(mp_bootroute *r) {
     mp_entry_t entry;
     uint8_t word[4];
     const mp_cpu *c = &r->cpu;
+#ifdef MP_BOOTROUTE_CACHE_TEST
+    if (r->config.cache_pin && r->cache.phase != MP_CACHE_RETURNED) return 0;
+#endif
     return r->ports.self.port && r->ports.reply.port && r->protection.seal_pc &&
            r->config.loader->sealed && frame(&r->config, &entry) &&
            c->sp == entry.args.sp && c->x[0] == entry.args.argc &&
@@ -235,10 +338,17 @@ const mp_bootroute_event *mp_bootroute_next(mp_bootroute *r, size_t budget,
     case MP_CPU_FAULT:
         /* A branch target is checked on its first fetch. Do not change the
          * map in a speculative backend fetch or advance the guest PC here. */
+#ifdef MP_BOOTROUTE_CACHE_TEST
+        if (!r->entered && e->denied == MP_ROUTE_FETCH && e->address == e->pc &&
+            cache_boundary(r)) return e;
+#endif
         if (!r->entered && e->denied == MP_ROUTE_FETCH && e->address == e->pc &&
             e->pc == r->config.app->entry) {
             if (!accept_handoff(r)) { e->reason = MP_ROUTE_BAD_HANDOFF; break; }
             revoke_files(r);
+#ifdef MP_BOOTROUTE_CACHE_TEST
+            mp_cachemap_close(&r->cache.map);
+#endif
             r->entered = 1;
             *e = (mp_bootroute_event){ .reason = MP_ROUTE_HANDOFF, .pc = e->pc };
             return e;
@@ -249,6 +359,9 @@ const mp_bootroute_event *mp_bootroute_next(mp_bootroute *r, size_t budget,
     default: e->reason = MP_ROUTE_RETURN; break;
     }
     revoke_files(r);
+#ifdef MP_BOOTROUTE_CACHE_TEST
+    mp_cachemap_close(&r->cache.map);
+#endif
     r->stopped = 1;
     return e;
 }

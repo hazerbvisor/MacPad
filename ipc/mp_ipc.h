@@ -55,6 +55,9 @@ void mp_ipc_init(mp_ipc_t *bus);
  * No task (even the owner) may send until explicitly granted. */
 mp_ipc_status_t mp_ipc_create(mp_ipc_t *bus, uint32_t owner,
                               size_t capacity, uint32_t *out_port);
+/* Non-consuming owner query: OK if data is pending (including empty
+ * messages), EMPTY if not. Does not probe message sizes or grant rights. */
+mp_ipc_status_t mp_ipc_receive_ready(mp_ipc_t *bus, uint32_t owner, uint32_t port);
 /* Check current ownership and a live grant without sending or regranting. */
 mp_ipc_status_t mp_ipc_check_send(mp_ipc_t *bus, uint32_t owner,
                                   uint32_t port, uint32_t recipient);

@@ -2,16 +2,25 @@
 // and scratch filename, then two 16 KiB pages retained on the guest stack.
 .text
 .p2align 2
+.ifdef MP_CACHE_LINK
+.private_extern _mp_cache_probe
+_mp_cache_probe:
+.endif
     sub sp, sp, #8, lsl #12
     sub sp, sp, #1024
+.ifdef MP_CACHE_LINK
+    // Caller already observed the miss and verified no copyout.
+    str x30, [sp, #8]
+.else
     mov x0, sp
     mov x16, #294
     svc #0x80
     b.cc failure
     cmp x0, #12
     b.ne failure
+.endif
 
-    adr x0, directory
+    adr x0, Ldirectory
     mov x1, #0
     mov x2, #0
     mov x16, #5
@@ -25,7 +34,7 @@
     mov x24, #0                 // total maps
     mov x25, #0                 // file index
     mov x26, #0                 // next split record
-    adr x1, basename
+    adr x1, Lbasename
 next_file:
     mov x0, x19
     mov x2, #0
@@ -89,7 +98,7 @@ next_row:
     cmp x25, #3
     b.eq request
     add x23, x22, #4, lsl #12
-    adr x9, basename
+    adr x9, Lbasename
     ldr x9, [x9]
     ldr x10, [x26, #24]
     lsr x11, x10, #56
@@ -134,16 +143,27 @@ close_member:
     sub x11, x9, x10
     ldr x12, [x9, #128]
     add x12, x12, x11
+.ifdef MP_CACHE_LINK
+    blr x12                     // linked fixture: return to finish the loader
+    ldr x30, [sp, #8]
+    add sp, sp, #1024
+    add sp, sp, #8, lsl #12
+    ret
+.else
     add sp, sp, #1024
     add sp, sp, #8, lsl #12
     br x12                       // cachemap/probe.s: restart
+.endif
 failure:
     mov x0, #64
     add sp, sp, #1024
     add sp, sp, #8, lsl #12
     ret
 .p2align 3
-basename:
+Lbasename:
     .asciz "Cache64a"
-directory:
+Ldirectory:
     .asciz "/Examples/Caches"
+.ifdef MP_CACHE_LINK
+.p2align 2
+.endif

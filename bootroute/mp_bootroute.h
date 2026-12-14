@@ -2,6 +2,9 @@
 #define MACPAD_MP_BOOTROUTE_H
 
 #include "../bootsvc/mp_bootsvc.h"
+#ifdef MP_BOOTROUTE_CACHE_TEST
+#include "../cacherequest/mp_cacherequest.h"
+#endif
 #include "../clockpage/mp_clockpage.h"
 #include "../darwinfiles/mp_darwinfiles.h"
 #include "../guestargs/mp_entry.h"
@@ -29,10 +32,17 @@ typedef struct {
     const char *file_directory;
     const mp_guestfs_file_t *files;
     size_t file_count;
+#ifdef MP_BOOTROUTE_CACHE_TEST
+    /* Only the linked synthetic cache test opts in. Compile all TUs alike. */
+    const mp_cachemap_pin *cache_pin;
+#endif
 } mp_bootroute_config;
 
 typedef enum {
     MP_ROUTE_LIMIT, MP_ROUTE_RESUME, MP_ROUTE_HANDOFF, /* resumable events */
+#ifdef MP_BOOTROUTE_CACHE_TEST
+    MP_ROUTE_CACHE_CALL, MP_ROUTE_CACHE_RETURN, /* also resumable */
+#endif
     MP_ROUTE_EXITED, MP_ROUTE_BAD_SERVICE, MP_ROUTE_UNSUPPORTED_SERVICE,
     MP_ROUTE_BAD_HANDOFF, MP_ROUTE_FAULT, MP_ROUTE_UNSUPPORTED_INSN, MP_ROUTE_RETURN
 } mp_route_reason;
@@ -66,6 +76,15 @@ typedef struct {
     mp_darwin_guest process;
     mp_darwinfiles files;
     int cache_miss;
+#ifdef MP_BOOTROUTE_CACHE_TEST
+    struct {
+        mp_cachemap *map;
+        mp_cachemap_info info;
+        enum { MP_CACHE_EMPTY, MP_CACHE_READY, MP_CACHE_ACTIVE, MP_CACHE_RETURNED } phase;
+        uint64_t from, link, sp;
+        uint32_t word;
+    } cache;
+#endif
     mp_bootroute_event event;
     int entered, stopped;
 } mp_bootroute;
