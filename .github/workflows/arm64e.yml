@@ -1,0 +1,28 @@
+name: ARM64e linked fixture
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, "feat/macpad-runtime-*"]
+    paths:
+      - .github/workflows/arm64e.yml
+      - tools/test-linked-arm64e.sh
+      - fixtures/arm64e/**
+      - guestauth/**
+      - reloc12/**
+      - cpu/**
+permissions:
+  contents: read
+jobs:
+  linked-arm64e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Clone and verify workflow commit
+        shell: bash
+        run: |
+          git clone --no-checkout --no-tags "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" .
+          git fetch --no-tags origin "$GITHUB_REF"
+          git checkout --detach "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Link, independently decode and test our USERLAND24 fixture in the interpreter
+        run: sh tools/test-linked-arm64e.sh

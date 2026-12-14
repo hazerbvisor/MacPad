@@ -52,6 +52,10 @@ int mp_bootroute_open(mp_bootroute *r, const mp_bootroute_config *c) {
     r->cpu = (mp_cpu){ .pc = c->loader->entry, .sp = c->sp };
     if (!mp_guestprotect_init(&r->protection, c->loader, &r->cpu) ||
         r->protection.expected.page_size != 16384 ||
+        /* Reading another chain format must not silently enable executing
+         * it with this route's plain-address store and seal policy. */
+        (r->protection.expected.pointer_format != 2 &&
+         r->protection.expected.pointer_format != 6) ||
         !mp_darwin_init(&r->process, c->pid) ||
         !mp_clockpage_update(&r->page, c->absolute, c->sleep) ||
         !mp_bootsvc_init(&r->services) ||

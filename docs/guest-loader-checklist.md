@@ -1,9 +1,12 @@
 # From a private dylib to guest dyld
 
 `make test-linked` proves that MacPad's own linker can run [our probe](../fixtures/dynamic/README.md). After host fixture fixups, an original
-guest stub calls the initializer and branches to the app entry. **No Apple
-guest build, dyld slice, or cache UUID is verified.** These are acceptance tests,
-not supported features.
+guest stub calls the initializer and branches to the app entry. The
+[hosted read-only check](https://github.com/hazerbvisor/MacPad/actions/runs/49177793316/job/151283235582)
+identified Apple's macOS 25G342 loader as ARM64e with seven segments and
+five format-12 page starts. This verifies its metadata, not execution or
+the identity of any locally supplied Apple image. No real guest boot or
+physical iPad test has passed.
 
 ## Before running any Apple code
 

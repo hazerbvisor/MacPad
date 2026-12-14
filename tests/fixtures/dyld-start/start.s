@@ -162,11 +162,21 @@ Ladvance:
     sub w10, w10, #1
     cbnz w10, Lnext
     cbnz x11, Lbad
+.ifdef MP_COMBINED
+    // The combined guest and bootroute both require 16 KiB pages.
+    // The mapper and final handoff independently enforce __text bounds.
+    cmp x17, #4, lsl #12
+    b.hs Lbad
+    sub x6, x17, x5           // reject underflow into the load commands
+    cmp x6, #4, lsl #12
+    b.hs Lbad
+.else
     cmp x17, #4095            // this app's entry is in the first 4 KiB
     b.hi Lbad
     sub x6, x17, x5
     cmp x6, #4095             // missing or before end of load commands
     b.hi Lbad
+.endif
     movz x6, #3
     and x6, x17, x6
     cbnz x6, Lbad

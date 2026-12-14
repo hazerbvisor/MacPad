@@ -24,9 +24,14 @@ static int fallback(void *context, mp_cpu *cpu, const uint8_t *code, size_t n) {
 }
 
 enum mode {
-    SINGLE, BLOCK, NO_CACHE, UNKNOWN_CODE, BAD_READ, BAD_STORE, APP_FROM_LOADER,
-    LOADER_FROM_APP, BAD_ARGS, NO_SEAL, SKIP_SLOT, MODE_COUNT
+    SINGLE, BLOCK, NO_CACHE, PREPATCH, FORMAT_12, APP_AT_4K, APP_AT_16K,
+    UNKNOWN_CODE, BAD_READ, BAD_STORE,
+    APP_FROM_LOADER, LOADER_FROM_APP, BAD_ARGS, NO_SEAL, SKIP_SLOT, MODE_COUNT
 };
+
+static void put64(uint8_t *p, uint64_t value) {
+    for (unsigned j=0; j<8; ++j) p[j] = (uint8_t)(value >> (8*j));
+}
 
 static int check(file app, file loader, uint64_t slide, enum mode mode) {
     const char *args[] = {"mp-probe", "7", NULL};
@@ -45,6 +50,9 @@ static int check(file app, file loader, uint64_t slide, enum mode mode) {
     goto done; } } while (0)
     REQUIRE(mp_image_open(&a, app.bytes, app.size, 0) &&
             mp_image_open_bootstrap(&l, loader.bytes, loader.size, slide));
+    if (mode == APP_AT_4K || mode == APP_AT_16K)
+        REQUIRE(a.entry == a.text_addr && a.entry - a.base ==
+                (mode == APP_AT_4K ? 4096u : 16384u));
     const uint64_t base = UINT64_C(0x700000000);
     REQUIRE(mp_startup_build(stack, sizeof stack, base, a.base, args, env, apple, &startup));
     mp_bootroute_config c = {
@@ -56,6 +64,33 @@ static int check(file app, file loader, uint64_t slide, enum mode mode) {
     };
     REQUIRE(!mp_bootroute_open(&r, &c));
     mp_image_seal(&a);
+    if (mode == PREPATCH || mode == FORMAT_12) {
+        mp_chain_inventory inv;
+        REQUIRE(mp_chain_inventory_read(&l, &inv) && inv.count == 2 &&
+                inv.pointer_format == 2 && l.base == slide && l.chained.size == 80);
+        const uint64_t first = inv.slots[0].slot_offset;
+        if (mode == PREPATCH) {
+            uint8_t resolved[8];
+            put64(resolved, l.base + inv.slots[0].target_offset);
+            REQUIRE(mp_image_write(&l, l.base + first, resolved, 8));
+        } else {
+            /* Only our own zero-preferred-base fixture. Retain both targets
+             * and convert the hop to 8-byte units. Even an all-plain chain
+             * marked USERLAND24 does not belong to the plain execution path. */
+            const uint64_t next = (inv.slots[1].slot_offset - first) / 8;
+            const size_t fmt = l.chained.offset + 32 + 24 + 6;
+            REQUIRE(l.segments[1].fileoff == l.segments[1].vmaddr - l.base &&
+                    first <= loader.size - 8 && next && next < 2048 && loader.bytes[fmt] == 2);
+            mp_image_close(&l);
+            loader.bytes[fmt] = 12;
+            put64(loader.bytes + first, inv.slots[0].target_offset | (next << 51));
+            REQUIRE(mp_image_open_bootstrap(&l, loader.bytes, loader.size, slide));
+        }
+        REQUIRE(!mp_bootroute_open(&r, &c) && !r.cpu.pc && !r.protection.image &&
+                !r.ports.bus && !l.sealed && !mp_bootroute_next(&r, 1, NULL, NULL));
+        ok = 1;
+        goto done;
+    }
     mp_bootroute_config bad = c;
     const uint64_t forbidden[] = {0, base, 0x4000, l.base, a.base, MP_CLOCKPAGE_BASE,
                                   MP_GUESTINIT_RO, UINT64_MAX - 16383, base+3};
@@ -121,7 +156,12 @@ static int check(file app, file loader, uint64_t slide, enum mode mode) {
     switch (mode) {
     case SINGLE:
     case BLOCK:
+    case APP_AT_4K:
         REQUIRE(n==8 && transfers==1 && e.reason==MP_ROUTE_EXITED);
+        break;
+    case APP_AT_16K:
+        REQUIRE(n==6 && !transfers && !r.entered && l.sealed &&
+                e.reason==MP_ROUTE_RETURN && r.cpu.x[0]==64 && !r.process.out.size);
         break;
     case NO_CACHE:
         REQUIRE(n==4 && e.reason==MP_ROUTE_UNSUPPORTED_SERVICE &&
@@ -172,7 +212,7 @@ done:
 
 /* Edit one unique word in our own pre-map fixture text only. */
 static int mutate(file input, enum mode mode, uint64_t slide) {
-    if (mode <= NO_CACHE) return 1;
+    if (mode < UNKNOWN_CODE) return 1;
     static const uint32_t change[][2] = {
         [UNKNOWN_CODE] = {0xa9402be9, 0},             /* invalid entry */
         [BAD_READ] = {0x3942452a, 0x3942492a},        /* adjacent field */
@@ -201,12 +241,13 @@ static int mutate(file input, enum mode mode, uint64_t slide) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 5) return 2;
+    if (argc != 7) return 2;
     for (int layout=0; layout<2; ++layout) {
         const uint64_t slide = layout ? UINT64_C(0x310000000) : UINT64_C(0x300000000);
         for (enum mode m=SINGLE; m<MODE_COUNT; ++m) {
             file a={0}, l={0};
-            int ok = load(argv[1+layout], &a) && load(argv[3+layout], &l) &&
+            int app = m==APP_AT_4K ? 5 : m==APP_AT_16K ? 6 : 1+layout;
+            int ok = load(argv[app], &a) && load(argv[3+layout], &l) &&
                      mutate(m==LOADER_FROM_APP ? a : l, m, slide) && check(a,l,slide,m);
             free(a.bytes);
             free(l.bytes);
@@ -214,6 +255,7 @@ int main(int argc, char **argv) {
         }
     }
     puts("PASS: one guest clock/trace, rebase, Mach rights, cache miss, seal, "
-         "LC_MAIN and write/exit path; two layouts and nine stop controls each");
+         "LC_MAIN and write/exit path; two layouts and nine stop controls each; "
+         "prepatched and format-12 loaders denied; LC_MAIN +0x1000 accepted, +0x4000 denied");
     return 0;
 }

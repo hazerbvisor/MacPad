@@ -2,9 +2,10 @@
 # Build a private file for the guest-only interpreter. Never launch it.
 set -eu
 if [ "$#" -lt 1 ] || [ "$#" -gt 2 ] || [ -z "$1" ] ||
-   [ "$1" = --transfer ] || [ "$1" = --transfer-clock ] ||
-   { [ "$#" -eq 2 ] && [ "$2" != --transfer ] && [ "$2" != --transfer-clock ]; }; then
-    echo "usage: $0 OUTPUT_DIRECTORY [--transfer|--transfer-clock]" >&2
+   [ "$1" = --transfer ] || [ "$1" = --transfer-clock ] || [ "$1" = --transfer-16k ] ||
+   { [ "$#" -eq 2 ] && [ "$2" != --transfer ] && [ "$2" != --transfer-clock ] &&
+     [ "$2" != --transfer-16k ]; }; then
+    echo "usage: $0 OUTPUT_DIRECTORY [--transfer|--transfer-clock|--transfer-16k]" >&2
     exit 2
 fi
 cc=${CLANG:-clang}
@@ -36,6 +37,14 @@ if [ "$variant" -eq 2 ]; then
     # Same instructions at a different LC_MAIN offset: no fixed guest PC.
     "$ld" "$@" -headerpad 0x200 -e _mp_app "$tmp/app.o" -o "$tmp/mp-app-padded"
     chmod 644 "$tmp/mp-app" "$tmp/mp-app-padded"
+    if [ "$profile" = --transfer-16k ]; then
+        # These additional apps are for the separate MP_COMBINED loader only.
+        for align in 1000 4000; do
+            "$ld" "$@" -sectalign __TEXT __text "$align" -e _mp_app "$tmp/app.o" \
+                -o "$tmp/mp-app-$align"
+            chmod 644 "$tmp/mp-app-$align"
+        done
+    fi
     set -- --apps "$tmp/mp-app" "$tmp/mp-app-padded"
 else
     set --
@@ -43,5 +52,8 @@ fi
 python3 "$src/fixture.py" --wrap "$tmp/seed" "$tmp/mp-dyld" "$@"
 if [ "$variant" -eq 2 ]; then
     mv "$tmp/mp-app" "$tmp/mp-app-padded" "$out/"
+    if [ "$profile" = --transfer-16k ]; then
+        mv "$tmp/mp-app-1000" "$tmp/mp-app-4000" "$out/"
+    fi
 fi
 mv "$tmp/mp-dyld" "$out/"

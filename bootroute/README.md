@@ -49,7 +49,11 @@ protection and a guest branch to LC_MAIN. The app writes one byte to its
 private virtual stream and exits. Nine stop controls per layout cover an
 unknown region, unknown instruction, bad field read, sealed write, ABI
 crossovers in both directions, bad arguments, missing seal and skipped
-pointer store. Separate admission checks cover overlaps and a bad frame.
+pointer store. Separate admission checks cover overlaps, a bad frame,
+host-prepatched slots and a format-12 loader. The combined loader also
+accepts a linked app entry at +0x1000 but refuses +0x4000, the next 16 KiB
+page. Both are genuine executable section starts in our own plain fixtures;
+neither changes the mapper's independent text or permission checks.
 
 The sequence is informed by [standalone startup][start], not a claim that
 it implements every call in that function. In particular, this fixture
