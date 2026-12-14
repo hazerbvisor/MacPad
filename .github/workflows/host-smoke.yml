@@ -30,6 +30,10 @@ jobs:
         run: |
           xcodebuild -version
           sh fixtures/arm64e/build-loader.sh build/arm64e-loader
+          case "$(xcodebuild -version | head -n 1)" in
+            "Xcode 26."*) MACPAD_LD_CLASSIC=1 sh fixtures/arm64e/build-loader.sh build/arm64e-loader-profile7 --profile7 ;;
+            *) sh fixtures/arm64e/build-loader.sh build/arm64e-loader-profile7 --profile7 ;;
+          esac
       - name: Verify statically translated ARM64 blocks and dispatch
         if: runner.os == 'macOS' && runner.arch == 'ARM64'
         run: |

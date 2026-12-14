@@ -92,7 +92,7 @@ def rebases(value, target):
     return auth, stride
 
 
-def check_fixups(data, groups, segs, text, slots, target):
+def check_fixups(data, groups, segs, text, slots, target, profile7):
     linkedit = [s for s in segs if s.name == b"__LINKEDIT"]
     require(len(linkedit) == 1 and linkedit[0].initprot == linkedit[0].maxprot == 1, "expected read-only LINKEDIT")
     start, size = struct.unpack("<II", get_one(groups, 0x80000034)[8:])
@@ -105,19 +105,22 @@ def check_fixups(data, groups, segs, text, slots, target):
     nsegs, = struct.unpack_from("<I", blob, starts)
     require(nsegs == len(segs) and nsegs * 4 + 4 <= imports - starts,
             "chained segment count")
+    expected_pages = [0, 1, 2, 1, 1, 0, 0] if profile7 else [0, 1, 0]
+    expected_slots = [(0, 0x4000), (1, 0x8000), (1, 0xC000), (0, 0x10000), (0, 0x14000)] if profile7 else [(1, 0x4000), (0, 0x4008)]
     seen = set()
     ranges = []
     results = []
     for i, seg in enumerate(segs):
         delta, = struct.unpack_from("<I", blob, starts + 4 + i * 4)
         if not delta:
+            require(not expected_pages[i], "missing chain starts")
             continue
         off = starts + delta
         require(4 + 4 * nsegs <= delta and inside(off, 22, starts, imports - starts),
                 "segment starts offset")
         width, page, pointer, vm, maxptr, pages = struct.unpack_from("<IHHQIH", blob, off)
         require((page, pointer, vm, maxptr) == (PAGE, 12, seg.va - text.va, 0) and
-                0 < pages <= 16 and 22 + 2 * pages <= width and
+                0 < pages == expected_pages[i] and 22 + 2 * pages <= width and
                 inside(off, width, starts, imports - starts), "expected bounded USERLAND24 starts")
         require(all(off >= b or a >= off + width for a, b in ranges), "overlapping starts")
         ranges.append((off, off + width))
@@ -130,7 +133,7 @@ def check_fixups(data, groups, segs, text, slots, target):
                 va = seg.va + displacement
                 location = seg.off + displacement
                 require(rel % 8 == 0 and 0 <= rel <= PAGE - 8 and va not in seen and
-                        len(seen) < 2 and inside(location, 8, seg.off, seg.length) and
+                        len(seen) < len(expected_slots) and inside(location, 8, seg.off, seg.length) and
                         any(s == seg and inside(va, 8, sec.va, sec.size) and
                             location - sec.off == va - sec.va for s, sec in slots),
                         "invalid data fixup slot")
@@ -141,11 +144,11 @@ def check_fixups(data, groups, segs, text, slots, target):
                 if not stride:
                     break
                 rel += stride * 8
-    require(sorted(a for a, _ in results) == [0, 1], "expected two distinct rebases")
+    require(results == expected_slots, "did not find the exact distinct fixture rebases")
     return results
 
 
-def verify(data):
+def verify(data, profile7):
     require(len(data) <= LIMIT, "fixture exceeds size limit")
     groups = commands(data)
     require(not any(tag in groups for tag in (0x80000028, 0xE, 0xC, 0x80000018, 0x8000001F,
@@ -161,17 +164,23 @@ def verify(data):
     require(thread[16:272] == bytes(256) and thread[280:] == bytes(8), "unexpected initial thread state")
     segs, (text, main), slots = segments(data, groups)
     target = check_main(data, text, main, pc)
-    return segs, pc, target, check_fixups(data, groups, segs, text, slots, target)
+    expected = [b"__TEXT", b"__DATA", b"__LINKEDIT"]
+    if profile7:
+        expected = [b"__TEXT", b"__DATA_CONST", b"__AUTH_CONST", b"__DATA",
+                    b"__DATA_DIRTY", b"__TPRO_CONST", b"__LINKEDIT"]
+    require([seg.name for seg in segs] == expected, "unexpected fixture segment order")
+    return segs, pc, target, check_fixups(data, groups, segs, text, slots, target, profile7)
 
 
 def cli():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("fixture", type=Path)
+    parser.add_argument("--profile7", action="store_true")
     args = parser.parse_args()
     try:
         with args.fixture.open("rb") as f:
             data = f.read(LIMIT + 1)
-        segs, pc, target, records = verify(data)
+        segs, pc, target, records = verify(data, args.profile7)
         print(f"PASS: thin ARM64e v0 MH_DYLINKER, LC_UNIXTHREAD PC={pc:#x}, "
               f"LC_ID_DYLINKER, {len(segs)} segments, USERLAND24, 16 KiB, zero imports")
         for auth, offset in records:
