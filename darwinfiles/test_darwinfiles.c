@@ -12,13 +12,10 @@
 
 enum { PAGE = MP_DARWINFILES_PAGE, OWNER = 9, CODE = 0x10000, STACK = 0x50000,
        FIRST = STACK + 16, SECOND = FIRST + PAGE, TOP = SECOND + PAGE };
-#define REGION UINT64_C(0x180000000)
-#define DIR "/Examples/Caches"
-#define MEMBER DIR "/Cache64e"
+#include "test_pages.h"
 static const uint8_t code[] = {
 #include "probe.inc"
 };
-static uint8_t pages[2][PAGE];
 typedef struct {
     uint8_t stack[TOP - STACK];
     unsigned copies, stores;
@@ -58,37 +55,6 @@ static int copyout(void *ctx, uint64_t addr, uint8_t *src, size_t n) {
         (g->deny_second && (addr >= SECOND || n > SECOND - addr))) return 0;
     memcpy(g->stack + (addr - STACK), src, n);
     return 1;
-}
-
-static void put(uint8_t *p, uint64_t value, unsigned n) {
-    for (unsigned i = 0; i < n; ++i) p[i] = (uint8_t)(value >> (i * 8));
-}
-
-static void headers(void) {
-    memset(pages, 0, sizeof pages);
-    for (unsigned i = 0; i < 2; ++i) {
-        uint8_t *p = pages[i];
-        memcpy(p, "dyld_v1  arm64e", 16);
-        put(p + 16, 552, 4);
-        put(p + 20, 1, 4);
-        p[88] = (uint8_t)(i + 1);
-        p[103] = 0x81;
-        put(p + 104, 2, 8);
-        put(p + 216, 1, 4);
-        put(p + 224, REGION, 8);
-        put(p + 232, 2 * PAGE, 8);
-        put(p + 456, 1, 4);
-        put(p + 552, REGION + i * PAGE, 8);
-        put(p + 560, PAGE, 8);
-        put(p + 576, 1, 4);
-        put(p + 580, 1, 4);
-        for (unsigned j = 1024; j < PAGE; ++j) p[j] = (uint8_t)(i + 7 * j);
-    }
-    put(pages[0] + 392, 640, 4);
-    put(pages[0] + 396, 1, 4);
-    memcpy(pages[0] + 640, pages[1] + 88, 16);
-    put(pages[0] + 656, PAGE, 8);
-    memcpy(pages[0] + 664, ".01", 4);
 }
 
 enum mode { GOOD, MISSING, SHORT, WRONG_UUID, BLOCKED, DIFFERENT_SUFFIX, INVALID_SUFFIX };

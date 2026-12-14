@@ -240,8 +240,10 @@ static int mutate(file input, enum mode mode, uint64_t slide) {
     return matches == 1;
 }
 
+void mp_test_files(uint8_t *, size_t, uint8_t *, size_t, uint64_t);
+
 int main(int argc, char **argv) {
-    if (argc != 7) return 2;
+    if (argc != 9) return 2;
     for (int layout=0; layout<2; ++layout) {
         const uint64_t slide = layout ? UINT64_C(0x310000000) : UINT64_C(0x300000000);
         for (enum mode m=SINGLE; m<MODE_COUNT; ++m) {
@@ -253,7 +255,14 @@ int main(int argc, char **argv) {
             free(l.bytes);
             if (!ok) { fprintf(stderr, "layout=%d mode=%d\n", layout, (int)m); return 1; }
         }
+        file app={0}, loader={0};
+        if (!load(argv[1+layout], &app) || !load(argv[7+layout], &loader)) return 1;
+        mp_test_files(app.bytes, app.size, loader.bytes, loader.size, slide);
+        free(app.bytes);
+        free(loader.bytes);
     }
+    puts("PASS: same guest loader reads two 16 KiB synthetic headers after a cache miss, "
+         "seals, enters LC_MAIN and exits 42; two layouts, six positives and 14 stop controls");
     puts("PASS: one guest clock/trace, rebase, Mach rights, cache miss, seal, "
          "LC_MAIN and write/exit path; two layouts and nine stop controls each; "
          "prepatched and format-12 loaders denied; LC_MAIN +0x1000 accepted, +0x4000 denied");

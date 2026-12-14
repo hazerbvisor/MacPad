@@ -1,15 +1,19 @@
 #!/bin/sh
 set -eu
+files=0
 if [ "$#" -eq 2 ] && [ -n "$1" ] && [ "$2" = --protect ]; then
     variant=protect
 elif [ "$#" -eq 2 ] && [ -n "$1" ] && [ "$2" = --mach-init ]; then
     variant=init
 elif [ "$#" -eq 2 ] && [ -n "$1" ] && [ "$2" = --combined ]; then
     variant=combined
+elif [ "$#" -eq 2 ] && [ -n "$1" ] && [ "$2" = --combined-files ]; then
+    variant=combined
+    files=1
 elif [ "$#" -eq 1 ] && [ -n "$1" ]; then
     variant=normal
 else
-    echo "usage: $0 OUTPUT_DIRECTORY [--protect|--mach-init|--combined]" >&2
+    echo "usage: $0 OUTPUT_DIRECTORY [--protect|--mach-init|--combined|--combined-files]" >&2
     exit 2
 fi
 cc=${CLANG:-clang}
@@ -33,6 +37,11 @@ if [ "$variant" = combined ]; then
         -Wa,-defsym,MP_TRANSFER=1 -Wa,-defsym,MP_CLOCK=1 \
         -Wa,-defsym,MP_COMBINED=1 -o "$tmp/entry.o"
 fi
+if [ "$files" = 1 ]; then
+    set -- "$@" -Wa,-defsym,MP_FILES=1
+    "$cc" -target arm64-apple-macos12.0 -c "$src/../../../darwinfiles/probe.s" \
+        -Wa,-defsym,MP_FILES=1 -o "$tmp/files.o"
+fi
 "$cc" "$@" -o "$tmp/compact.o"
 "$cc" "$@" -Wa,-defsym,MP_SPACED=1 -o "$tmp/spaced.o"
 set -- -arch arm64 -platform_version macos 12.0 12.0 -no_adhoc_codesign -fixup_chains
@@ -41,6 +50,7 @@ case "${ld##*/}" in
 esac
 set -- "$@" -dylib -install_name /usr/lib/dyld
 if [ "$variant" = combined ]; then set -- "$@" "$tmp/entry.o"; fi
+if [ "$files" = 1 ]; then set -- "$@" "$tmp/files.o"; fi
 "$ld" "$@" "$tmp/compact.o" -o "$tmp/compact"
 "$ld" "$@" -headerpad 0x5000 "$tmp/spaced.o" -o "$tmp/spaced"
 python3 -I -B "$src/fixture.py" "$tmp"

@@ -61,6 +61,9 @@ int mp_bootroute_open(mp_bootroute *r, const mp_bootroute_config *c) {
         !mp_bootsvc_init(&r->services) ||
         !mp_bootsvc_set_time(&r->services, c->absolute) ||
         !mp_bootsvc_set_empty_region(&r->services, c->empty_size != 0) ||
+        (!c->file_directory && (c->files || c->file_count)) ||
+        (c->file_directory && (!c->empty_size ||
+         !mp_darwinfiles_init(&r->files, c->pid, c->file_directory, c->files, c->file_count))) ||
         !mp_guestinit_open(&r->ports, c->bus, c->kernel, c->pid,
                            c->self_name, c->reply_name, 14)) {
         *r = (mp_bootroute){0};
@@ -126,6 +129,24 @@ static int copyout(void *ctx, uint64_t addr, uint8_t *src, size_t n) {
     return 1;
 }
 
+/* Guest names may come from a loader page or its private stack. In
+ * particular, a pathname lookup must not consume a clock-page read. */
+static int read_path(void *ctx, uint64_t addr, uint8_t *dst, size_t n) {
+    mp_bootroute *r = ctx;
+    uint8_t *p = stack_span(r, addr, n);
+    if (p) { memcpy(dst, p, n); return 1; }
+    return mp_guestprotect_read(&r->protection, addr, dst, n) ||
+           deny(r, MP_ROUTE_READ, addr, n);
+}
+
+static void revoke_files(mp_bootroute *r) {
+    mp_darwinfiles_clear(&r->files);
+    r->config.file_directory = NULL;
+    r->config.files = NULL;
+    r->config.file_count = 0;
+    r->cache_miss = 0;
+}
+
 static mp_darwin_result service(mp_bootroute *r) {
     mp_cpu *cpu = &r->cpu;
     mp_darwin_trap *trap = &r->event.trap;
@@ -141,6 +162,19 @@ static mp_darwin_result service(mp_bootroute *r) {
         return mp_guestinit_handle(&r->ports, r->process.pid, cpu, MP_CPU_SVC, fetch, r, trap);
     case 74: /* BSD mprotect */
         return mp_guestprotect_handle(&r->protection, MP_CPU_SVC, trap);
+    case 294: { /* shared_region_check_np: only an actual ENOMEM enables fallback. */
+        mp_darwin_result result =
+            mp_bootsvc_handle(&r->services, cpu, MP_CPU_SVC, fetch, copyout, r, trap);
+        if (result == MP_DARWIN_RESUME && r->files.owner && cpu->x[0] == 12 &&
+            (cpu->nzcv & UINT32_C(0x20000000))) r->cache_miss = 1;
+        return result;
+    }
+    case 5: case 398: case 463: case 464: /* open, openat (also nocancel) */
+    case 6: case 399: case 153: case 414: /* close, pread */
+        if (r->cache_miss && r->files.owner == r->process.pid)
+            return mp_darwinfiles_handle(&r->files, cpu, MP_CPU_SVC, fetch,
+                                         read_path, copyout, r, trap);
+        /* fall through */
     default:
         return mp_bootsvc_handle(&r->services, cpu, MP_CPU_SVC, fetch, copyout, r, trap);
     }
@@ -186,6 +220,7 @@ const mp_bootroute_event *mp_bootroute_next(mp_bootroute *r, size_t budget,
         if (!r->entered && e->denied == MP_ROUTE_FETCH && e->address == e->pc &&
             e->pc == r->config.app->entry) {
             if (!accept_handoff(r)) { e->reason = MP_ROUTE_BAD_HANDOFF; break; }
+            revoke_files(r);
             r->entered = 1;
             *e = (mp_bootroute_event){ .reason = MP_ROUTE_HANDOFF, .pc = e->pc };
             return e;
@@ -195,6 +230,7 @@ const mp_bootroute_event *mp_bootroute_next(mp_bootroute *r, size_t budget,
     case MP_CPU_UNSUPPORTED: e->reason = MP_ROUTE_UNSUPPORTED_INSN; break;
     default: e->reason = MP_ROUTE_RETURN; break;
     }
+    revoke_files(r);
     r->stopped = 1;
     return e;
 }

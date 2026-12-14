@@ -254,6 +254,19 @@ Lpage:
     add sp, sp, #16
     sub x22, x22, x19
     cbnz x22, Lbad
+.ifdef MP_FILES
+    // Preserve the loaded chain state and return address while the guest
+    // itself looks up and checks a pair of read-only synthetic headers.
+    stp x19, x20, [sp, #-48]!
+    stp x21, x3, [sp, #16]
+    str x30, [sp, #32]
+    bl _mp_cache_probe
+    ldr x30, [sp, #32]
+    ldp x21, x3, [sp, #16]
+    ldp x19, x20, [sp], #48
+    cmp x0, #42
+    b.ne Lbad
+.endif
 .endif
     mov x0, x19
     mov x1, x20

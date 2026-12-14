@@ -3,6 +3,7 @@
 
 #include "../bootsvc/mp_bootsvc.h"
 #include "../clockpage/mp_clockpage.h"
+#include "../darwinfiles/mp_darwinfiles.h"
 #include "../guestargs/mp_entry.h"
 #include "../guestinit/mp_guestinit.h"
 #include "../guestprotect/mp_guestprotect.h"
@@ -22,6 +23,11 @@ typedef struct {
      * region. No backing cache bytes or address are supplied to the guest. */
     uint64_t empty_base, empty_size;
     uint64_t absolute, sleep;
+    /* Optional immutable guest files, only for loader SVCs after an empty
+     * shared-region result. All zero disables the service. Never host paths. */
+    const char *file_directory;
+    const mp_guestfs_file_t *files;
+    size_t file_count;
 } mp_bootroute_config;
 
 typedef enum {
@@ -54,13 +60,16 @@ typedef struct {
     mp_clockpage_t page;
     mp_bootsvc_t services;
     mp_darwin_guest process;
+    mp_darwinfiles files;
+    int cache_miss;
     mp_bootroute_event event;
     int entered, stopped;
 } mp_bootroute;
 
 /* Use a fresh output and disjoint, stable host storage. All mapped bytes,
- * images, task IDs, stack and bus remain borrowed until close. Reserve the
- * guest names in this task. Never copy or remap a live session. */
+ * images, file names and bytes, task IDs, stack and bus remain borrowed
+ * until close. Reserve the guest names in this task. Never copy or remap
+ * a live session. */
 int mp_bootroute_open(mp_bootroute *r, const mp_bootroute_config *config);
 void mp_bootroute_close(mp_bootroute *r);
 

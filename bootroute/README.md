@@ -39,6 +39,20 @@ stack and cannot earn credit for a pointer fixup. The router selects by the
 full guest selector; it does not use expected PC offsets, opcodes, output
 values or a fixture syscall script to choose a service.
 
+## Optional read-only file fallback
+
+To expose [registered virtual files](../darwinfiles/) to the loader, provide
+a guest directory, its direct children and an explicit empty region. These
+inputs are borrowed and must stay immutable. They are not a host directory
+or a shared-cache mapping. Omit all three file fields to disable this API.
+
+Only an observed BSD 294 empty-region result (carry + ENOMEM) enables file
+SVCs. Names are read only from loader bytes or the private stack. A pread
+copies at most one 16 KiB page only to that stack. The host drops all file
+handles and registrations on handoff or a terminal stop. The application
+cannot issue file SVCs. As with any guest stack write, copied bytes are
+still guest data, not confidential across the handoff.
+
 ## What the test distinguishes
 
 Two independently linked layouts run once single-stepped and once with
@@ -54,6 +68,16 @@ host-prepatched slots and a format-12 loader. The combined loader also
 accepts a linked app entry at +0x1000 but refuses +0x4000, the next 16 KiB
 page. Both are genuine executable section starts in our own plain fixtures;
 neither changes the mapper's independent text or permission checks.
+
+The extra `--combined-files` layout links the standalone [ARM64
+probe](../darwinfiles/probe.s) into the same loader after the miss and
+before sealing. It opens the directory and primary file, constructs the
+split filename on its stack from the copied suffix, checks both 16 KiB
+counts and compares the recorded and actual child UUIDs. The test
+independently inventories both copied pages. A second suffix also works.
+A missing or short member, mismatched UUID, insufficient stack, absent
+registration, early open and app-origin open are all negative controls.
+No mapping or signature verification is implied by reading these headers.
 
 The sequence is informed by [standalone startup][start], not a claim that
 it implements every call in that function. In particular, this fixture

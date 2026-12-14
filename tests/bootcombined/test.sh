@@ -7,10 +7,12 @@ trap 'rm -rf "$tmp"' EXIT
 cd "$root"
 sh tests/fixtures/dyld-start/build.sh "$tmp" --transfer-16k
 sh tests/fixtures/self-rebase-chain/build.sh "$tmp" --combined
+sh tests/fixtures/self-rebase-chain/build.sh "$tmp/files" --combined-files
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -pedantic ${CFLAGS:--O2} \
+    tests/bootcombined/files.c darwinfiles/mp_darwinfiles.c guestfs/mp_guestfs.c cachemeta/mp_cachemeta.c \
     tests/bootcombined/main.c bootroute/mp_bootroute.c guestinit/mp_guestinit.c \
     guestprotect/mp_guestprotect.c bootsvc/mp_bootsvc.c clockpage/mp_clockpage.c \
     darwinabi/mp_darwin.c guestargs/mp_entry.c startup/mp_startup.c ipc/mp_ipc.c \
     image/mp_image.c image/mp_chain_inventory.c cpu/mp_cpu.c -o "$tmp/check"
 "$tmp/check" "$tmp/mp-app" "$tmp/mp-app-padded" "$tmp/mp-chain" "$tmp/mp-chain-spaced" \
-    "$tmp/mp-app-1000" "$tmp/mp-app-4000"
+    "$tmp/mp-app-1000" "$tmp/mp-app-4000" "$tmp/files/mp-chain" "$tmp/files/mp-chain-spaced"
