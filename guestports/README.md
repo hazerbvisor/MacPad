@@ -51,6 +51,33 @@ It rotates only after successful delivery. Each member remains FIFO;
 cross-member arrival order is not promised. Direct receive by a member
 name also works. Names are never rebound after port destruction.
 
+## Optional immediate readiness
+
+The historical launchd [registration helper][change] requests an in-place
+receipt with EV_CLEAR. Its [poll loop][poll] provides an explicit zero
+timeout and space for 100 events. To enable this separate, narrow path
+after opening the endpoint table, call
+`mp_guestports_enable_events(&route.endpoints, reserved_fd)` once. The
+caller reserves a private app-only number in 3…INT32_MAX. No host file
+descriptor, timer, syscall, callback or port is involved.
+
+- [kqueue (362) and kevent (363)][syscalls] are BSD calls. The guest opens
+  one queue; a second simultaneous open returns EMFILE. [close (6)][close]
+  discards the watch, and closing an inactive descriptor returns EBADF.
+- One [legacy LP64 event][event] per change, with a known local set name,
+  EVFILT_MACHPORT, EV_ADD or EV_DELETE, EV_CLEAR and EV_RECEIPT, zero
+  filter flags and data. Read the entire 32-byte record before overwriting
+  the output; [EV_ERROR on a receipt][receipt] carries zero on success or
+  ENOENT on repeated delete. Treat the 64-bit udata as an opaque cookie.
+- No changes and a [zero timespec][timeout] request an immediate poll.
+  Verify the whole advertised buffer of 1–100 records. At most one set
+  can be watched, so return zero or one record. Its identifier is the
+  set, and [data names the ready member][note]. A poll does not consume a
+  message, rotate the FIFO cursor or execute the cookie. After delivery a
+  successful guest send to the watched set, a ready member moving in or
+  explicit re-registration rearms this fixture's EV_CLEAR notification.
+  The host must not inject raw bus packets into these guest-only queues.
+
 ## Evidence and limits
 
 Run `sh tests/bootcombined/test.sh` with Clang, Mach-O LLD and Python 3.
@@ -65,12 +92,26 @@ larger slices are checked. [Controls](../tests/bootcombined/ports.c) include
 revocation, retirement, bad selectors, bad copyout, mismatched headers,
 queue exhaustion and preserving the first queued payload on a short buffer.
 
+An [event-enabled variant](events.inc) of the same linked app verifies
+descriptor exhaustion, in-place receipts, non-consuming readiness, clear,
+rearming on a member move, delete and stale-close behavior. Six controls
+per layout reject missing opt-in, unsupported filters, bad receipt and poll
+spans, blocking waits and nonzero deadlines. None consume pending messages.
+
 This is one self-addressed guest queue profile, not Apple's launchd, dyld,
-XNU or a boot test. It does not model simultaneous multi-set membership, kqueue,
+XNU or a boot test. It does not model general kqueue, multi-set membership,
 right transfer, registration or lookup, cross-task bindings, complex
 messages, blocking waits, MIG, or an event loop. The source links describe
 the public design and ABI; the profile restrictions are MacPad's own.
 
+[change]: https://github.com/apple-oss-distributions/launchd/blob/d448a1c8f70a61202f8705f94337f686b87c30c4/src/runtime.c#L775-L824
+[poll]: https://github.com/apple-oss-distributions/launchd/blob/d448a1c8f70a61202f8705f94337f686b87c30c4/src/runtime.c#L545-L562
+[syscalls]: https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/kern/syscalls.master#L543-L544
+[close]: https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/kern/syscalls.master#L51
+[event]: https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/sys/event.h#L77-L103
+[receipt]: https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/kern/kern_event.c#L8190-L8219
+[timeout]: https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/kern/kern_event.c#L8459-L8488
+[note]: https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/ipc/ipc_pset.c#L1110-L1120
 [service]: https://github.com/apple-oss-distributions/launchd/blob/d448a1c8f70a61202f8705f94337f686b87c30c4/src/core.c#L6338-L6348
 [runtime]: https://github.com/apple-oss-distributions/launchd/blob/d448a1c8f70a61202f8705f94337f686b87c30c4/src/runtime.c#L723-L754
 [register]: https://github.com/apple-oss-distributions/launchd/blob/d448a1c8f70a61202f8705f94337f686b87c30c4/src/runtime.c#L693-L722

@@ -112,12 +112,57 @@ request:
     mov x0, x25
     add x1, sp, #16
     mov x2, x24
+.ifdef MP_CACHE_CONFIG
+    // No more preads: reclaim an aligned page inside the two old buffers.
+    // Consume the original main header before overwriting any of it.
+    ldr x4, [x22, #224]
+    ldp x5, x6, [x22, #496]
+    cmp x6, #4, lsl #12
+    b.ne failure
+    add x4, x4, x5
+    and x28, x23, #-16384
+    mov x27, x28
+    mov x26, #64
+clear_page:
+    .set chunk, 0
+    .rept 16
+    stp xzr, xzr, [x27, #chunk]
+    .set chunk, chunk + 16
+    .endr
+    add x27, x27, #256
+    sub x26, x26, #1
+    cbnz x26, clear_page
+    adr x7, Lconfig
+    mov x8, x28
+    mov x26, #7
+copy_header:
+    ldp x9, x10, [x7], #16
+    stp x9, x10, [x8], #16
+    sub x26, x26, #1
+    cbnz x26, copy_header
+
+    // Last descriptor {-1,1,0}; last mapping is private-memory copy-in.
+    mov w7, #-1
+    mov w8, #1
+    stp w7, w8, [x20]
+    str wzr, [x20, #8]
+    movk x8, #1, lsl #32
+    stp x4, x6, [x21]
+    stp x28, xzr, [x21, #16]
+    stp xzr, x8, [x21, #32]
+    add x0, x0, #1
+    add x2, x2, #1
+.endif
     add x3, sp, #64
     mov x16, #536
     svc #0x80
     b.cs failure
     cbnz x0, failure
 
+.ifdef MP_CACHE_CONFIG
+    // Poison the source after success: reads must use a private snapshot.
+    str xzr, [x28]
+.endif
     add x20, sp, #16
 close_member:
     ldr w0, [x20]
@@ -141,6 +186,22 @@ close_member:
     ldr x9, [sp]
     ldr x10, [x9, #224]
     sub x11, x9, x10
+.ifdef MP_CACHE_CONFIG
+    ldr x17, [x9, #496]
+    add x17, x9, x17
+    mov x8, x17
+    adr x7, Lconfig
+    mov x26, #7
+check_header:
+    ldp x4, x5, [x7], #16
+    ldp x14, x15, [x8], #16
+    cmp x4, x14
+    b.ne failure
+    cmp x5, x15
+    b.ne failure
+    sub x26, x26, #1
+    cbnz x26, check_header
+.endif
     ldr x12, [x9, #128]
     add x12, x12, x11
 .ifdef MP_CACHE_LINK
@@ -160,6 +221,15 @@ failure:
     add sp, sp, #8, lsl #12
     ret
 .p2align 3
+.ifdef MP_CACHE_CONFIG
+Lconfig:
+    .asciz "dyld_data    v3"
+    .quad 0x4d50, 42               // synthetic filesystem and file IDs
+    .long 0, 80                    // no alternate path; cache path after header
+    .quad 0, 1, 0, 2, 0            // padding and 2 artificial 128-bit flags
+    .asciz "/Examples/Caches/Cache64a"
+    .p2align 3, 0
+.endif
 Lbasename:
     .asciz "Cache64a"
 Ldirectory:

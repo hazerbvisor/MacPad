@@ -152,6 +152,22 @@ void mp_cachemap_fixture(uint8_t *p, mp_cachemeta_file *files) {
     mp_cachemap_fixture_probe(NULL, h + ENTRY);
 }
 
+void mp_cachemap_fixture_config(uint8_t *bytes, uint8_t *page) {
+    put(bytes + 496, 6 * PAGE, 8);
+    put(bytes + 504, PAGE, 8);
+    if (page) {
+        const char path[] = "/Examples/Caches/Cache64a";
+        memset(page, 0, PAGE);
+        memcpy(page, "dyld_data    v3", 16);
+        put(page + 16, 0x4d50, 8);
+        put(page + 24, 42, 8);
+        put(page + 36, 80, 4);
+        put(page + 48, 1, 8);
+        put(page + 64, 2, 8);
+        memcpy(page + 80, path, sizeof path);
+    }
+}
+
 mp_cachemap_pin mp_cachemap_fixture_pin(const mp_cachemeta_file *reference, uint64_t slide) {
     return (mp_cachemap_pin){
         .cache = {{1}, MP_CACHEMETA_ARM64, 2, 1}, .bootstrap = {{4}, BASE, slide},

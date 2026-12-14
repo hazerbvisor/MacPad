@@ -36,7 +36,8 @@ data from 40 to 42. The host checks the full identity before admission.
 | 0 | Main header, index, names and child table | R |
 | 2, 3 | Child header and trie, then library metadata | R, RX label but no fetch |
 | 5, 7, 8, 9 | Child header, loader, private data and read-only tail | R, RX, RW, R |
-| 1, 4, 6 | Reserved holes | None |
+| 1, 4 | Reserved holes | None |
+| 6 | Hole by default, optional fixed-size configuration page | None or R |
 
 The two tasks use the same virtual addresses but different storage. Each
 must produce its own 42 after the input buffers are overwritten and even
@@ -61,7 +62,14 @@ read-only stores, malformed service stops, selector aliases and bad copyout.
   no later promotion or W+X is allowed. Even within an RX mapping, only one
   aligned 4-byte word of the checked loader's `__text` can be fetched.
   Unslid pointers stored in guest headers are not edited.
-- The map privately snapshots at most 8 × 4 MiB of backed files. Each
+- The map privately snapshots at most 8 × 4 MiB of backed files plus, only
+  with `mp_cachemap_open_configured`, one 16 KiB configuration page.
+  This page must match a separate, full-length expected buffer. The unslid
+  destination must match the pinned [header's dynamic-data fields](https://github.com/apple-oss-distributions/dyld/blob/fd8d0c4d52320ebf64db34f3cb280310d905c5ae/include/mach-o/dyld_cache_format.h#L108-L109),
+  fit entirely in a page-aligned gap and stay read-only. A declaration
+  without the page, the reverse, or an overlap with a file is rejected.
+  Neither fetch nor write can ever use this data as a fallback.
+- Each
   successful open has one serialized owner; invalidate translations before
   close or replacement. No pointers into the snapshots escape. A declined
   operation never publishes partial bytes.
@@ -70,7 +78,8 @@ read-only stores, malformed service stops, selector aliases and bad copyout.
   retired instruction and copies out one little-endian guest address through
   a checked private destination outside the reservation. On failure the
   guest gets EFAULT and carry; null/unmap, all-ones and aliases stop as
-  unsupported. There is no unmap, map-and-slide service or host fallback.
+  unsupported. No unmap or host fallback exists. The optional [536
+  dispatcher](../cacherequest/) is separate from this query.
   See XNU's [query](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/vm/vm_unix.c#L968-L1036)
   and [ARM64 return path](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/dev/arm/systemcalls.c#L457-L501).
 

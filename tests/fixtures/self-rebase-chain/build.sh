@@ -13,10 +13,13 @@ elif [ "$#" -eq 2 ] && [ -n "$1" ] && [ "$2" = --combined-files ]; then
 elif [ "$#" -eq 2 ] && [ -n "$1" ] && [ "$2" = --combined-cache ]; then
     variant=combined
     files=2
+elif [ "$#" -eq 2 ] && [ -n "$1" ] && [ "$2" = --combined-cache-config ]; then
+    variant=combined
+    files=3
 elif [ "$#" -eq 1 ] && [ -n "$1" ]; then
     variant=normal
 else
-    echo "usage: $0 OUTPUT_DIRECTORY [--protect|--mach-init|--combined|--combined-files|--combined-cache]" >&2
+    echo "usage: $0 OUTPUT_DIRECTORY [--protect|--mach-init|--combined|--combined-files|--combined-cache|--combined-cache-config]" >&2
     exit 2
 fi
 cc=${CLANG:-clang}
@@ -44,10 +47,14 @@ if [ "$files" = 1 ]; then
     set -- "$@" -Wa,-defsym,MP_FILES=1
     "$cc" -target arm64-apple-macos12.0 -c "$src/../../../darwinfiles/probe.s" \
         -Wa,-defsym,MP_FILES=1 -o "$tmp/files.o"
-elif [ "$files" = 2 ]; then
+elif [ "$files" = 2 ] || [ "$files" = 3 ]; then
     set -- "$@" -Wa,-defsym,MP_FILES=1
-    "$cc" -target arm64-apple-macos12.0 -c "$src/../../../cacherequest/probe.s" \
-        -Wa,-defsym,MP_CACHE_LINK=1 -o "$tmp/files.o"
+    (
+        set -- -target arm64-apple-macos12.0 -c "$src/../../../cacherequest/probe.s" \
+            -Wa,-defsym,MP_CACHE_LINK=1
+        if [ "$files" = 3 ]; then set -- "$@" -Wa,-defsym,MP_CACHE_CONFIG=1; fi
+        "$cc" "$@" -o "$tmp/files.o"
+    )
 fi
 "$cc" "$@" -o "$tmp/compact.o"
 "$cc" "$@" -Wa,-defsym,MP_SPACED=1 -o "$tmp/spaced.o"

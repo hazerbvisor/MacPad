@@ -249,6 +249,67 @@ static void admission(uint8_t *src, uint8_t *ref, mp_cachemeta_file files[FILES]
     }
 }
 
+static void config_page(void) {
+    static uint8_t input[BYTES], reference[BYTES], data[PAGE], expected[PAGE], result[PAGE];
+    mp_cachemeta_file files[FILES], refs[FILES];
+    mp_cachemap_fixture(input, files);
+    mp_cachemap_fixture(reference, refs);
+    mp_cachemap_fixture_config(input, data);
+    mp_cachemap_fixture_config(reference, expected);
+    mp_cachemap_pin p = mp_cachemap_fixture_pin(refs, PAGE);
+    const uint64_t destination = p.bootstrap.region_base + 6 * PAGE;
+    const uint64_t va = p.start + 6 * PAGE;
+    const mp_cachemeta_file page = {data, PAGE};
+    mp_cachemap *map = NULL;
+    reject(files, p, MP_CACHEMAP_ARGUMENT); /* Declaration w/o page or pin. */
+    p.config_reference = (mp_cachemeta_file){expected, PAGE};
+    reject(files, p, MP_CACHEMAP_ARGUMENT); /* Pin cannot replace source. */
+#define REJECT_PAGE(addr, src, status) do { \
+    CHECK(mp_cachemap_open_configured(&map, files, FILES, &p, (addr), (src)) == (status) && !map); \
+} while (0)
+    REJECT_PAGE(va, page, MP_CACHEMAP_LAYOUT); /* Already slid. */
+    REJECT_PAGE(destination + 1, page, MP_CACHEMAP_LAYOUT);
+    REJECT_PAGE(destination, p.config_reference, MP_CACHEMAP_IDENTITY);
+    REJECT_PAGE(destination, files[0], MP_CACHEMAP_IDENTITY);
+    REJECT_PAGE(destination, ((mp_cachemeta_file){data, PAGE - 1}), MP_CACHEMAP_ARGUMENT);
+    const size_t edits[] = {0, 15, 16, 36, 42, 64, 80, PAGE - 1};
+    for (size_t i = 0; i < sizeof edits / sizeof *edits; ++i) {
+        data[edits[i]] ^= 1;
+        REJECT_PAGE(destination, page, MP_CACHEMAP_IDENTITY);
+        data[edits[i]] ^= 1;
+    }
+    /* Do not trust even a matching test reference for a clashing, oversized,
+     * unaligned, wrapping or out-of-bounds reservation. */
+    const unsigned invalid[] = {2, 3, 5, 7, 8, 9, 10, 11};
+    for (size_t i = 0; i < sizeof invalid / sizeof *invalid; ++i) {
+        input[497] = reference[497] = (uint8_t)(invalid[i] << 6);
+        input[498] = reference[498] = (uint8_t)(invalid[i] >> 2);
+        REJECT_PAGE(p.bootstrap.region_base + invalid[i] * PAGE, page, MP_CACHEMAP_LAYOUT);
+    }
+    mp_cachemap_fixture_config(input, NULL);
+    mp_cachemap_fixture_config(reference, NULL);
+    const size_t bad[] = {496, 503, 504, 505, 511};
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; ++i) {
+        input[bad[i]] ^= 1;
+        reference[bad[i]] ^= 1;
+        REJECT_PAGE(destination, page, MP_CACHEMAP_LAYOUT);
+        input[bad[i]] ^= 1;
+        reference[bad[i]] ^= 1;
+    }
+#undef REJECT_PAGE
+    CHECK(mp_cachemap_open_configured(&map, files, FILES, &p, destination, page) == MP_CACHEMAP_OK);
+    memset(data, 0xa5, sizeof data);
+    mp_cachemap_info info;
+    CHECK(mp_cachemap_describe(map, &info) && info.config_va == va);
+    CHECK(!mp_cachemap_write(map, va, data, 1) && !mp_cachemap_fetch(map, va, result, 4) &&
+          !mp_cachemap_read(map, va - 1, result, 2) &&
+          !mp_cachemap_read(map, va + PAGE - 1, result, 2) &&
+          !mp_cachemap_read(map, va, result, SIZE_MAX) &&
+          mp_cachemap_read(map, va, result, PAGE) && !memcmp(result, expected, PAGE));
+    mp_cachemap_close(&map);
+    CHECK(!mp_cachemap_read(map, va, result, PAGE));
+}
+
 int main(int argc, char **argv) {
     const int trace = argc == 2 && !strcmp(argv[1], "--capture");
     if (argc == 2 && !strcmp(argv[1], "--emit")) {
@@ -264,7 +325,10 @@ int main(int argc, char **argv) {
     mp_cachemap_fixture(src, files);
     mp_cachemap_fixture(ref, reference);
     mp_cachemap_pin p = mp_cachemap_fixture_pin(reference, 0);
-    if (!trace) admission(src, ref, files, p);
+    if (!trace) {
+        admission(src, ref, files, p);
+        config_page();
+    }
     for (size_t slide = 0; slide <= 2 * PAGE; slide += PAGE) {
         p = mp_cachemap_fixture_pin(reference, slide);
         mp_cachemap *a = NULL, *b = NULL;

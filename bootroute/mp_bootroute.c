@@ -241,6 +241,9 @@ static mp_darwin_result service(mp_bootroute *r) {
         case MP_GUESTPORTS_MOVE:
         case MP_GUESTPORTS_INSERT:
         case MP_GUESTPORTS_MSG2:
+        case MP_GUESTPORTS_KQUEUE:
+        case MP_GUESTPORTS_KEVENT:
+        case MP_GUESTPORTS_CLOSE:
             return mp_guestports_handle(&r->endpoints, r->process.pid, cpu, MP_CPU_SVC,
                                         fetch, app_window, r, trap);
         }

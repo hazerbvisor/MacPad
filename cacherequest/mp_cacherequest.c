@@ -73,28 +73,52 @@ mp_darwin_result mp_cacherequest_handle(mp_cachemap **map, const mp_cachemap_pin
         !services || !owner || !table || table->owner != owner || !read ||
         !mp_darwin_decode(cpu, stop, fetch, context, trap)) return MP_DARWIN_INVALID;
     const uint64_t nf = cpu->x[0], f = cpu->x[1], nm = cpu->x[2], m = cpu->x[3];
-    if (*map || services->region_empty != 1 || trap->raw_x16 != MAP_AND_SLIDE_2 || nf != pin->count ||
-        nm < nf || nm > nf * MP_CACHEMETA_MAPS_PER_FILE) return MP_DARWIN_UNSUPPORTED;
+    const size_t extra = pin->config_reference.bytes || pin->config_reference.size;
+    if (extra && (!pin->config_reference.bytes ||
+                  pin->config_reference.size != MP_CACHEMAP_CONFIG_BYTES)) return MP_DARWIN_INVALID;
+    if (*map || services->region_empty != 1 || trap->raw_x16 != MAP_AND_SLIDE_2 ||
+        nf != pin->count + extra || nm < nf || nm > pin->count * MP_CACHEMETA_MAPS_PER_FILE + extra)
+        return MP_DARWIN_UNSUPPORTED;
     const size_t nfbytes = (size_t)nf * FILE_BYTES, nmbytes = (size_t)nm * MAP_BYTES;
     if (!outside(pin, f, nfbytes, 4) || !outside(pin, m, nmbytes, 8) ||
         !separate(f, nfbytes, m, nmbytes)) return MP_DARWIN_UNSUPPORTED;
 
     /* One snapshot per complete array, before parsing either. */
-    uint8_t fds[MP_CACHEMETA_FILES * FILE_BYTES], rows[MAP_LIMIT * MAP_BYTES];
+    uint8_t fds[(MP_CACHEMETA_FILES + 1) * FILE_BYTES], rows[(MAP_LIMIT + 1) * MAP_BYTES];
     if (read(context, f, fds, nfbytes) != 1 || read(context, m, rows, nmbytes) != 1)
         return reply(cpu, BAD_ADDRESS);
     mp_cachemeta_file files[MP_CACHEMETA_FILES];
-    for (size_t i = 0; i < nf; ++i) {
+    for (size_t i = 0; i < pin->count; ++i) {
         const uint32_t fd = le32(fds + i * FILE_BYTES);
-        /* No anonymous/dynamic configuration, zfill, or native descriptors. */
+        /* Every file-backed row needs a live, task-owned virtual descriptor. */
         if (fd > INT32_MAX) return MP_DARWIN_UNSUPPORTED;
         mp_guestfs_file_t file;
         if (!mp_darwinfiles_view(table, owner, fd, &file)) return reply(cpu, BAD_FD);
         files[i] = (mp_cachemeta_file){file.bytes, file.length};
     }
-    if (!matches(files, pin, fds, rows, (size_t)nm)) return MP_DARWIN_UNSUPPORTED;
+    if (!matches(files, pin, fds, rows, (size_t)nm - extra)) return MP_DARWIN_UNSUPPORTED;
     mp_cachemap *pending = NULL;
-    switch (mp_cachemap_open(&pending, files, (size_t)nf, pin)) {
+    mp_cachemap_status status;
+    if (!extra) {
+        status = mp_cachemap_open(&pending, files, pin->count, pin);
+    } else {
+        /* The last row is not a file. Its offset is a private guest source
+         * address. Copy once, without ever converting it to a host pointer. */
+        const uint8_t *fd = fds + nfbytes - FILE_BYTES;
+        const uint8_t *row = rows + nmbytes - MAP_BYTES;
+        const uint64_t src = le64(row + 16), dst = le64(row);
+        uint8_t page[MP_CACHEMAP_CONFIG_BYTES];
+        if (le32(fd) != UINT32_MAX || le32(fd + 4) != 1 || le32(fd + 8) ||
+            !dst || dst % sizeof page || le64(row + 8) != sizeof page ||
+            le64(row + 24) || le64(row + 32) || le32(row + 40) != 1 || le32(row + 44) != 1 ||
+            !outside(pin, src, sizeof page, sizeof page) ||
+            !separate(src, sizeof page, f, nfbytes) || !separate(src, sizeof page, m, nmbytes))
+            return MP_DARWIN_UNSUPPORTED;
+        if (read(context, src, page, sizeof page) != 1) return reply(cpu, BAD_ADDRESS);
+        status = mp_cachemap_open_configured(&pending, files, pin->count, pin, dst,
+                                              (mp_cachemeta_file){page, sizeof page});
+    }
+    switch (status) {
     case MP_CACHEMAP_OK:
         if (!mp_bootsvc_set_empty_region(services, 0)) {
             mp_cachemap_close(&pending);

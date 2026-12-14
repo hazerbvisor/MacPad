@@ -15,6 +15,9 @@ extern "C" {
  * and an already disjoint guest reservation. Read is an all-or-nothing
  * copy-in from the task's private data, never a host address conversion.
  * All objects and input buffers must be disjoint and stable throughout.
+ * A nonempty pin->config_reference explicitly requires one additional
+ * final {-1,1,0} file entry for a private, page-aligned guest copy-in.
+ * This cannot replace a file or authorize any executable bytes.
  * Success revokes the empty-region service, then publishes a private
  * snapshot that survives guest descriptor close.
  * On any rejection no map, guest memory or descriptor state is published.

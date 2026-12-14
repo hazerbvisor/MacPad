@@ -6,6 +6,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cd "$root"
 sh guestports/build.sh "$tmp"
+sh guestports/build.sh "$tmp" --events
 sh tests/fixtures/dyld-start/build.sh "$tmp" --transfer-16k
 sh tests/fixtures/self-rebase-chain/build.sh "$tmp" --combined
 sh tests/fixtures/self-rebase-chain/build.sh "$tmp/files" --combined-files
@@ -18,4 +19,4 @@ sh tests/fixtures/self-rebase-chain/build.sh "$tmp/files" --combined-files
     darwinmsg/mp_darwinmsg.c darwinmsg/mp_darwinmsg_receive.c guestdata/mp_guestdata.c \
     image/mp_image.c image/mp_chain_inventory.c cpu/mp_cpu.c -o "$tmp/check"
 "$tmp/check" "$tmp/mp-app" "$tmp/mp-app-padded" "$tmp/mp-chain" "$tmp/mp-chain-spaced" \
-    "$tmp/mp-app-1000" "$tmp/mp-app-4000" "$tmp/files/mp-chain" "$tmp/files/mp-chain-spaced" "$tmp/mp-ports"
+    "$tmp/mp-app-1000" "$tmp/mp-app-4000" "$tmp/files/mp-chain" "$tmp/files/mp-chain-spaced" "$tmp/mp-ports" "$tmp/mp-ports-events"

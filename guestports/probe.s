@@ -203,6 +203,9 @@ Lempty:
     mov x5, x21
     bl Ltake
 
+#ifdef MP_GUESTPORTS_EVENTS
+    bl Levents
+#endif
     movz x0, #1
     add x1, sp, #8
     movz x2, #1
@@ -278,3 +281,7 @@ Lmiss:
     cmp w0, w9
     b.ne Lbad
     ret
+
+#ifdef MP_GUESTPORTS_EVENTS
+#include "events.inc"
+#endif

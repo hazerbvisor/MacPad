@@ -23,10 +23,19 @@ existing Mach-O or pointer-format acceptance.
   its own two chained rebases and obtains guest task and reply names.
 * After the empty 294 result, [guest code](../../cacherequest/probe.s)
   opens three registered members, reads their 16 KiB headers, builds
-  seven mapping records and requests 536. Only the reserved interval
+  seven member mapping records and requests 536. In the optional
+  `--combined-cache-config` variant, it first reclaims one aligned page
+  from its two pread buffers, clears it and fills a synthetic [v3
+  header](https://github.com/apple-oss-distributions/dyld/blob/fd8d0c4d52320ebf64db34f3cb280310d905c5ae/common/DyldSharedCache.h#L200-L221)
+  with artificial flags, IDs and a virtual path. It appends the final
+  -1 descriptor and eighth mapping. Only the reserved interval
   and independently pinned member set can map. The guest closes all
   four descriptors before querying 294 again. A successful query revokes
   the file table and enables the loader's private cache reads.
+* In the configured variant, the guest overwrites its source immediately
+  after 536. It then locates the copied page by the slid header, compares
+  its header and path, and stops on any mismatch. The harness independently
+  checks the whole snapshot, including the zeroed tail.
 * The guest derives a slide and target from that result. A BLR into the
   exact validated entry produces a cache-call boundary. Cache code can
   fetch only its pinned text, read only cache data, and write only its
@@ -43,17 +52,24 @@ existing Mach-O or pointer-format acceptance.
   transition. Access-set changes happen at stopped guest boundaries, not
   during backend lookahead.
 
-Two linker layouts and two independently chosen test slides run both
-apps single-stepped and sliced. The optional replay compares emitted
-arithmetic with the interpreter. Its separate `MP_REPLAY_BOOTCACHE` build
-allows 256 distinct arithmetic blocks and 2048 trace lines, while the
+Two linker layouts and two test slides run both apps with and without
+configuration, single-stepped and sliced. The optional replay compares
+emitted arithmetic with the interpreter. It deduplicates the four variants'
+repeated arithmetic before generation; its separate `MP_REPLAY_BOOTCACHE`
+build allows 256 distinct arithmetic blocks and 2048 trace lines. The
 default replay limits remain 128 and 1024. Thirteen controls per layout cover
 missing activation, early/duplicate requests, changed member text, wrong
 permissions, live descriptors, a skipped call, wrong target, non-linking
 branch, non-return branch, disallowed cache data and service accesses,
-and teardown right after mapping.
+and teardown right after mapping. The configured layouts add four controls:
+a missing independent pin, stale final byte, request overlapping executable
+code, and a forbidden guest write to the page. Each also repeats the live
+guest SVC on private state, toggling every one of 480 final-record bits,
+then refusing the page copy. None may publish a snapshot.
 
 The cached arithmetic **call and return** is a test protocol, not dyld's
-actual nonreturning restart. There is no dynamic configuration, sliding of
-interior pointers, application dependency binding, launchd, or macOS boot.
+actual nonreturning restart. The optional page does not detect hardware
+capabilities, read a host filesystem identity or implement a general dyld
+configuration parser. There is no sliding of interior pointers, application
+dependency binding, launchd, or macOS boot.
 A successful offline replay does not establish live JIT or device speed.
