@@ -39,6 +39,10 @@ typedef struct {
      * exact bytes, stable and disjoint for the whole run. Requires a
      * configured pinned map. Leave zero for the original call/return. */
     mp_cachemeta_file restart_reference;
+    /* Separately pinned import-free app; if present, keep the private
+     * snapshot readable (never writable/executable) until that app stops.
+     * Requires restart_reference. No effect on ordinary call/return. */
+    mp_cachemeta_file view_reference;
 #endif
 } mp_bootroute_config;
 

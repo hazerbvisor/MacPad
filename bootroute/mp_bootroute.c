@@ -37,21 +37,31 @@ static int frame(const mp_bootroute_config *c, mp_entry_t *out) {
                            c->app->base, out);
 }
 
+#ifdef MP_BOOTROUTE_CACHE_TEST
+static int pinned_file(const mp_image *image, mp_cachemeta_file ref) {
+    const uintptr_t a = (uintptr_t)image->file, b = (uintptr_t)ref.bytes;
+    return ref.bytes && ref.size && ref.size == image->size &&
+           (a < b ? b-a : a-b) >= ref.size && !memcmp(image->file, ref.bytes, ref.size);
+}
+
+static int retained(const mp_bootroute *r) {
+    return r->entered && r->config.view_reference.bytes &&
+           r->cache.phase == MP_CACHE_RESTARTED && r->cache.map;
+}
+#endif
+
 int mp_bootroute_open(mp_bootroute *r, const mp_bootroute_config *c) {
     if (!r) return 0;
     *r = (mp_bootroute){0};
     if (!c || !c->loader || !c->app || !c->loader->file || !c->app->file)
         return 0;
 #ifdef MP_BOOTROUTE_CACHE_TEST
-    const mp_cachemeta_file ref = c->restart_reference;
-    if (ref.bytes || ref.size) {
-        const uintptr_t a = (uintptr_t)c->loader->file, b = (uintptr_t)ref.bytes;
-        if (!ref.bytes || !ref.size || ref.size != c->loader->size || !c->cache_pin ||
-            !c->cache_pin->config_reference.bytes ||
-            c->cache_pin->config_reference.size != MP_CACHEMAP_CONFIG_BYTES ||
-            (a < b ? b-a : a-b) < ref.size ||
-            memcmp(c->loader->file, ref.bytes, ref.size)) return 0;
-    }
+    const mp_cachemeta_file ref = c->restart_reference, view = c->view_reference;
+    if ((ref.bytes || ref.size) &&
+        (!pinned_file(c->loader, ref) || !c->cache_pin ||
+         !c->cache_pin->config_reference.bytes ||
+         c->cache_pin->config_reference.size != MP_CACHEMAP_CONFIG_BYTES)) return 0;
+    if ((view.bytes || view.size) && (!ref.bytes || !pinned_file(c->app, view))) return 0;
     if (c->cache_pin && (!c->file_directory || !c->file_count ||
         c->cache_pin->count != c->file_count || c->cache_pin->start != c->empty_base ||
         c->cache_pin->size != c->empty_size)) return 0;
@@ -135,6 +145,9 @@ static uint8_t *stack_span(mp_bootroute *r, uint64_t addr, size_t n) {
 static int read_guest(void *ctx, uint64_t addr, uint8_t *dst, size_t n) {
     mp_bootroute *r = ctx;
 #ifdef MP_BOOTROUTE_CACHE_TEST
+    if (retained(r) && addr >= r->cache.info.start &&
+        addr - r->cache.info.start < r->cache.info.size)
+        return mp_cachemap_read(r->cache.map, addr, dst, n) || deny(r, MP_ROUTE_READ, addr, n);
     if (!r->entered && r->cache.phase == MP_CACHE_RESTARTED) {
         /* This original cached entry only consumes the startup vector and
          * the app's first header page. No reads of disk code or old stack. */
@@ -276,6 +289,10 @@ static int cache_boundary(mp_bootroute *r) {
 static mp_darwin_result service(mp_bootroute *r) {
     mp_cpu *cpu = &r->cpu;
     mp_darwin_trap *trap = &r->event.trap;
+#ifdef MP_BOOTROUTE_CACHE_TEST
+    if (retained(r) && cpu->x[16] == 294)
+        return mp_cachemap_query(r->cache.map, cpu, MP_CPU_SVC, fetch, copyout, r, trap);
+#endif
     if (r->entered && r->endpoints.task) {
         switch (cpu->x[16]) {
         case MP_GUESTINIT_TASK_SELF:
@@ -405,7 +422,7 @@ const mp_bootroute_event *mp_bootroute_next(mp_bootroute *r, size_t budget,
             if (!accept_handoff(r)) { e->reason = MP_ROUTE_BAD_HANDOFF; break; }
             revoke_files(r);
 #ifdef MP_BOOTROUTE_CACHE_TEST
-            mp_cachemap_close(&r->cache.map);
+            if (!r->config.view_reference.bytes) mp_cachemap_close(&r->cache.map);
 #endif
             r->entered = 1;
             *e = (mp_bootroute_event){ .reason = MP_ROUTE_HANDOFF, .pc = e->pc };

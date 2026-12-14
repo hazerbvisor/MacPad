@@ -11,10 +11,21 @@ sh tests/fixtures/dyld-start/build.sh "$tmp" --transfer-16k
 for dir in input trusted; do
     sh tests/fixtures/self-rebase-chain/build.sh "$tmp/$dir" --combined-cache-restart
     "${CLANG:-clang}" -target aarch64-none-elf -c -I . tests/bootrestart/entry.s -o "$tmp/$dir/entry.o"
+    (
+        "${CLANG:-clang}" -target arm64-apple-macos12.0 -c tests/bootrestart/app.s -o "$tmp/$dir/app.o"
+        ld=${LD64:-ld64.lld}
+        if [ -z "${LD64:-}" ] && ! command -v "$ld" >/dev/null 2>&1; then ld=lld; fi
+        set -- -arch arm64 -platform_version macos 12.0 12.0 -no_adhoc_codesign \
+            -no_fixup_chains -no_uuid -e _mp_view "$tmp/$dir/app.o" -o "$tmp/$dir/app"
+        case "${ld##*/}" in lld|lld-[0-9]*) set -- -flavor darwin "$@" ;; esac
+        "$ld" "$@"
+        chmod 644 "$tmp/$dir/app"
+    )
     python3 -I -B tests/bootrestart/bytes.py "$tmp/$dir/entry.o" > "$tmp/$dir.inc"
 done
 cmp "$tmp/input/mp-chain" "$tmp/trusted/mp-chain"
 cmp "$tmp/input/mp-chain-spaced" "$tmp/trusted/mp-chain-spaced"
+cmp "$tmp/input/app" "$tmp/trusted/app"
 cmp "$tmp/input.inc" "$tmp/trusted.inc"
 mode=${1:-}
 strict='-std=c11 -Wall -Wextra -Werror -pedantic -DMP_BOOTROUTE_CACHE_TEST'
@@ -29,7 +40,8 @@ set -- tests/bootrestart/main.c bootroute/mp_bootroute.c guestinit/mp_guestinit.
 run() {
     "$@" "$tmp/mp-app" "$tmp/mp-app-padded" "$tmp/mp-ports" "$tmp/mp-ports-events" \
         "$tmp/input/mp-chain" "$tmp/input/mp-chain-spaced" \
-        "$tmp/trusted/mp-chain" "$tmp/trusted/mp-chain-spaced"
+        "$tmp/trusted/mp-chain" "$tmp/trusted/mp-chain-spaced" \
+        "$tmp/input/app" "$tmp/trusted/app"
 }
 "${CC:-cc}" $strict -I"$tmp" ${CFLAGS:--O2} "$@" -o "$tmp/check"
 run "$tmp/check"

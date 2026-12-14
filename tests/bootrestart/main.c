@@ -35,10 +35,10 @@ static const uint8_t pinned[] = {
 _Static_assert(sizeof cached == sizeof pinned && sizeof cached <= PAGE-256, "cache code");
 
 enum mode {
-    GOOD, PORTS, EVENTS, INTERRUPT, NO_REFERENCE, STALE_CACHE, UUID_LO, UUID_HI,
+    GOOD, PORTS, EVENTS, VIEW, INTERRUPT, NO_REFERENCE, STALE_CACHE, UUID_LO, UUID_HI,
     WRONG_ID, WRONG_SP, WRONG_ARG, WRONG_DISK, WRONG_BASE, WRONG_PC, WRONG_TIME, LINK,
     READ_DISK, READ_OLD_STACK, WRITE_STACK, RETURN_DISK, CACHE_SVC,
-    APP_LINK, APP_ARG, MODES
+    APP_LINK, APP_ARG, NO_VIEW, STOP_VIEW, WRITE_CONFIG, WRITE_RW, GAP, REENTER, REMAP, MODES
 };
 
 static void put(uint8_t *p, uint64_t value, unsigned n) {
@@ -78,6 +78,50 @@ static int variant(file disk, uint64_t slide, enum mode m) {
     return hits == 1;
 }
 
+/* Each control changes only the private source-built app and its independent
+ * expectation. The loader and the previously validated cache stay identical. */
+static int view_variant(file app, enum mode m) {
+    if (m < WRITE_CONFIG) return 1;
+    mp_image a = {0};
+    if (!mp_image_open(&a, app.data, app.size, 0)) return 0;
+    const size_t first = (size_t)(a.text_addr-a.base), last = first+(size_t)a.text_size;
+    mp_image_close(&a);
+    unsigned hits = 0;
+    for (size_t i=first; i+8<=last; i+=4) {
+        uint8_t *p = app.data+i;
+        if (word(p) != 0xaa1503e0 || word(p+4) != 0xd28024d0) continue;
+        ++hits;
+        switch (m) {
+        case WRITE_CONFIG: put(p, 0xf90002bf, 4); break; /* STR XZR,[X21] */
+        case WRITE_RW:
+            put(p, 0x91408275, 4); /* ADD X21,X19,#32,LSL #12 */
+            put(p+4, 0xf90002bf, 4);
+            break;
+        case GAP: put(p, 0xf9600269, 4); break; /* LDR X9,[X19,#16384] */
+        case REENTER: put(p, 0xd61f0320, 4); break; /* BR X25 */
+        case REMAP: put(p+4, 0xd2804310, 4); break; /* 536 */
+        default: return 0;
+        }
+    }
+    return hits == 1;
+}
+
+/* Confirm the original private snapshot is still present, not re-created
+ * from file handles or from the overwritten startup scratch. */
+static int stable(const mp_bootroute *r, const uint8_t *config) {
+    uint8_t bytes[PAGE];
+    const mp_cachemap_info *i = &r->cache.info;
+    return r->cache.map && !r->files.owner &&
+           mp_cachemap_read(r->cache.map, i->start, bytes, PAGE) &&
+           !memcmp(bytes, reference, PAGE) &&
+           mp_cachemap_read(r->cache.map, i->config_va, bytes, PAGE) &&
+           !memcmp(bytes, config, PAGE) &&
+           mp_cachemap_read(r->cache.map, i->image_va, bytes, 512) &&
+           !memcmp(bytes, reference+2*PAGE+512, 512) &&
+           mp_cachemap_read(r->cache.map, i->loader.header_va, bytes, PAGE) &&
+           !memcmp(bytes, reference+HEADER, PAGE);
+}
+
 /* The original test builder locates __text at +256, section.size at +144
  * and LC_UUID.uuid at +224 in the second page of the final member. */
 static int cache_entry(uint8_t *p, const uint8_t *entry, const uint8_t *uuid, enum mode m) {
@@ -110,7 +154,7 @@ static int capture(void *ctx, mp_cpu *cpu, const uint8_t *p, size_t n) {
     return 0;
 }
 
-static mp_cpu run(file app, file loader, file trusted, uint64_t slide, uint64_t cache_slide,
+static mp_cpu run(file app, file view, file loader, file trusted, uint64_t slide, uint64_t cache_slide,
                   enum mode m, size_t budget, mp_cpu_backend backend, void *ctx) {
     const char *args[] = {"mp-probe", "7", NULL};
     const char *env[] = {"MACPAD_PROBE=1", NULL};
@@ -127,6 +171,9 @@ static mp_cpu run(file app, file loader, file trusted, uint64_t slide, uint64_t 
             (unsigned long long)r.event.pc, (int)r.event.reason, \
             (unsigned long long)r.cpu.x[0], (unsigned long long)r.cpu.x[16], #test); \
     exit(1); } } while (0)
+    const int keep = m == VIEW || m >= STOP_VIEW;
+    const mp_cachemap *snapshot = NULL;
+    CHECK(!keep || (view_variant(app, m) && view_variant(view, m)));
     CHECK(variant(loader, slide, m) && variant(trusted, slide, m));
     CHECK(mp_image_open(&a, app.data, app.size, 0) &&
           mp_image_open_bootstrap(&l, loader.data, loader.size, slide));
@@ -174,6 +221,21 @@ static mp_cpu run(file app, file loader, file trusted, uint64_t slide, uint64_t 
     trusted.data[text] ^= 1;
     CHECK(!mp_bootroute_open(&r, &c));
     trusted.data[text] ^= 1;
+    if (keep) {
+        c.view_reference = (mp_cachemeta_file){view.data, view.size};
+        bad = c;
+        bad.restart_reference = (mp_cachemeta_file){0};
+        CHECK(!mp_bootroute_open(&r, &bad));
+        bad = c;
+        bad.view_reference.bytes = app.data;
+        CHECK(!mp_bootroute_open(&r, &bad));
+        bad = c;
+        --bad.view_reference.size;
+        CHECK(!mp_bootroute_open(&r, &bad));
+        view.data[a.entry-a.base] ^= 1;
+        CHECK(!mp_bootroute_open(&r, &c));
+        view.data[a.entry-a.base] ^= 1;
+    }
     if (m == NO_REFERENCE) c.restart_reference = (mp_cachemeta_file){0};
     CHECK(mp_bootroute_open(&r, &c) && !r.cache.map);
     const uint32_t port_name = cache_slide ? 0xa0010907u : 0x703u;
@@ -197,13 +259,18 @@ static mp_cpu run(file app, file loader, file trusted, uint64_t slide, uint64_t 
                   e->pc == r.cache.info.loader.entry_va &&
                   r.cpu.x[4] == c.absolute + c.sleep &&
                   r.cache.info.config_va == pin.start + 6 * PAGE);
+            if (keep) {
+                CHECK(stable(&r, expected));
+                snapshot = r.cache.map;
+            }
             ++restarts;
             if (m == INTERRUPT) break;
             continue;
         }
         if (e->reason == MP_ROUTE_HANDOFF) {
             CHECK(n == 19 && restarts == 1 && !transfers && !e->app && r.entered &&
-                  !r.cache.map && !r.files.owner && l.sealed &&
+                  (keep ? r.cache.map == snapshot && stable(&r, expected) : !r.cache.map) &&
+                  !r.files.owner && l.sealed &&
                   e->pc == a.entry && r.cpu.pc == a.entry && r.cpu.sp == startup.sp &&
                   r.cpu.x[0] == 2 && r.cpu.x[1] == startup.sp + 16 &&
                   r.cpu.x[2] == startup.sp + 40 && r.cpu.x[3] == startup.sp + 56 &&
@@ -215,8 +282,26 @@ static mp_cpu run(file app, file loader, file trusted, uint64_t slide, uint64_t 
         CHECK(e->trap.pc == e->pc && e->selector == e->trap.raw_x16 &&
               r.cpu.pc == e->trap.resume_pc && e->pc + 4 == r.cpu.pc);
         if (e->app) {
-            CHECK(transfers == 1 && !r.cache.map && n == 19);
+            CHECK(transfers == 1 && n == 19);
+            if (keep) {
+                static const unsigned calls[] = {294, 294, 294, 4, 1};
+                CHECK(services < 5 && e->selector == calls[services]);
+                if (services < 4) CHECK(r.cache.map == snapshot && stable(&r, expected));
+                if (services < 3) {
+                    CHECK(r.cpu.x[0] == (services == 1 ? 14u : 0u) &&
+                          !!(r.cpu.nzcv & 0x20000000u) == (services == 1) && !r.cpu.x[1]);
+                    if (services != 1) {
+                        CHECK(r.cpu.sp == c.sp-16);
+                        uint8_t base[8];
+                        put(base, pin.start, 8);
+                        CHECK(!memcmp(stack+(r.cpu.sp-STACK)+(services == 2 ? 8 : 0), base, 8));
+                    }
+                }
+                if (services == 3) CHECK(r.cpu.x[0] == pin.name_size);
+                if (services == 4) CHECK(!r.cache.map && r.cpu.sp == c.sp);
+            } else CHECK(!r.cache.map);
             ++services;
+            if (m == STOP_VIEW && services == 2) break;
             continue;
         }
         CHECK(n < sizeof seq / sizeof *seq && e->selector == seq[n]);
@@ -227,9 +312,33 @@ static mp_cpu run(file app, file loader, file trusted, uint64_t slide, uint64_t 
         if (n == 14) CHECK(!r.cpu.x[0] && r.cache.map && !r.services.region_empty && l.sealed);
         if (n == 19) CHECK(!r.cpu.x[0] && !r.files.owner && r.cache.phase == MP_CACHE_READY);
     }
-    if (m == INTERRUPT) CHECK(!r.stopped && n == 19 && r.cache.map && !r.files.owner);
+    if (m == INTERRUPT || m == STOP_VIEW)
+        CHECK(!r.stopped && n == 19 && r.cache.map && !r.files.owner);
     else CHECK(r.stopped && !r.cache.map && !r.files.owner);
-    if (m <= EVENTS) {
+    if (m == VIEW) {
+        CHECK(r.event.reason == MP_ROUTE_EXITED && r.process.exited && services == 5 &&
+              r.process.status == 42 && !r.process.err.size &&
+              r.process.out.size == pin.name_size &&
+              !memcmp(r.process.out.bytes, pin.name, pin.name_size));
+    } else if (m >= NO_VIEW) {
+        CHECK(r.entered && transfers == 1 && restarts == 1 && n == 19 &&
+              !r.process.out.size && !r.process.exited && l.sealed);
+        if (m == STOP_VIEW) CHECK(services == 2 && stable(&r, expected));
+        else if (m == NO_VIEW || m == REMAP)
+            CHECK(r.event.reason == MP_ROUTE_UNSUPPORTED_SERVICE &&
+                  services == (m == NO_VIEW ? 0u : 1u) &&
+                  r.event.selector == (m == NO_VIEW ? 294u : 536u));
+        else {
+            CHECK(services == 1 && r.event.reason == MP_ROUTE_FAULT);
+            if (m == REENTER)
+                CHECK(r.event.denied == MP_ROUTE_FETCH && r.event.address == r.cache.info.loader.entry_va);
+            else if (m == GAP)
+                CHECK(r.event.denied == MP_ROUTE_READ && r.event.address == pin.start+PAGE);
+            else
+                CHECK(r.event.denied == MP_ROUTE_WRITE && r.event.address ==
+                      (m == WRITE_CONFIG ? r.cache.info.config_va : pin.start+8*PAGE));
+        }
+    } else if (m <= EVENTS) {
         CHECK(r.event.reason == MP_ROUTE_EXITED && transfers == 1 && r.process.exited &&
               services == (m == EVENTS ? 59u : m == PORTS ? 39u : 2u) &&
               r.process.status == 42 && !r.process.err.size && r.process.out.size == 1 &&
@@ -267,6 +376,7 @@ static mp_cpu run(file app, file loader, file trusted, uint64_t slide, uint64_t 
         default: CHECK(0);
         }
     }
+    if (keep) CHECK(!memcmp(app.data, view.data, app.size));
     CHECK(!memcmp(loader.data, trusted.data, loader.size));
     if (m != STALE_CACHE) CHECK(!memcmp(input, reference, BYTES));
     mp_cpu final = r.cpu;
@@ -280,38 +390,41 @@ static mp_cpu run(file app, file loader, file trusted, uint64_t slide, uint64_t 
 }
 
 int main(int argc, char **argv) {
-    const int emit = argc == 10 && !strcmp(argv[1], "--capture");
+    const int emit = argc == 12 && !strcmp(argv[1], "--capture");
     if (emit) ++argv;
-    else if (argc != 9) return 2;
+    else if (argc != 11) return 2;
     for (unsigned i=0; i<2; ++i) {
         uint64_t slide = i ? UINT64_C(0x310000000) : UINT64_C(0x300000000);
         for (enum mode m=GOOD; m<MODES; ++m) {
-            if (emit && m > EVENTS) break;
-            file app = load(argv[m == EVENTS ? 4 : m == PORTS ? 3 : 1+i]);
+            if (emit && m > VIEW) break;
+            const int inspect = m == VIEW || m >= NO_VIEW;
+            file view = inspect ? load(argv[10]) : (file){0};
+            file app = load(argv[inspect ? 9 : m == EVENTS ? 4 : m == PORTS ? 3 : 1+i]);
             file loader = load(argv[5+i]), trusted = load(argv[7+i]);
-            if (emit) run(app, loader, trusted, slide, i*PAGE, m, 2048, capture, NULL);
+            if (emit) run(app, view, loader, trusted, slide, i*PAGE, m, 2048, capture, NULL);
             else {
-                mp_cpu a = run(app, loader, trusted, slide, i*PAGE, m, 1, NULL, NULL);
-                if (m <= EVENTS) {
+                mp_cpu a = run(app, view, loader, trusted, slide, i*PAGE, m, 1, NULL, NULL);
+                if (m <= VIEW) {
 #ifdef MP_BOOTCACHE_REPLAY
                     mp_replay_stats stats = {0};
-                    mp_cpu b = run(app, loader, trusted, slide, i*PAGE, m, 2048, mp_replay_backend, &stats);
+                    mp_cpu b = run(app, view, loader, trusted, slide, i*PAGE, m, 2048, mp_replay_backend, &stats);
                     if (!stats.accepted || stats.declined) return 1;
                     printf("bootrestart: layout %u app %d translated %zu arithmetic blocks, no misses\n",
                            i, (int)m, stats.accepted);
 #else
-                    mp_cpu b = run(app, loader, trusted, slide, i*PAGE, m, 71, NULL, NULL);
+                    mp_cpu b = run(app, view, loader, trusted, slide, i*PAGE, m, 71, NULL, NULL);
 #endif
                     if (a.pc != b.pc || a.sp != b.sp || a.nzcv != b.nzcv ||
                         memcmp(a.x, b.x, sizeof a.x)) return 1;
                 }
             }
+            free(view.data);
             free(app.data);
             free(loader.data);
             free(trusted.data);
         }
     }
     if (!emit) printf("bootrestart: seal -> 536 -> 294 -> UUID -> BR X3 -> cached LC_MAIN -> "
-                      "stream/ports/events -> exit 42; 12 positives and %d controls\n", 2*(MODES-3));
+                      "stream/ports/events/view -> exit 42; 16 positives and %d controls\n", 2*(MODES-4));
     return 0;
 }
